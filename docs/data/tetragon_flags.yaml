@@ -3,6 +3,13 @@ synopsis: |
     Tetragon - eBPF-based Security Observability and Runtime Enforcement
 usage: tetragon [flags]
 options:
+    - name: bpf-debug-area
+      usage: |
+        Enable BPF tracing messages for specified areas (all, generic, process, uprobe_so)
+    - name: bpf-debug-log
+      default_value: "false"
+      usage: |
+        Enable forwarding BPF trace messages to tetragon log as info messages
     - name: bpf-dir
       default_value: tetragon
       usage: Set tetragon bpf directory (default 'tetragon')
@@ -29,13 +36,21 @@ options:
       shorthand: d
       default_value: "false"
       usage: Enable debug messages. Equivalent to '--log-level=debug'
+    - name: deleted-pod-cache-size
+      default_value: "1024"
+      usage: Size of the deleted pod cache
+    - name: disable-bpf-proc-scan
+      default_value: "false"
+      usage: Disable BPF-based process scanning
     - name: disable-kprobe-multi
       default_value: "false"
       usage: Allow to disable kprobe multi interface
+    - name: disable-process-cache
+      default_value: "false"
+      usage: Disable process cache
     - name: enable-ancestors
-      default_value: '[]'
       usage: |
-        Comma-separated list of process event types to enable ancestors for. Supported event types are: base, kprobe, tracepoint, loader, uprobe, lsm, usdt. Unknown event types will be ignored. Type 'base' enables ancestors for process_exec and process_exit events and is required by all other supported event types for correct reference counting. An empty string disables ancestors completely
+        Comma-separated list of process event types to enable ancestors for (base, kprobe, tracepoint, loader, uprobe, lsm, usdt). Unknown event types will be ignored. Type 'base' enables ancestors for process_exec and process_exit events and is required by all other supported event types for correct reference counting.
     - name: enable-cgidmap
       default_value: "false"
       usage: enable pod resolution via cgroup ids
@@ -46,16 +61,16 @@ options:
       default_value: "true"
       usage: |
         enable cgroup tracker id (only used if 'enable-cgidmap' is set)
-    - name: enable-compatibility-syscall64-size-type
-      default_value: "false"
-      usage: |
-        syscall64 type will produce output of type size (compatibility flag, will be removed in v1.4)
     - name: enable-cri
       default_value: "false"
       usage: enable CRI client for tetragon
-    - name: enable-export-aggregation
+    - name: enable-deprecated-tracingpolicy-grpc
       default_value: "false"
-      usage: Enable JSON export aggregation
+      usage: Enable deprecated gRPC TracingPolicy APIs
+    - name: enable-event-metrics
+      default_value: "true"
+      usage: |
+        Enable per-event metrics. Enabled by default. Health and resource metrics are always available when --metrics-server is set.
     - name: enable-k8s-api
       default_value: "false"
       usage: |
@@ -109,14 +124,11 @@ options:
     - name: execve-map-entries
       default_value: "0"
       usage: Set entries for execve_map table (default 32768)
+    - name: execve-map-no-prealloc
+      default_value: "false"
+      usage: Do not preallocate the entries of execve_map
     - name: execve-map-size
       usage: Set size for execve_map table (allows K/M/G suffix)
-    - name: export-aggregation-buffer-size
-      default_value: "10000"
-      usage: Aggregator channel buffer size
-    - name: export-aggregation-window-size
-      default_value: 15s
-      usage: JSON export aggregation time window
     - name: export-allowlist
       usage: JSON export allowlist
     - name: export-denylist
@@ -142,10 +154,14 @@ options:
     - name: export-rate-limit
       default_value: "-1"
       usage: |
-        Rate limit (per minute) for event export. Set to -1 to disable
+        Rate limit (per minute) for event export. Set to -1 to disable rate limiting, 0 to disable JSON export, or a positive integer to rate limit event export
     - name: expose-stack-addresses
       default_value: "false"
       usage: Expose real linear addresses in events stack traces
+    - name: fentry-heap-size
+      default_value: "32768"
+      usage: |
+        Set the maximum number of entries in the process call heap map used by fentry/fexit sensors
     - name: field-filters
       usage: Field filters for event exports
     - name: filter-environment-variables
@@ -186,12 +202,19 @@ options:
       usage: Do not unload sensors on exit
     - name: kernel
       usage: Kernel version
+    - name: log-file
+      usage: |
+        Set log file where tetragon agent logs will be written (in addition to stdout or stderr)
     - name: log-format
       default_value: text
       usage: Set log format
     - name: log-level
       default_value: info
       usage: Set log level
+    - name: lsm-heap-size
+      default_value: "32768"
+      usage: |
+        Set the maximum number of entries in the process call heap map used by lsm sensors
     - name: memprofile
       usage: Store MEM profile into provided file
     - name: metrics-label-filter
@@ -208,9 +231,19 @@ options:
       usage: Enable parents_map for matchParentBinaries selector
     - name: parents-map-entries
       default_value: "0"
-      usage: Set entries for parents_map table (default 32768)
+      usage: |
+        Set entries for parents_map table (default 32768). Unused in 6.1 kernels or later since task storage is used instead of a hash map
     - name: parents-map-size
-      usage: Set size for parents_map table (allows K/M/G suffix)
+      usage: |
+        Set size for parents_map table (allows K/M/G suffix). Unused in 6.1 kernels or later since task storage is used instead of a hash map
+    - name: persist-grpc-policies
+      default_value: "false"
+      usage: |
+        Persist tracing policies installed over gRPC across agent restarts
+    - name: persist-grpc-policies-dir
+      default_value: /var/run/tetragon/grpc-policies
+      usage: |
+        Directory in which to persist tracing policies installed over gRPC
     - name: pprof-address
       usage: |
         Serves runtime profile data via HTTP (e.g. 'localhost:6060'). Disabled by default
@@ -247,12 +280,38 @@ options:
     - name: server-address
       default_value: localhost:54321
       usage: |
-        gRPC server address (e.g. 'localhost:54321' or 'unix:///var/run/tetragon/tetragon.sock'). An empty address disables the gRPC server
+        gRPC server address (e.g. 'localhost:54321' or 'unix:///var/run/tetragon/tetragon.sock'). An empty address disables the gRPC server. WARNING: Exposing gRPC on a TCP socket without TLS client verification exposes Tetragon to unprivileged users on the host or with network access.
+    - name: server-tls-cert-file
+      usage: |
+        Path to a PEM-encoded server certificate. When set, TLS is enabled on the TCP gRPC listener.
+    - name: server-tls-client-ca-files
+      default_value: '[]'
+      usage: |
+        Paths to PEM-encoded CA bundles used to verify client certificates. Required when --server-tls-require-client-cert is true.
+    - name: server-tls-key-file
+      usage: |
+        Path to the PEM-encoded private key matching --server-tls-cert-file. Required when --server-tls-cert-file is set.
+    - name: server-tls-require-client-cert
+      default_value: "false"
+      usage: |
+        Require and verify client certificates (mTLS). Requires --server-tls-client-ca-files.
+    - name: sleepable-offload-size
+      default_value: "32768"
+      usage: |
+        Set the maximum number of entries in the sleepable offload map
+    - name: sleepable-preload-size
+      default_value: "32768"
+      usage: |
+        Set the maximum number of entries in the sleepable preload map
     - name: tracing-policy
       usage: Tracing policy file to load at startup
     - name: tracing-policy-dir
       default_value: /etc/tetragon/tetragon.tp.d
       usage: Directory from where to load Tracing Policies
+    - name: uprobe-heap-size
+      default_value: "32768"
+      usage: |
+        Set the maximum number of entries in the process call heap map used by uprobe/usdt sensors
     - name: use-perf-ring-buffer
       default_value: "false"
       usage: Use the perf ring buffer instead of the bpf ring buffer
@@ -262,5 +321,8 @@ options:
         Resolve UIDs to user names for processes running in host namespace
     - name: verbose
       default_value: "0"
+      usage: deprecated alias for --verifier-log-level
+    - name: verifier-log-level
+      default_value: "0"
       usage: |
-        set verbosity level for eBPF verifier dumps. Pass 0 for silent, 1 for truncated logs, 2 for a full dump
+        set eBPF verifier log level. Pass 0 for silent, 1 for truncated logs, 2 for a full dump

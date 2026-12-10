@@ -116,27 +116,50 @@ type TracingPolicy interface {
 	TpInfo() string
 }
 
-// AddTracingPolicy adds a new sensor based on a tracing policy
-// NB: if tp implements tracingpolicy.TracingPolicyNamespaced, it will be
-// treated as a namespaced policy
-func (h *Manager) AddTracingPolicy(ctx context.Context, tp tracingpolicy.TracingPolicy) error {
-	var namespace string
-	if tpNs, ok := tp.(tracingpolicy.TracingPolicyNamespaced); ok {
-		namespace = tpNs.TpNamespace()
+// newTracingPolicyAdd builds the add operation for tp.
+func newTracingPolicyAdd(ctx context.Context, tp tracingpolicy.TracingPolicy) (*tracingPolicyAdd, error) {
+	ck, err := newCollectionKey(tp.TpName(), tp.TpNamespace(), tp.TpDomain())
+	if err != nil {
+		return nil, err
 	}
-	ck := collectionKey{tp.TpName(), namespace}
-	op := &tracingPolicyAdd{
+
+	return &tracingPolicyAdd{
 		ctx: ctx,
 		ck:  ck,
 		tp:  tp,
+	}, nil
+}
+
+// AddTracingPolicy adds a new sensor based on a tracing policy
+func (h *Manager) AddTracingPolicy(ctx context.Context, tp tracingpolicy.TracingPolicy) error {
+	return h.AddTracingPolicyWithState(ctx, tp, EnabledState)
+}
+
+// AddTracingPolicyWithState adds a new sensor based on a tracing policy and
+// controls its initial state. A disabled policy remains registered and can
+// subsequently be enabled with EnableTracingPolicy. A skipped policy is
+// tracked without creating sensors or policy filter state.
+func (h *Manager) AddTracingPolicyWithState(ctx context.Context, tp tracingpolicy.TracingPolicy, state TracingPolicyState) error {
+	if state != EnabledState && state != DisabledState && state != SkippedState {
+		return fmt.Errorf("invalid initial tracing policy state: %v", state)
 	}
 
+	op, err := newTracingPolicyAdd(ctx, tp)
+	if err != nil {
+		return err
+	}
+
+	op.state = state
 	return h.handler.addTracingPolicy(op)
 }
 
 // DeleteTracingPolicy deletes a new sensor based on a tracing policy
-func (h *Manager) DeleteTracingPolicy(ctx context.Context, name string, namespace string) error {
-	ck := collectionKey{name, namespace}
+func (h *Manager) DeleteTracingPolicy(ctx context.Context, name string, namespace string, domain string) error {
+	ck, err := newCollectionKey(name, namespace, domain)
+	if err != nil {
+		return err
+	}
+
 	op := &tracingPolicyDelete{
 		ctx: ctx,
 		ck:  ck,
@@ -145,27 +168,40 @@ func (h *Manager) DeleteTracingPolicy(ctx context.Context, name string, namespac
 	return h.handler.deleteTracingPolicy(op)
 }
 
-func (h *Manager) EnableTracingPolicy(_ context.Context, name, namespace string) error {
-	ck := collectionKey{name, namespace}
-	var enable = true
-	return h.handler.configureTracingPolicy(ck, nil, &enable)
+func (h *Manager) EnableTracingPolicy(_ context.Context, name, namespace, domain string) error {
+	ck, err := newCollectionKey(name, namespace, domain)
+	if err != nil {
+		return err
+	}
+	return h.handler.configureTracingPolicy(ck, nil, new(true))
 }
 
-func (h *Manager) DisableTracingPolicy(_ context.Context, name, namespace string) error {
-	ck := collectionKey{name, namespace}
-	var enable = false
-	return h.handler.configureTracingPolicy(ck, nil, &enable)
+func (h *Manager) DisableTracingPolicy(_ context.Context, name, namespace, domain string) error {
+	ck, err := newCollectionKey(name, namespace, domain)
+	if err != nil {
+		return err
+	}
+	return h.handler.configureTracingPolicy(ck, nil, new(false))
 }
 
 func (h *Manager) ConfigureTracingPolicy(_ context.Context, conf *tetragon.ConfigureTracingPolicyRequest) error {
-	ck := collectionKey{conf.GetName(), conf.GetNamespace()}
+	ck, err := newCollectionKey(conf.GetName(), conf.GetNamespace(), conf.GetDomain())
+	if err != nil {
+		return err
+	}
 	return h.handler.configureTracingPolicy(ck, conf.Mode, conf.Enable)
 }
 
 // ListTracingPolicies returns a list of the active tracing policies
-func (h *Manager) ListTracingPolicies(_ context.Context) (*tetragon.ListTracingPoliciesResponse, error) {
+func (h *Manager) ListTracingPolicies(_ context.Context, domain string) (*tetragon.ListTracingPoliciesResponse, error) {
 	ret := &tetragon.ListTracingPoliciesResponse{}
-	ret.Policies = h.handler.listPolicies()
+	ret.Policies = h.handler.listPolicies(domain)
+	return ret, nil
+}
+
+func (h *Manager) ListDomains(_ context.Context) (*tetragon.ListDomainsResponse, error) {
+	ret := &tetragon.ListDomainsResponse{}
+	ret.Domains = h.handler.listDomains()
 	return ret, nil
 }
 
@@ -235,9 +271,10 @@ type Manager struct {
 
 // tracingPolicyAdd adds a sensor based on a the provided tracing policy
 type tracingPolicyAdd struct {
-	ctx context.Context
-	ck  collectionKey
-	tp  tracingpolicy.TracingPolicy
+	ctx   context.Context
+	ck    collectionKey
+	tp    tracingpolicy.TracingPolicy
+	state TracingPolicyState
 }
 
 type tracingPolicyDelete struct {

@@ -47,12 +47,13 @@ To read more about Tetragon configuration, please check our reference pages:
 * For Kubernetes deployments, see the [Helm chart]({{< ref "/docs/reference/helm-chart" >}}) reference.
 * For Container or systemd deployments, see the [Daemon configuration]({{< ref "/docs/reference/daemon-configuration" >}})
 reference.
+* To secure the gRPC API with TLS or mTLS, see [gRPC TLS / mTLS]({{< ref "/docs/installation/grpc-tls" >}}).
 
 ## Enable Process Credentials
 
 On Linux each process has various associated user, group IDs and capabilities
 known as process credentials. To enable visility into [process_credentials]({{< ref "/docs/reference/grpc-api#processcredentials" >}}),
-run Tetragon with `enable-process-creds` setting set.
+run Tetragon with `enable-process-cred` setting set.
 
 {{< tabpane lang=shell >}}
 

@@ -11,7 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/build"
 	"github.com/cilium/tetragon/pkg/config"
+	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/option"
+	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/sensors"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
 )
@@ -22,14 +26,414 @@ func checkCrd(t *testing.T, crd string) error {
 		t.Fatalf("failed to parse tracingpolicy: %s", err)
 	}
 
-	_, err = sensors.GetMergedSensorFromParserPolicy(tp)
+	_, err = sensors.SensorsFromPolicy(tp, policyfilter.NoFilterID)
 	return err
 }
 
+func TestValidateSubStringSelectorFeatures(t *testing.T) {
+	tests := []struct {
+		name          string
+		operator      string
+		kfunc         string
+		selectorSpecs []v1alpha1.KProbeSelector
+		macros        map[string]v1alpha1.KProbeSelector
+	}{
+		{
+			name:     "direct SubString selector",
+			operator: "SubString",
+			kfunc:    "bpf_strnstr",
+			selectorSpecs: []v1alpha1.KProbeSelector{{
+				MatchArgs: []v1alpha1.ArgSelector{{Operator: "SubString"}},
+			}},
+		},
+		{
+			name:     "direct SubStringIgnCase selector",
+			operator: "SubStringIgnCase",
+			kfunc:    "bpf_strncasestr",
+			selectorSpecs: []v1alpha1.KProbeSelector{{
+				MatchArgs: []v1alpha1.ArgSelector{{Operator: "SubStringIgnCase"}},
+			}},
+		},
+		{
+			name:          "macro SubString selector",
+			operator:      "SubString",
+			kfunc:         "bpf_strnstr",
+			selectorSpecs: []v1alpha1.KProbeSelector{{Macros: []string{"substring"}}},
+			macros: map[string]v1alpha1.KProbeSelector{
+				"substring": {
+					MatchArgs: []v1alpha1.ArgSelector{{Operator: "SubString"}},
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, appendMacrosSelectors(test.selectorSpecs, test.macros))
+			err := validateSubStringSelectorFeatures(test.selectorSpecs)
+			if bpf.HasKfunc(test.kfunc) {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, "can't use "+test.operator+" operator, no kernel support")
+			}
+			require.Equal(t, test.operator, test.selectorSpecs[0].MatchArgs[0].Operator)
+		})
+	}
+}
+
+// Without large programs (old kernels or --force-small-progs), the BPF objects
+// can't send signals, so Sigkill and Signal actions must be rejected instead of
+// silently ignored.
+func TestValidateSignalActionsSmallProgs(t *testing.T) {
+	forceSmallProgs := option.Config.ForceSmallProgs
+	option.Config.ForceSmallProgs = true
+	t.Cleanup(func() { option.Config.ForceSmallProgs = forceSmallProgs })
+
+	tests := []struct {
+		name    string
+		spec    string
+		wantErr bool
+	}{
+		{"kprobe Sigkill", `
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    selectors:
+    - matchActions:
+      - action: Sigkill`, true},
+		{"kprobe Signal", `
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    selectors:
+    - matchActions:
+      - action: Signal
+        argSig: 9`, true},
+		{"kprobe return Sigkill", `
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    return: true
+    returnArg:
+      index: 0
+      type: int
+    selectors:
+    - matchReturnActions:
+      - action: Sigkill`, true},
+		{"kprobe Sigkill from macro", `
+  selectorsMacros:
+    kill:
+      matchActions:
+      - action: Sigkill
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    selectors:
+    - macros: ["kill"]`, true},
+		{"uprobe Sigkill", `
+  uprobes:
+  - path: "/proc/self/exe"
+    symbols: ["main"]
+    selectors:
+    - matchActions:
+      - action: Sigkill`, true},
+		{"tracepoint Sigkill", `
+  tracepoints:
+  - subsystem: "raw_syscalls"
+    event: "sys_enter"
+    selectors:
+    - matchActions:
+      - action: Sigkill`, true},
+		{"kprobe Post", `
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    selectors:
+    - matchActions:
+      - action: Post`, false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := checkCrd(t, "apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: signal-actions\nspec:"+test.spec+"\n")
+			if test.wantErr {
+				require.ErrorContains(t, err, "sigkill and signal actions require large progs support")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateReturnArgsActions(t *testing.T) {
+	returnArgs := []v1alpha1.ArgSelector{{Index: 0, Operator: "Equal", Values: []string{"0"}}}
+	actions := []v1alpha1.ActionSelector{{Action: "Sigkill"}}
+	tests := []struct {
+		name          string
+		selectorSpecs []v1alpha1.KProbeSelector
+		macros        map[string]v1alpha1.KProbeSelector
+		wantErr       string
+	}{
+		{
+			name:          "matchReturnArgs with matchActions",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchReturnArgs: returnArgs, MatchActions: actions}},
+			wantErr:       "selectors[0]: matchActions can't be combined with matchReturnArgs",
+		},
+		{
+			name:          "matchActions added by macro",
+			selectorSpecs: []v1alpha1.KProbeSelector{{}, {MatchReturnArgs: returnArgs, Macros: []string{"kill"}}},
+			macros:        map[string]v1alpha1.KProbeSelector{"kill": {MatchActions: actions}},
+			wantErr:       "selectors[1]: matchActions can't be combined with matchReturnArgs",
+		},
+		{
+			name:          "matchActions before matchReturnArgs",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchActions: actions}, {MatchReturnArgs: returnArgs}},
+			wantErr:       "selectors[0]: matchActions can't be combined with matchReturnArgs in the same hook (selectors[1] has matchReturnArgs)",
+		},
+		{
+			name:          "matchActions after matchReturnArgs",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchReturnArgs: returnArgs}, {}, {MatchActions: actions}},
+			wantErr:       "selectors[2]: matchActions can't be combined with matchReturnArgs in the same hook (selectors[0] has matchReturnArgs)",
+		},
+		{
+			name:          "matchReturnArgs with matchReturnActions",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchReturnArgs: returnArgs, MatchReturnActions: actions}},
+		},
+		{
+			name:          "matchActions and matchReturnActions in different selectors",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchActions: actions}, {MatchReturnActions: actions}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, appendMacrosSelectors(test.selectorSpecs, test.macros))
+			err := validateReturnArgsActions(test.selectorSpecs)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestKprobeValidationReturnArgsWithActions(t *testing.T) {
+	crd := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "return-args-actions"
+spec:
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    return: true
+    returnArg:
+      index: 0
+      type: int
+    selectors:
+    - matchReturnArgs:
+      - index: 0
+        operator: Equal
+        values: ["0"]
+      matchActions:
+      - action: Post
+`
+
+	err := checkCrd(t, crd)
+	require.ErrorContains(t, err, "selectors[0]: matchActions can't be combined with matchReturnArgs")
+}
+
+func TestValidateReturnSelectors(t *testing.T) {
+	returnArgs := []v1alpha1.ArgSelector{{Index: 0, Operator: "Equal", Values: []string{"0"}}}
+	actions := []v1alpha1.ActionSelector{{Action: "Post"}}
+	tests := []struct {
+		name          string
+		selectorSpecs []v1alpha1.KProbeSelector
+		macros        map[string]v1alpha1.KProbeSelector
+		hasReturn     bool
+		wantErr       string
+	}{
+		{
+			name:          "matchReturnArgs without return",
+			selectorSpecs: []v1alpha1.KProbeSelector{{}, {MatchReturnArgs: returnArgs}},
+			wantErr:       "selectors[1]: matchReturnArgs requires return: true",
+		},
+		{
+			name:          "matchReturnActions without return",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchReturnActions: actions}},
+			wantErr:       "selectors[0]: matchReturnActions requires return: true",
+		},
+		{
+			name:          "matchReturnArgs added by macro without return",
+			selectorSpecs: []v1alpha1.KProbeSelector{{Macros: []string{"ret"}}},
+			macros:        map[string]v1alpha1.KProbeSelector{"ret": {MatchReturnArgs: returnArgs}},
+			wantErr:       "selectors[0]: matchReturnArgs requires return: true",
+		},
+		{
+			name:          "return selectors with return",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchReturnArgs: returnArgs, MatchReturnActions: actions}},
+			hasReturn:     true,
+		},
+		{
+			name:          "entry selectors without return",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchActions: actions}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, appendMacrosSelectors(test.selectorSpecs, test.macros))
+			err := validateReturnSelectors(test.selectorSpecs, test.hasReturn)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestKprobeValidationReturnSelectorsWithoutReturn(t *testing.T) {
+	crd := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "return-selectors-without-return"
+spec:
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    selectors:
+    - matchReturnArgs:
+      - index: 0
+        operator: Equal
+        values: ["0"]
+`
+
+	err := checkCrd(t, crd)
+	require.ErrorContains(t, err, "selectors[0]: matchReturnArgs requires return: true")
+}
+
+func TestValidateKprobeReturnOverride(t *testing.T) {
+	override := []v1alpha1.ActionSelector{{Action: "Post"}, {Action: "Override", ArgError: -1}}
+	tests := []struct {
+		name          string
+		selectorSpecs []v1alpha1.KProbeSelector
+		macros        map[string]v1alpha1.KProbeSelector
+		wantErr       error
+		wantIndex     string
+	}{
+		{
+			name:          "Override in matchReturnActions",
+			selectorSpecs: []v1alpha1.KProbeSelector{{}, {MatchReturnActions: override}},
+			wantErr:       ErrReturnOverride,
+			wantIndex:     "selectors[1].matchReturnActions[1]",
+		},
+		{
+			name:          "Override in matchReturnActions added by macro",
+			selectorSpecs: []v1alpha1.KProbeSelector{{Macros: []string{"override"}}},
+			macros:        map[string]v1alpha1.KProbeSelector{"override": {MatchReturnActions: override}},
+			wantErr:       ErrReturnOverride,
+		},
+		{
+			name:          "Override in matchActions",
+			selectorSpecs: []v1alpha1.KProbeSelector{{MatchActions: override, MatchReturnActions: []v1alpha1.ActionSelector{{Action: "Post"}}}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, appendMacrosSelectors(test.selectorSpecs, test.macros))
+			err := validateKprobeReturnOverride(test.selectorSpecs)
+			require.ErrorIs(t, err, test.wantErr)
+			if test.wantIndex != "" {
+				require.ErrorContains(t, err, test.wantIndex)
+			}
+		})
+	}
+}
+
+func TestKprobeValidationReturnOverride(t *testing.T) {
+	crd := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "return-override"
+spec:
+  kprobes:
+  - call: "sys_getcpu"
+    syscall: true
+    return: true
+    returnArg:
+      index: 0
+      type: int
+    selectors:
+    - matchReturnActions:
+      - action: Override
+        argError: -1
+`
+
+	err := checkCrd(t, crd)
+	require.ErrorIs(t, err, ErrReturnOverride)
+}
+
+func TestValidateOverrideSecurityZeroArgError(t *testing.T) {
+	override := func(argError int32) []v1alpha1.ActionSelector {
+		return []v1alpha1.ActionSelector{{Action: "Post"}, {Action: "Override", ArgError: argError}}
+	}
+	tests := []struct {
+		name      string
+		funcName  string
+		syscall   bool
+		sels      []v1alpha1.KProbeSelector
+		wantErr   error
+		wantIndex string
+	}{
+		{
+			name:      "security_ hook with argError 0",
+			funcName:  "security_file_open",
+			sels:      []v1alpha1.KProbeSelector{{}, {MatchActions: override(0)}},
+			wantErr:   ErrOverrideZeroArgError,
+			wantIndex: "selectors[1].matchActions[1]",
+		},
+		{
+			name:     "security_ hook with argError unset",
+			funcName: "security_file_open",
+			sels:     []v1alpha1.KProbeSelector{{MatchActions: []v1alpha1.ActionSelector{{Action: "Override"}}}},
+			wantErr:  ErrOverrideZeroArgError,
+		},
+		{
+			name:     "security_ hook with non-zero argError",
+			funcName: "security_file_open",
+			sels:     []v1alpha1.KProbeSelector{{MatchActions: override(-1)}},
+		},
+		{
+			name:     "syscall with argError 0",
+			funcName: "sys_getcpu",
+			syscall:  true,
+			sels:     []v1alpha1.KProbeSelector{{MatchActions: override(0)}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.wantErr == nil && (!bpf.HasModifyReturn() || !bpf.HasOverrideHelper()) {
+				t.Skip("fmod_ret or bpf_override_return not available")
+			}
+			spec := &v1alpha1.KProbeSpec{Call: test.funcName, Syscall: test.syscall, Selectors: test.sels}
+			err := validateOverride(spec, test.funcName, false)
+			require.ErrorIs(t, err, test.wantErr)
+			if test.wantIndex != "" {
+				require.ErrorContains(t, err, test.wantIndex)
+			}
+		})
+	}
+}
+
 func TestKprobeValidationListWrongSyscallName(t *testing.T) {
-
 	// messed up syscall name in the list
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -50,9 +454,7 @@ spec:
 }
 
 func TestKprobeValidationListWrongOverride(t *testing.T) {
-
 	// override on non override-able functions in list
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -78,9 +480,7 @@ spec:
 }
 
 func TestKprobeValidationListWrongName(t *testing.T) {
-
 	// wrong list name reference in kprobe's call
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -102,9 +502,7 @@ spec:
 }
 
 func TestKprobeValidationListGeneratedSyscallsNotEmpty(t *testing.T) {
-
 	// not empty values for generated syscalls list
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -126,9 +524,7 @@ spec:
 }
 
 func TestKprobeValidationListGeneratedFtraceNotEmpty(t *testing.T) {
-
 	// not empty values for generated ftrace list
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -150,9 +546,7 @@ spec:
 }
 
 func TestKprobeValidationListGeneratedFtraceNoPattern(t *testing.T) {
-
 	// no pattern specified for generated ftrace list
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -170,9 +564,7 @@ spec:
 	require.Error(t, err)
 }
 func TestKprobeValidationWrongSyscallName(t *testing.T) {
-
 	// messed up syscall name in kprobe's call
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -188,9 +580,7 @@ spec:
 }
 
 func TestKprobeValidationWrongOverride(t *testing.T) {
-
 	// override on non override-able functions in list
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -210,9 +600,7 @@ spec:
 }
 
 func TestKprobeValidationNonSyscallOverride(t *testing.T) {
-
 	// override on non syscall (non override-able) function
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -236,30 +624,85 @@ spec:
 
 }
 
-func TestKprobeValidationMissingReturnArg(t *testing.T) {
+func forceLargeProgs(t *testing.T) {
+	t.Helper()
 
-	// missing returnArg while having return: true
+	origForceLargeProgs := option.Config.ForceLargeProgs
+	origForceSmallProgs := option.Config.ForceSmallProgs
+	option.Config.ForceLargeProgs = true
+	option.Config.ForceSmallProgs = false
+	t.Cleanup(func() {
+		option.Config.ForceLargeProgs = origForceLargeProgs
+		option.Config.ForceSmallProgs = origForceSmallProgs
+	})
+}
 
-	crd := `
-apiVersion: cilium.io/v1alpha1
-kind: TracingPolicy
-metadata:
-  name: "missing-returnarg"
-spec:
-  kprobes:
-  - call: "sys_openat"
-    return: true
-    syscall: true
-`
+func TestKprobeValidationReturnArgActionSocketTracking(t *testing.T) {
+	forceLargeProgs(t)
 
-	err := checkCrd(t, crd)
-	require.Error(t, err)
+	tests := []struct {
+		name   string
+		action string
+	}{
+		{name: "tracksock", action: "TrackSock"},
+		{name: "untracksock", action: "UntrackSock"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kp := &v1alpha1.KProbeSpec{
+				Call:            "sys_dup",
+				Syscall:         true,
+				Return:          true,
+				ReturnArg:       &v1alpha1.KProbeArg{Index: 0, Type: "int"},
+				ReturnArgAction: tt.action,
+			}
+			in := &addKprobeIn{policyName: "return-arg-action-" + tt.name}
+
+			id, err := addKprobe("sys_dup", 0, kp, in, hasMaps{})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := genericKprobeTable.RemoveEntry(id)
+				require.NoError(t, err)
+			})
+		})
+	}
+}
+
+func TestKprobeValidationReturnArgActionPost(t *testing.T) {
+	forceLargeProgs(t)
+
+	kp := &v1alpha1.KProbeSpec{
+		Call:            "sys_dup",
+		Syscall:         true,
+		Return:          true,
+		ReturnArg:       &v1alpha1.KProbeArg{Index: 0, Type: "int"},
+		ReturnArgAction: "Post",
+	}
+	in := &addKprobeIn{policyName: "return-arg-action-post"}
+
+	_, err := addKprobe("sys_dup", 0, kp, in, hasMaps{})
+	require.ErrorContains(t, err, "omit returnArgAction or use 'TrackSock'/'UntrackSock'")
+}
+
+func TestKprobeValidationReturnArgActionInvalid(t *testing.T) {
+	forceLargeProgs(t)
+
+	kp := &v1alpha1.KProbeSpec{
+		Call:            "sys_dup",
+		Syscall:         true,
+		Return:          true,
+		ReturnArg:       &v1alpha1.KProbeArg{Index: 0, Type: "int"},
+		ReturnArgAction: "Bogus",
+	}
+	in := &addKprobeIn{policyName: "return-arg-action-invalid"}
+
+	_, err := addKprobe("sys_dup", 0, kp, in, hasMaps{})
+	require.ErrorContains(t, err, "ReturnArgAction type 'Bogus' unsupported")
 }
 
 func TestKprobeLTOp(t *testing.T) {
-
 	// missing returnArg while having return: true
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -288,9 +731,7 @@ spec:
 }
 
 func TestKprobeGTOp(t *testing.T) {
-
 	// missing returnArg while having return: true
-
 	crd := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -320,6 +761,8 @@ spec:
 
 // Test that tracing policy max tags
 func TestTracingPolicyTagsMax(t *testing.T) {
+	// NB: validation tests require k8s
+	build.SkipIfK8sDisabled(t)
 	// Ensure that CRD fail if tags > 16
 	crd1 := `
 apiVersion: cilium.io/v1alpha1

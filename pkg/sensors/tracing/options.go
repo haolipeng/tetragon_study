@@ -43,10 +43,15 @@ func overrideMethodParse(s string) OverrideMethod {
 }
 
 type specOptions struct {
-	DisableKprobeMulti bool
-	DisableUprobeMulti bool
-	OverrideMethod     OverrideMethod
-	policyMode         policyconf.Mode
+	DisableKprobeMulti   bool
+	DisableUprobeMulti   bool
+	SleepablePreloadSize int
+	SleepableOffloadSize int
+	UprobeHeapSize       int
+	FentryHeapSize       int
+	LsmHeapSize          int
+	OverrideMethod       OverrideMethod
+	policyMode           policyconf.Mode
 }
 
 type opt struct {
@@ -57,6 +62,7 @@ func newDefaultSpecOptions() *specOptions {
 	return &specOptions{
 		DisableKprobeMulti: false,
 		OverrideMethod:     OverrideMethodDefault,
+		policyMode:         policyconf.UnsetMode,
 	}
 }
 
@@ -91,6 +97,71 @@ var opts = map[string]opt{
 				return err
 			}
 			options.policyMode = mode
+			return nil
+		},
+	},
+	option.KeySleepablePreloadSize: {
+		set: func(str string, options *specOptions) (err error) {
+			size, err := strconv.Atoi(str)
+			if err != nil {
+				return err
+			}
+			if size <= 0 {
+				return fmt.Errorf("sleepable-preload-size must be positive, got %d", size)
+			}
+			options.SleepablePreloadSize = size
+			return nil
+		},
+	},
+	option.KeySleepableOffloadSize: {
+		set: func(str string, options *specOptions) (err error) {
+			size, err := strconv.Atoi(str)
+			if err != nil {
+				return err
+			}
+			if size <= 0 {
+				return fmt.Errorf("sleepable-offload-size must be positive, got %d", size)
+			}
+			options.SleepableOffloadSize = size
+			return nil
+		},
+	},
+	option.KeyUprobeHeapSize: {
+		set: func(str string, options *specOptions) (err error) {
+			size, err := strconv.Atoi(str)
+			if err != nil {
+				return err
+			}
+			if err := option.ValidateHeapSize(option.KeyUprobeHeapSize, size); err != nil {
+				return err
+			}
+			options.UprobeHeapSize = size
+			return nil
+		},
+	},
+	option.KeyFentryHeapSize: {
+		set: func(str string, options *specOptions) (err error) {
+			size, err := strconv.Atoi(str)
+			if err != nil {
+				return err
+			}
+			if err := option.ValidateHeapSize(option.KeyFentryHeapSize, size); err != nil {
+				return err
+			}
+			options.FentryHeapSize = size
+			return nil
+		},
+	},
+	option.KeyLsmHeapSize: {
+		set: func(str string, options *specOptions) (err error) {
+			size, err := strconv.Atoi(str)
+			if err != nil {
+				return err
+			}
+			if err := option.ValidateHeapSize(option.KeyLsmHeapSize, size); err != nil {
+				return err
+			}
+			options.LsmHeapSize = size
 			return nil
 		},
 	},

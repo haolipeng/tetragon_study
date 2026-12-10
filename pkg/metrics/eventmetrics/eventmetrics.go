@@ -41,9 +41,10 @@ var (
 )
 
 var (
-	// Preserve label name "type" while using constrained values from EventTypeLabel.
+	// Same as metrics.EventTypeLabel, extended with "unknown" for events
+	// whose type could not be determined.
 	eventTypeLabel = metrics.ConstrainedLabel{
-		Name:   "type",
+		Name:   metrics.EventTypeLabel.Name,
 		Values: append(slices.Clone(metrics.EventTypeLabel.Values), "unknown"),
 	}
 
@@ -58,7 +59,11 @@ var (
 	MissedEvents = metrics.MustNewCustomCounter(metrics.NewOpts(
 		consts.MetricsNamespace, "bpf", "missed_events_total",
 		"Number of Tetragon perf events that are failed to be sent from the kernel.",
-		nil, []metrics.ConstrainedLabel{metrics.OpCodeLabel, perfEventErrorLabel}, nil,
+		nil, []metrics.ConstrainedLabel{
+			metrics.OpCodeLabel,
+			metrics.OpCodeNameLabel,
+			perfEventErrorLabel,
+		}, nil,
 	))
 	FlagCount = metrics.MustNewCounter(
 		metrics.NewOpts(
@@ -88,6 +93,12 @@ var (
 		"Number of events missing process info.",
 		nil, nil, nil,
 	), nil)
+
+	FieldFilterFailed = metrics.MustNewCounter(metrics.NewOpts(
+		consts.MetricsNamespace, "", "field_filter_failed_total",
+		"Number of events dropped due to field filter failure.",
+		nil, nil, nil,
+	), nil)
 )
 
 func RegisterHealthMetrics(group metrics.Group) {
@@ -96,6 +107,7 @@ func RegisterHealthMetrics(group metrics.Group) {
 		NotifyOverflowedEvents,
 		NewBPFCollector(),
 		missingProcessInfo,
+		FieldFilterFailed,
 	)
 }
 
@@ -173,6 +185,10 @@ func handleProcessedEvent(pInfo *tracingpolicy.PolicyInfo, processedEvent any) {
 }
 
 func ProcessEvent(originalEvent any, processedEvent any) {
+	if option.Config.MetricsServer == "" || !option.Config.EnableEventMetrics {
+		return
+	}
+
 	handleOriginalEvent(originalEvent)
 
 	var policyInfo tracingpolicy.PolicyInfo

@@ -7,6 +7,7 @@ package tracing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,17 +16,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/containerd/cgroups/v3"
-	cgroupsv1 "github.com/containerd/cgroups/v3/cgroup1"
-	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
-	"github.com/google/uuid"
-	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cilium/tetragon/pkg/api/tracingapi"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/build"
 	tgcgroups "github.com/cilium/tetragon/pkg/cgroups"
 	grpcexec "github.com/cilium/tetragon/pkg/grpc/exec"
 	"github.com/cilium/tetragon/pkg/grpc/tracing"
@@ -46,52 +44,43 @@ import (
 )
 
 func createCgroup(t *testing.T, dir string, pids ...uint64) policyfilter.CgroupID {
-	cgMode := cgroups.Mode()
-	var path string
+	cgMode, err := tgcgroups.DetectCgroupMode()
+	require.NoError(t, err)
+	cgroupFs := tgcgroups.GetCgroupFSPath()
+	var parent, path string
 	switch cgMode {
-	case cgroups.Unified:
-		cgroupFs := "/sys/fs/cgroup"
-		res := cgroupsv2.Resources{}
-		m, err := cgroupsv2.NewSystemd("/", dir, -1, &res)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			m.DeleteSystemd()
-		})
-		for _, pid := range pids {
-			err = m.AddProc(pid)
-			require.NoError(t, err)
-		}
+	case tgcgroups.CGROUP_UNIFIED:
 		// Example: sys/fs/cgroup/TestNamespacedPolicies.cgroup1.20230302145438.slice
-		path = filepath.Join(cgroupFs, dir)
-		require.NoError(t, err)
+		parent = cgroupFs
+		path = filepath.Join(parent, dir)
 
-	case cgroups.Hybrid:
-		cgroupFs := "/sys/fs/cgroup"
-		slice := "system.slice"
+	case tgcgroups.CGROUP_HYBRID:
 		// NB(kkourt): this is just for our vmtests VM
 		cmd := exec.Command("sudo", "mount", "-o", "remount,rw", cgroupFs)
 		cmd.Run()
-		control, err := cgroupsv1.New(cgroupsv1.Slice(slice, dir), &specs.LinuxResources{
-			Devices: []specs.LinuxDeviceCgroup{},
-			Memory:  &specs.LinuxMemory{},
-			CPU:     &specs.LinuxCPU{},
-			Pids:    &specs.LinuxPids{},
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			control.Delete()
-		})
-		for _, pid := range pids {
-			err = control.Add(cgroupsv1.Process{Pid: int(pid)})
-			require.NoError(t, err)
-		}
-		require.NoError(t, err)
 		// Example: "/sys/fs/cgroup/memory/system.slice/TestNamespacedPolicies.cgroup1.20230302140421.slice"
-		path = filepath.Join(cgroupFs, tgcgroups.GetCgrpControllerName(), slice, dir)
-		require.NoError(t, err)
+		parent = filepath.Join(cgroupFs, tgcgroups.GetCgrpControllerName())
+		path = filepath.Join(parent, "system.slice", dir)
 	default:
-		t.Skipf("Unsupported cgroup mode: %d", cgMode)
+		t.Skipf("Unsupported cgroup mode: %s", cgMode)
 	}
+
+	movePids := func(cgroup string) error {
+		var errs []error
+		for _, pid := range pids {
+			errs = append(errs, os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), []byte(strconv.FormatUint(pid, 10)), 0644))
+		}
+		return errors.Join(errs...)
+	}
+
+	require.NoError(t, os.MkdirAll(path, 0755))
+	t.Cleanup(func() {
+		// The processes may still be running: move them back to the parent so the
+		// cgroup can be removed.
+		movePids(parent)
+		os.Remove(path)
+	})
+	require.NoError(t, movePids(path))
 
 	if path == "" {
 		t.Fatal("createCgroup: unexpected error")
@@ -105,6 +94,13 @@ func createCgroup(t *testing.T, dir string, pids ...uint64) policyfilter.CgroupI
 
 // TestNamespacedPolicies tests namespace filtering on tracepoints and kprobes
 func TestNamespacedPolicies(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
+	oldEnableK8s := option.Config.EnableK8s
+	option.Config.EnableK8s = true
+	t.Cleanup(func() {
+		option.Config.EnableK8s = oldEnableK8s
+	})
+
 	testutils.CaptureLog(t, logger.GetLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
@@ -237,8 +233,7 @@ func TestNamespacedPolicies(t *testing.T) {
 					if ok {
 						// cast uint64 to int32 so that we can have a single
 						// runTest function.
-						x := int32(arg)
-						return &x
+						return new(int32(arg))
 					}
 				} else if execEvent, ok := x.(*grpcexec.MsgExecveEventUnix); ok {
 					if strings.HasSuffix(execEvent.Unix.Process.Filename, "lseek-pipe") {
@@ -274,10 +269,10 @@ func TestNamespacedPolicies(t *testing.T) {
 	podId1 := uuid.New()
 	podId2 := uuid.New()
 	require.NoError(t, err)
-	err = pfState.AddPodContainer(policyfilter.PodID(podId1), "ns1", "wl1", "kind1", nil,
+	err = pfState.AddPodContainer(policyfilter.PodID(podId1), "ns1", nil,
 		"pod1-container1", cgID1, podhelpers.ContainerInfo{Name: "container-name1", Repo: "container-repo1"})
 	require.NoError(t, err)
-	err = pfState.AddPodContainer(policyfilter.PodID(podId2), "ns2", "wl2", "kind2", nil,
+	err = pfState.AddPodContainer(policyfilter.PodID(podId2), "ns2", nil,
 		"pod1-container2", cgID2, podhelpers.ContainerInfo{Name: "container-name2", Repo: "container-repo2"})
 	require.NoError(t, err)
 
@@ -285,7 +280,7 @@ func TestNamespacedPolicies(t *testing.T) {
 	runTest(map[int32]int{4444: 1})
 
 	// Let's delete the tracing policy, and check that we get no events
-	err = sm.Manager.DeleteTracingPolicy(ctx, "lseek-test", "ns1")
+	err = sm.Manager.DeleteTracingPolicy(ctx, "lseek-test", "ns1", kpPolicyConf.TpDomain())
 	require.NoError(t, err)
 	runTest(map[int32]int{})
 
@@ -295,10 +290,80 @@ func TestNamespacedPolicies(t *testing.T) {
 	runTest(map[int32]int{4444: 1})
 
 	// delete policy, and see that we still don't get any events
-	err = sm.Manager.DeleteTracingPolicy(ctx, "lseek-test", "ns1")
+	err = sm.Manager.DeleteTracingPolicy(ctx, "lseek-test", "ns1", kpPolicyConf.TpDomain())
 	require.NoError(t, err)
 	runTest(map[int32]int{})
 
 	lseekPipeCmd1.Close()
 	lseekPipeCmd2.Close()
+}
+
+// TestUprobeNamespacedPolicy tests namespace filtering on uprobes
+func TestUprobeNamespacedPolicy(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
+	oldEnableK8s := option.Config.EnableK8s
+	option.Config.EnableK8s = true
+	t.Cleanup(func() {
+		option.Config.EnableK8s = oldEnableK8s
+	})
+
+	testutils.CaptureLog(t, logger.GetLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	policyfilter.TestingEnableAndReset(t)
+	sm := tuo.GetTestSensorManager(t)
+
+	// A namespaced policy may not attach a uprobe: its target is resolved in the
+	// agent's host mount namespace, so it is rejected at load.
+	upPolicyConf := tracingpolicy.GenericTracingPolicyNamespaced{
+		Metadata: v1.ObjectMeta{
+			Name:      "uprobe-test",
+			Namespace: "ns1",
+		},
+		Spec: v1alpha1.TracingPolicySpec{
+			UProbes: []v1alpha1.UProbeSpec{{
+				Path:    testutils.RepoRootPath("contrib/tester-progs/lseek-pipe"),
+				Symbols: []string{"main.main"},
+			}},
+		},
+	}
+	err := sm.Manager.AddTracingPolicy(ctx, &upPolicyConf)
+	require.ErrorContains(t, err, "uprobe")
+}
+
+// TestUsdtNamespacedPolicy verifies a namespaced policy may not attach a usdt
+// probe.
+func TestUsdtNamespacedPolicy(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
+	oldEnableK8s := option.Config.EnableK8s
+	option.Config.EnableK8s = true
+	t.Cleanup(func() {
+		option.Config.EnableK8s = oldEnableK8s
+	})
+
+	testutils.CaptureLog(t, logger.GetLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	policyfilter.TestingEnableAndReset(t)
+	sm := tuo.GetTestSensorManager(t)
+
+	// A namespaced policy may not attach a usdt probe: its target is resolved in
+	// the agent's host mount namespace, so it is rejected at load.
+	usdtPolicyConf := tracingpolicy.GenericTracingPolicyNamespaced{
+		Metadata: v1.ObjectMeta{
+			Name:      "usdt-test",
+			Namespace: "ns1",
+		},
+		Spec: v1alpha1.TracingPolicySpec{
+			Usdts: []v1alpha1.UsdtSpec{{
+				Path:     testutils.RepoRootPath("contrib/tester-progs/usdt"),
+				Provider: "test",
+				Name:     "usdt0",
+			}},
+		},
+	}
+	err := sm.Manager.AddTracingPolicy(ctx, &usdtPolicyConf)
+	require.ErrorContains(t, err, "usdt")
 }

@@ -371,6 +371,11 @@ message KprobeSockaddr {
   uint32 port = 3;
 }
 
+message KprobeSockaddrUn {
+  string family = 1;
+  string path = 2;
+}
+
 message KprobeNetDev {
   string name = 1;
 }
@@ -445,6 +450,10 @@ message KprobeBpfMap {
   string MapName = 5;
 }
 
+message KprobeError {
+  string Message = 1;
+}
+
 message SyscallId {
   uint32 id = 1;
   string abi = 2;
@@ -482,6 +491,8 @@ message KprobeArgument {
     SyscallId syscall_id = 29;
     KprobeSockaddr sockaddr_arg = 30;
     KprobeBpfProg bpf_prog_arg = 31;
+    KprobeError error_arg = 32;
+    KprobeSockaddrUn sockaddrun_arg = 33;
   }
   string label = 18;
 }
@@ -492,16 +503,18 @@ enum KprobeAction {
   // Post action creates an event (default action).
   KPROBE_ACTION_POST = 1;
   // Post action creates a mapping between file descriptors and file names.
-  KPROBE_ACTION_FOLLOWFD = 2;
+  // Deprecated and no more supported.
+  KPROBE_ACTION_FOLLOWFD = 2 [deprecated = true];
   // Sigkill action synchronously terminates the process.
   KPROBE_ACTION_SIGKILL = 3;
   // Post action removes a mapping between file descriptors and file names.
-  KPROBE_ACTION_UNFOLLOWFD = 4;
+  // Deprecated and no more supported.
+  KPROBE_ACTION_UNFOLLOWFD = 4 [deprecated = true];
   // Override action modifies the return value of the call.
   KPROBE_ACTION_OVERRIDE = 5;
   // Post action dupplicates a mapping between file descriptors and file
-  // names.
-  KPROBE_ACTION_COPYFD = 6;
+  // names. Deprecated and no more supported.
+  KPROBE_ACTION_COPYFD = 6 [deprecated = true];
   // GetURL action issue an HTTP Get request against an URL from userspace.
   KPROBE_ACTION_GETURL = 7;
   // GetURL action issue a DNS lookup against an URL from userspace.
@@ -520,6 +533,8 @@ enum KprobeAction {
   KPROBE_ACTION_CLEANUPENFORCERNOTIFICATION = 14;
   // Set action sets first USDT argument
   KPROBE_ACTION_SET = 15;
+  // UpdateState action updates a policy state variable.
+  KPROBE_ACTION_UPDATE_STATE = 16;
 }
 
 message ProcessKprobe {
@@ -600,6 +615,8 @@ message ProcessUprobe {
   KprobeAction action = 12;
   // Data definition of the observed uprobe.
   repeated KprobeArgument data = 13;
+  // User-mode stack trace to the call.
+  repeated StackTraceEntry user_stack_trace = 14;
 }
 
 message ProcessUsdt {
@@ -673,6 +690,7 @@ enum HealthStatusResult {
   HEALTH_STATUS_RUNNING = 1;
   HEALTH_STATUS_STOPPED = 2;
   HEALTH_STATUS_ERROR = 3;
+  HEALTH_STATUS_INITIALIZING = 4;
 }
 
 message GetHealthStatusRequest {

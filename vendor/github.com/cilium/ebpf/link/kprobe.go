@@ -33,8 +33,9 @@ type KprobeOptions struct {
 	// Increase the maximum number of concurrent invocations of a kretprobe.
 	// Required when tracing some long running functions in the kernel.
 	//
-	// Deprecated: this setting forces the use of an outdated kernel API and is not portable
-	// across kernel versions.
+	// Warning: this setting forces the use of an outdated kernel API and is
+	// not portable across kernel versions. On supported kernels, consider using
+	// fexit programs instead, as they don't have this MaxActive limitation.
 	RetprobeMaxActive int
 	// Prefix used for the event name if the kprobe must be attached using tracefs.
 	// The group name will be formatted as `<prefix>_<randomstr>`.
@@ -47,6 +48,20 @@ func (ko *KprobeOptions) cookie() uint64 {
 		return 0
 	}
 	return ko.Cookie
+}
+
+// SyscallWrapper returns the platform-specific kernel wrapper symbol for
+// syscall. If syscall already has the current platform's prefix, it's returned
+// unchanged.
+//
+// For example, on amd64, an input of "sys_open" will return "__x64_sys_open".
+func SyscallWrapper(syscall string) string {
+	prefix := linux.PlatformPrefix()
+	if prefix == "" || strings.HasPrefix(syscall, prefix) {
+		return syscall
+	}
+
+	return prefix + syscall
 }
 
 // Kprobe attaches the given eBPF program to a perf event that fires when the

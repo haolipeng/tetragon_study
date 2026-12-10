@@ -12,12 +12,12 @@ const (
 )
 
 const (
-	ActionPost                        = 0
-	ActionFollowFd                    = 1
-	ActionSigKill                     = 2
-	ActionUnfollowFd                  = 3
-	ActionOverride                    = 4
-	ActionCopyFd                      = 5
+	ActionPost = 0
+	// ActionFollowFd                    = 1 deprecated
+	ActionSigKill = 2
+	// ActionUnfollowFd                  = 3 deprecated
+	ActionOverride = 4
+	// ActionCopyFd                      = 5 deprecated
 	ActionGetUrl                      = 6
 	ActionLookupDns                   = 7
 	ActionNoPost                      = 8
@@ -27,6 +27,7 @@ const (
 	ActionNotifyEnforcer              = 12
 	ActionCleanupEnforcerNotification = 13
 	ActionSet                         = 14
+	ActionUpdateState                 = 15
 )
 
 const (
@@ -47,17 +48,25 @@ type MsgLoader struct {
 }
 
 type MsgGenericKprobe struct {
-	Common        processapi.MsgCommon
-	ProcessKey    processapi.MsgExecveKey
-	Namespaces    processapi.MsgNamespaces
-	Capabilities  processapi.MsgCapabilities
-	FuncId        uint64
-	RetProbeId    uint64
-	ActionId      uint64
-	ActionArgId   uint32
-	Tid           uint32 // The recorded TID that triggered the event
-	KernelStackID int64
-	UserStackID   int64
+	Common        processapi.MsgCommon       `align:"common"`
+	ProcessKey    processapi.MsgExecveKey    `align:"current"`
+	Namespaces    processapi.MsgNamespaces   `align:"ns"`
+	Capabilities  processapi.MsgCapabilities `align:"caps"`
+	FuncId        uint64                     `align:"func_id"`
+	RetProbeId    uint64                     `align:"retprobe_id"`
+	ActionId      uint64                     `align:"action"`
+	ActionArgId   uint32                     `align:"action_arg_id"`
+	Tid           uint32                     `align:"tid"` // The recorded TID that triggered the event
+	KernelStackID int64                      `align:"kernel_stack_id"`
+	UserStackID   int64                      `align:"user_stack_id"`
+}
+
+func (m MsgGenericKprobe) HasKernelStack() bool {
+	return m.Common.Flags&processapi.MSG_COMMON_FLAG_KERNEL_STACKTRACE != 0
+}
+
+func (m MsgGenericKprobe) HasUserStack() bool {
+	return m.Common.Flags&processapi.MSG_COMMON_FLAG_USER_STACKTRACE != 0
 }
 
 type MsgGenericKprobeArgPath struct {
@@ -147,6 +156,20 @@ func (m MsgGenericKprobeArgUInt) GetIndex() uint64 {
 }
 
 func (m MsgGenericKprobeArgUInt) IsReturnArg() bool {
+	return m.Index == ReturnArgIndex
+}
+
+type MsgGenericKprobeArgError struct {
+	Index   uint64
+	Message string
+	Label   string
+}
+
+func (m MsgGenericKprobeArgError) GetIndex() uint64 {
+	return m.Index
+}
+
+func (m MsgGenericKprobeArgError) IsReturnArg() bool {
 	return m.Index == ReturnArgIndex
 }
 
@@ -263,6 +286,13 @@ type MsgGenericKprobeSockaddr struct {
 	SinAddr   [2]uint64
 }
 
+type MsgGenericKprobeSockaddrUn struct {
+	Family     uint16
+	IsAbstract bool
+	PathLen    uint8
+	Path       [108]byte
+}
+
 type MsgGenericKprobeArgSockaddr struct {
 	Index     uint64
 	SinFamily uint16
@@ -276,6 +306,21 @@ func (m MsgGenericKprobeArgSockaddr) GetIndex() uint64 {
 }
 
 func (m MsgGenericKprobeArgSockaddr) IsReturnArg() bool {
+	return m.Index == ReturnArgIndex
+}
+
+type MsgGenericKprobeArgSockaddrUn struct {
+	Index  uint64
+	Family uint16
+	Path   string
+	Label  string
+}
+
+func (m MsgGenericKprobeArgSockaddrUn) GetIndex() uint64 {
+	return m.Index
+}
+
+func (m MsgGenericKprobeArgSockaddrUn) IsReturnArg() bool {
 	return m.Index == ReturnArgIndex
 }
 
@@ -641,6 +686,7 @@ const (
 	EventConfigMaxUsdtArgs = 8
 	EventConfigMaxRegArgs  = 8
 	MaxBTFArgDepth         = 10 // Artificial value for compilation, may be extended
+	MaxAccessibleArgs      = 5  // Maximum reachable arg index in function signature. Should match MAX_ACCESSIBLE_ARGS in bpf code.
 )
 
 type EventConfig struct {
@@ -655,7 +701,7 @@ type EventConfig struct {
 	ArgReturnAction int32                                            `align:"argreturnaction"`
 	PolicyID        uint32                                           `align:"policy_id"`
 	Flags           uint32                                           `align:"flags"`
-	Pad             uint32                                           `align:"pad"`
+	SelStatsBase    uint32                                           `align:"selector_stats_base"`
 	BTFArg          [EventConfigMaxArgs][MaxBTFArgDepth]ConfigBTFArg `align:"btf_arg"`
 	UsdtArg         [EventConfigMaxUsdtArgs]ConfigUsdtArg            `align:"usdt_arg"`
 	RegArg          [EventConfigMaxRegArgs]ConfigRegArg              `align:"reg_arg"`

@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package exec
 
 import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+	corev1 "k8s.io/api/core/v1"
+	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	tetragonAPI "github.com/cilium/tetragon/pkg/api/processapi"
@@ -17,11 +25,6 @@ import (
 	"github.com/cilium/tetragon/pkg/reader/notify"
 	"github.com/cilium/tetragon/pkg/server"
 	"github.com/cilium/tetragon/pkg/watcher"
-
-	"github.com/stretchr/testify/assert"
-	"google.golang.org/protobuf/types/known/wrapperspb"
-	corev1 "k8s.io/api/core/v1"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
@@ -32,10 +35,8 @@ var (
 	AllEvents []*tetragon.GetEventsResponse
 	BasePid   atomic.Uint32
 	dummyPod  = &corev1.Pod{
-		ObjectMeta: v1.ObjectMeta{
-			Namespace: "fake_pod_namespace",
-			Name:      "fake_pod_name",
-		},
+		Namespace: "fake_pod_namespace",
+		Name:      "fake_pod_name",
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{
 				{
@@ -121,7 +122,7 @@ func CreateEvents[EXEC notify.Message, EXIT notify.Message](Pid uint32, Ktime ui
 	// Create a parent event to hand events off of and convince execCache that parents are known. In order for this to
 	// work we set the Pid == 1 here so that system believes this is the root of the tree.
 	rootEv := tetragonAPI.MsgExecveEventUnix{
-		Msg: &tetragonAPI.MsgExecveEvent{
+		Msg: tetragonAPI.MsgExecveEvent{
 			Common: tetragonAPI.MsgCommon{
 				Op:    5,
 				Flags: 0,
@@ -160,7 +161,7 @@ func CreateEvents[EXEC notify.Message, EXIT notify.Message](Pid uint32, Ktime ui
 	execRootMsg = execRootMsg.Cast(rootEv).(EXEC)
 
 	parentEv := tetragonAPI.MsgExecveEventUnix{
-		Msg: &tetragonAPI.MsgExecveEvent{
+		Msg: tetragonAPI.MsgExecveEvent{
 			Common: tetragonAPI.MsgCommon{
 				Op:    5,
 				Flags: 0,
@@ -191,7 +192,7 @@ func CreateEvents[EXEC notify.Message, EXIT notify.Message](Pid uint32, Ktime ui
 			Flags:      16385,
 			Ktime:      ParentKtime,
 			Filename:   "/usr/bin/bash",
-			Args:       "--color=auto\x00/home/apapag/tetragon",
+			Args:       "--color=auto /home/apapag/tetragon",
 		},
 	}
 
@@ -199,7 +200,7 @@ func CreateEvents[EXEC notify.Message, EXIT notify.Message](Pid uint32, Ktime ui
 	execParentMsg = execParentMsg.Cast(parentEv).(EXEC)
 
 	execEv := tetragonAPI.MsgExecveEventUnix{
-		Msg: &tetragonAPI.MsgExecveEvent{
+		Msg: tetragonAPI.MsgExecveEvent{
 			Common: tetragonAPI.MsgCommon{
 				Op:    5,
 				Flags: 0,
@@ -229,7 +230,7 @@ func CreateEvents[EXEC notify.Message, EXIT notify.Message](Pid uint32, Ktime ui
 			Flags:    16385,
 			Ktime:    Ktime,
 			Filename: "/usr/bin/ls",
-			Args:     "--color=auto\x00/home/apapag/tetragon",
+			Args:     "--color=auto /home/apapag/tetragon",
 		},
 	}
 
@@ -319,7 +320,7 @@ func CreateAncestorEvents[EXEC notify.Message, EXIT notify.Message](
 	Docker string,
 ) (*EXEC, *EXIT) {
 	execEv := tetragonAPI.MsgExecveEventUnix{
-		Msg: &tetragonAPI.MsgExecveEvent{
+		Msg: tetragonAPI.MsgExecveEvent{
 			Common: tetragonAPI.MsgCommon{
 				Op:    5,
 				Flags: 0,
@@ -387,14 +388,14 @@ func CreateAncestorEvents[EXEC notify.Message, EXIT notify.Message](
 }
 
 func InitEnv[EXEC notify.Message, EXIT notify.Message](t *testing.T, watcher watcher.PodAccessor) DummyNotifier[EXEC, EXIT] {
-	if err := process.InitCache(watcher, 65536, defaults.DefaultProcessCacheGCInterval); err != nil {
+	if err := process.InitCache(t.Context(), watcher, 65536, defaults.DefaultProcessCacheGCInterval); err != nil {
 		t.Fatalf("failed to call process.InitCache %s", err)
 	}
 
 	dn := NewDummyNotifier[EXEC, EXIT](t)
 
 	// Exec cache is always needed to ensure events have an associated Process{}
-	eventcache.NewWithTimer(dn, time.Millisecond*CacheTimerMs)
+	eventcache.NewWithTimer(t.Context(), dn, time.Millisecond*CacheTimerMs)
 
 	return dn
 }
@@ -555,7 +556,7 @@ func GrpcExecMisingParent[EXEC notify.Message, EXIT notify.Message](t *testing.T
 	parentPid := BasePid.Add(1)
 	currentPid := BasePid.Add(1)
 
-	_, _, execMsg, _ := CreateEvents[EXEC, EXIT](currentPid, 21034975089403, parentPid, 75200000000, "")
+	_, _, execMsg, exitMsg := CreateEvents[EXEC, EXIT](currentPid, 21034975089403, parentPid, 75200000000, "")
 
 	if e := (*execMsg).HandleMessage(); e != nil {
 		AllEvents = append(AllEvents, e)
@@ -570,6 +571,19 @@ func GrpcExecMisingParent[EXEC notify.Message, EXIT notify.Message](t *testing.T
 	assert.NotNil(t, execEv)
 	assert.Equal(t, uint32(1), GetProcessRefcntFromCache(t, currentPid, 21034975089403))
 	assert.Nil(t, execEv.Parent)
+
+	// The exit is retried until the event cache gives up on the missing
+	// parent; the process reference must be released anyway.
+	if e := (*exitMsg).HandleMessage(); e != nil {
+		AllEvents = append(AllEvents, e)
+	}
+
+	dn.WaitNotifier(2)
+	require.Len(t, AllEvents, 2)
+	exitEv := AllEvents[1].GetProcessExit()
+	assert.NotNil(t, exitEv)
+	assert.Nil(t, exitEv.Parent)
+	assert.Equal(t, uint32(0), GetProcessRefcntFromCache(t, currentPid, 21034975089403))
 }
 
 func GrpcMissingExec[EXEC notify.Message, EXIT notify.Message](t *testing.T) {

@@ -4,11 +4,14 @@
 package eventcache
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	"github.com/cilium/tetragon/api/v1/tetragon"
-	"github.com/cilium/tetragon/pkg/ktime"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/process"
@@ -27,10 +30,16 @@ var (
 	cache *Cache
 )
 
+// Expirer is implemented by messages that hold process references which
+// must be released when the cache stops retrying them.
+type Expirer interface {
+	Expire(startTime uint64)
+}
+
 type CacheObj struct {
 	internal  *process.ProcessInternal
 	event     notify.Event
-	timestamp uint64
+	eventTime *timestamppb.Timestamp
 	startTime uint64
 	color     int
 	msg       notify.Message
@@ -38,7 +47,8 @@ type CacheObj struct {
 
 type Cache struct {
 	objsChan chan CacheObj
-	done     chan bool
+	done     chan struct{}
+	stopOnce sync.Once
 	cache    []CacheObj
 	notifier server.Notifier
 	dur      time.Duration
@@ -172,12 +182,15 @@ func (ec *Cache) handleEvents() {
 			} else if errors.Is(err, ErrFailedToGetPodInfo) {
 				failedFetches.WithLabelValues(eventType, PodInfo.String()).Inc()
 			}
+			if h, ok := event.msg.(Expirer); ok {
+				h.Expire(event.startTime)
+			}
 		}
 
 		if event.msg.Notify() {
 			processedEvent := &tetragon.GetEventsResponse{
 				Event: event.event.Encapsulate(),
-				Time:  ktime.ToProto(event.timestamp),
+				Time:  event.eventTime,
 			}
 
 			ec.notifier.NotifyListener(event.msg, processedEvent)
@@ -197,12 +210,22 @@ func (ec *Cache) handleEvents() {
 	}
 }
 
-func (ec *Cache) loop() {
+func (ec *Cache) stop() {
+	ec.stopOnce.Do(func() {
+		close(ec.done)
+	})
+}
+
+func (ec *Cache) loop(ctx context.Context) {
+	defer ec.stop()
 	ticker := time.NewTicker(ec.dur)
 	defer ticker.Stop()
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
+
 		case <-ticker.C:
 			/* Every 'option.Config.EventCacheRetryDelay' seconds walk the slice of events
 			 * pending pod info. If an event hasn't completed its podInfo after two iterations
@@ -262,34 +285,39 @@ func (ec *Cache) NeededAncestors(parent *process.ProcessInternal, ancestors []*p
 	return false
 }
 
+// Add holds msg for retries. t is the time its event is sent with, nil when
+// msg does not Notify.
 func (ec *Cache) Add(internal *process.ProcessInternal,
 	e notify.Event,
-	t uint64,
+	t *timestamppb.Timestamp,
 	s uint64,
 	msg notify.Message) {
-	ec.objsChan <- CacheObj{internal: internal, event: e, timestamp: t, startTime: s, msg: msg}
+	select {
+	case ec.objsChan <- CacheObj{internal: internal, event: e, eventTime: t, startTime: s, msg: msg}:
+	case <-ec.done:
+	}
 }
 
-func NewWithTimer(n server.Notifier, dur time.Duration) *Cache {
+func NewWithTimer(ctx context.Context, n server.Notifier, dur time.Duration) *Cache {
 	if cache != nil {
-		cache.done <- true
+		cache.stop()
 	}
 
 	logger.GetLogger().Info("Creating new EventCache", "retries", option.Config.EventCacheNumRetries, "delay", dur)
 
 	cache = &Cache{
 		objsChan: make(chan CacheObj),
-		done:     make(chan bool),
+		done:     make(chan struct{}),
 		cache:    make([]CacheObj, 0),
 		notifier: n,
 		dur:      dur,
 	}
-	go cache.loop()
+	go cache.loop(ctx)
 	return cache
 }
 
-func New(n server.Notifier) *Cache {
-	return NewWithTimer(n, time.Second*time.Duration(option.Config.EventCacheRetryDelay))
+func New(ctx context.Context, n server.Notifier) *Cache {
+	return NewWithTimer(ctx, n, time.Second*time.Duration(option.Config.EventCacheRetryDelay))
 }
 
 func Get() *Cache {

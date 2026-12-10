@@ -15,9 +15,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/cilium/tetragon/pkg/api/tracingapi"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/build"
 	"github.com/cilium/tetragon/pkg/cgroups"
 	"github.com/cilium/tetragon/pkg/cgtracker"
 	grpcexec "github.com/cilium/tetragon/pkg/grpc/exec"
@@ -42,7 +44,6 @@ import (
 	tus "github.com/cilium/tetragon/pkg/testutils/sensors"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -94,9 +95,8 @@ func doMapTest(t *testing.T, cgfsPath string) {
 		if !strings.HasPrefix(path, "tracked") {
 			continue
 		}
-		trackedID := cgfs.cgIDs[path]
 		var val uint64
-		err = cgfs.cgTrackerMap.Lookup(&trackedID, &val)
+		err = cgfs.cgTrackerMap.Lookup(new(cgfs.cgIDs[path]), &val)
 		require.NoError(t, err)
 		require.Equal(t, trackerID, val)
 	}
@@ -214,6 +214,13 @@ func doProgTest(t *testing.T, cgfsPath string) {
 
 // TestCgTrackerPolicyFilter checks that cgroup tracking works with policyfilter
 func TestCgTrackerPolicyFilter(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
+	oldEnableK8s := option.Config.EnableK8s
+	option.Config.EnableK8s = true
+	t.Cleanup(func() {
+		option.Config.EnableK8s = oldEnableK8s
+	})
+
 	cgfsPath := "/sys/fs/cgroup"
 	testutils.CaptureLog(t, logger.GetLogger())
 
@@ -251,7 +258,7 @@ func TestCgTrackerPolicyFilter(t *testing.T) {
 	t.Cleanup(func() { pfState.Close() })
 	err = pfState.AddPodContainer(
 		policyfilter.PodID(uuid.New()),
-		namespace, "wl", "kind", nil,
+		namespace, nil,
 		"pod-container", policyfilter.CgroupID(cgfs.cgIDs["a"]), podhelpers.ContainerInfo{Name: "container-name", Repo: "container-repo"})
 	require.NoError(t, err)
 

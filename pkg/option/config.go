@@ -14,6 +14,7 @@ import (
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 
+	"github.com/cilium/tetragon/pkg/constants"
 	"github.com/cilium/tetragon/pkg/defaults"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
@@ -26,10 +27,11 @@ type config struct {
 	KernelVersion   string
 	HubbleLib       string
 	BTF             string
-	Verbosity       int
 	ForceSmallProgs bool
 	ForceLargeProgs bool
 	ClusterName     string
+
+	VerifierLogLevel int
 
 	EnablePodAnnotations bool
 
@@ -66,10 +68,13 @@ type config struct {
 	RBQueueSize       int
 
 	ProcessCacheSize       int
+	DisableProcessCache    bool
 	DataCacheSize          int
+	DeletedPodCacheSize    int
 	ProcessCacheGCInterval time.Duration
 
 	MetricsServer      string
+	EnableEventMetrics bool
 	MetricsLabelFilter metrics.LabelFilter
 	ServerAddress      string
 	TracingPolicy      string
@@ -82,11 +87,6 @@ type config struct {
 	ExportFileCompress         bool
 	ExportRateLimit            int
 	ExportFilePerm             string
-
-	// Export aggregation options
-	EnableExportAggregation     bool
-	ExportAggregationWindowSize time.Duration
-	ExportAggregationBufferSize uint64
 
 	CpuProfile string
 	MemProfile string
@@ -116,7 +116,9 @@ type config struct {
 	HealthServerAddress  string
 	HealthServerInterval int
 
-	KeepSensorsOnExit bool
+	KeepSensorsOnExit      bool
+	PersistGRPCPolicies    bool
+	PersistGRPCPoliciesDir string
 
 	EnableCRI   bool
 	CRIEndpoint string
@@ -128,10 +130,9 @@ type config struct {
 	EventCacheNumRetries int
 	EventCacheRetryDelay int
 
-	CompatibilitySyscall64SizeType bool
-
-	ExecveMapEntries int
-	ExecveMapSize    string
+	ExecveMapEntries    int
+	ExecveMapSize       string
+	ExecveMapNoPrealloc bool
 
 	ParentsMapEnabled bool
 	ParentsMapEntries int
@@ -139,7 +140,50 @@ type config struct {
 
 	RetprobesCacheSize int
 
+	SleepablePreloadSize int
+	SleepableOffloadSize int
+
+	UprobeHeapSize int
+
+	FentryHeapSize int
+
+	LsmHeapSize int
+
+	EnableGRPCDeprecatedTP bool
+
 	KeepCollection bool
+
+	// ServerTLSCertFile is the path to the PEM-encoded server leaf certificate
+	// served on the TCP gRPC listener. Empty disables TLS.
+	ServerTLSCertFile string
+	// ServerTLSKeyFile is the path to the PEM-encoded private key corresponding
+	// to ServerTLSCertFile. Required when ServerTLSCertFile is set.
+	ServerTLSKeyFile string
+	// ServerTLSClientCAFiles is a list of PEM-encoded CA bundle files used to
+	// verify presented client certificates. Required when
+	// ServerTLSRequireClientCert is true.
+	ServerTLSClientCAFiles []string
+	// ServerTLSRequireClientCert toggles mTLS. When true, the server promotes
+	// its ClientAuth policy to RequireAndVerifyClientCert; ServerTLSClientCAFiles
+	// must be non-empty.
+	ServerTLSRequireClientCert bool
+
+	BPFDebugAreas *BPFDbgEnum
+	BPFDebugLog   bool
+
+	DisableBpfProcScan bool
+}
+
+// ValidateHeapSize checks that a heap size is positive and fits in the
+// uint32 map capacity field.
+func ValidateHeapSize(name string, size int) error {
+	if size <= 0 {
+		return fmt.Errorf("%s must be positive, got %d", name, size)
+	}
+	if uint64(size) > uint64(^uint32(0)) {
+		return fmt.Errorf("%s must not exceed %d, got %d", name, ^uint32(0), size)
+	}
+	return nil
 }
 
 var (
@@ -165,6 +209,32 @@ var (
 
 		// Set default value for {k,u}retprobes lru events cache
 		RetprobesCacheSize: defaults.DefaultRetprobesCacheSize,
+
+		// Set default value for sleepable preload maps.
+		SleepablePreloadSize: defaults.DefaultSleepablePreloadSize,
+
+		// Set default value for sleepable offload maps.
+		SleepableOffloadSize: defaults.DefaultSleepableOffloadSize,
+
+		// Set default value for the uprobe/usdt process call heap map.
+		UprobeHeapSize: defaults.DefaultUprobeHeapSize,
+
+		// Set default value for the fentry/fexit process call heap map.
+		FentryHeapSize: defaults.DefaultFentryHeapSize,
+
+		// Set default value for the lsm process call heap map.
+		LsmHeapSize: defaults.DefaultLsmHeapSize,
+
+		// Set default value for deleted pod lru cache
+		DeletedPodCacheSize: constants.WatcherDeletedPodCacheSize,
+
+		// Set default value for bpf debug areas
+		// to be kept in sync with bpf/libs/debug.h
+		BPFDebugAreas: NewBPFDbgEnum(map[string]uint8{
+			"generic":   1 << 0,
+			"process":   1 << 1,
+			"uprobe_so": 1 << 2,
+		}),
 	}
 )
 

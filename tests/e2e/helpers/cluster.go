@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -52,7 +54,7 @@ var (
 func init() {
 	flag.StringVar(&clusterName, "cluster-name", "tetragon-ci", "Set the name of the k8s cluster being used")
 	// renovate: datasource=docker
-	flag.StringVar(&clusterImage, "cluster-image", "kindest/node:v1.35.0", "Set the node image for the kind cluster")
+	flag.StringVar(&clusterImage, "cluster-image", "kindest/node:v1.37.0", "Set the node image for the kind cluster")
 }
 
 // GetClusterName fetches the cluster name configured with -cluster-name or the temporary
@@ -124,43 +126,41 @@ func GetMinKernelVersion(t *testing.T, testenv env.Environment) string {
 	return *version
 }
 
-func writeKindConfig() error {
-	f, err := os.Create(configPath)
-	if err != nil {
-		return err
+// createTempKindCluster writes kindCfg to configPath and creates a temporary
+// kind cluster from it, registering automatic cleanup. When a kubeconfig is
+// provided on the command line it attaches to that existing cluster instead.
+func createTempKindCluster(testenv env.Environment, namePrefix, kindCfg string) env.Func {
+	return func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+		if cfg.KubeconfigFile() != "" {
+			return ctx, nil
+		}
+		name := envconf.RandomName(namePrefix, 16)
+		clusterName = name
+		klog.Infof("No kubeconfig specified, creating temporary kind cluster %s", name)
+		if err := os.WriteFile(configPath, []byte(kindCfg), 0o600); err != nil {
+			return ctx, err
+		}
+		ctx, err := envfuncs.CreateClusterWithConfig(kind.NewProvider(), name, configPath, kind.WithImage(clusterImage))(ctx, cfg)
+		if err != nil {
+			return ctx, err
+		}
+		// Automatically clean up the cluster when the test finishes
+		testenv.Finish(deleteTempKindCluster(name))
+		return context.WithValue(ctx, state.ClusterName, name), nil
 	}
-
-	_, err = f.WriteString(kindConfig)
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // MaybeCreateTempKindCluster creates a new temporary kind cluster in case no kubeconfig file is
 // specified on the command line.
 func MaybeCreateTempKindCluster(testenv env.Environment, namePrefix string) env.Func {
-	return func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-		if cfg.KubeconfigFile() == "" {
-			name := envconf.RandomName(namePrefix, 16)
-			clusterName = name
-			klog.Infof("No kubeconfig specified, creating temporary kind cluster %s", name)
-			var err error
-			err = writeKindConfig()
-			if err != nil {
-				return ctx, err
-			}
-			ctx, err = envfuncs.CreateClusterWithConfig(kind.NewProvider(), name, configPath, kind.WithImage(clusterImage))(ctx, cfg)
-			if err != nil {
-				return ctx, err
-			}
-			// Automatically clean up the cluster when the test finishes
-			testenv.Finish(deleteTempKindCluster(name))
-			return context.WithValue(ctx, state.ClusterName, name), nil
-		}
-		return ctx, nil
-	}
+	return createTempKindCluster(testenv, namePrefix, kindConfig)
+}
+
+// MaybeCreateTempKindClusterWithConfig behaves like MaybeCreateTempKindCluster but
+// creates the temporary cluster from the supplied kind config YAML (e.g. a
+// multi-node config). Tests that require more nodes than are present should skip.
+func MaybeCreateTempKindClusterWithConfig(testenv env.Environment, namePrefix, kindCfg string) env.Func {
+	return createTempKindCluster(testenv, namePrefix, kindCfg)
 }
 
 // deleteTempKindCluster deletes a new temporary kind cluster previously created using
@@ -184,4 +184,45 @@ func GetTempKindClusterName(ctx context.Context) string {
 		return name
 	}
 	return ""
+}
+
+// LoadImageToMinikubeEnvFunc loads a container image into the minikube cluster via
+// `minikube image load`. This is the minikube equivalent of
+// envfuncs.LoadDockerImageToCluster for KinD.
+func LoadImageToMinikubeEnvFunc(_ string, image string, _ ...string) env.Func {
+	return func(ctx context.Context, _ *envconf.Config) (context.Context, error) {
+		klog.InfoS("Loading image into minikube", "image", image)
+
+		cmd := exec.Command("minikube", "image", "load", image)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return ctx, fmt.Errorf("minikube image load %s: %w\n%s", image, err, out)
+		}
+
+		// The name of locally build images doesn't contain a registry prefix
+		// like "docker.io/". This name, without the registry prefix, is also
+		// what helm uses in the Kubernetes Deployment.
+		//
+		// When executing `minikube image load` with the containerd container
+		// runtime, the image in minikube is tagged with the registry prefix
+		// "docker.io/" even if the image name doesn't contain it locally.
+		// By itself this poses no problem because with docker and containerd
+		// you can reference `docker.io/mycontainer` without the `docker.io`
+		// prefix as `mycontainer`.
+		//
+		// However, with cri-o as minikube container runtime, the image is
+		// loaded with a `localhost/` prefix instead of `docker.io/. Since
+		// `localhost/mycontainer` cannot be referenced as `mycontainer`, we are
+		// re-tagging the any `localhost/` images with `docker.io` since also
+		// cri-o allows referencing `docker.io/mycontainer` as `mycontainer`.
+		// this way we can keep the `mycontainer` reference in the helm chart.
+		//
+		// When the user manually sets the `E2E_AGENT` variable for the e2e
+		// target in the Makefile with an full image e.g. from quay.io, this
+		// re-tagging fails silently, since there isn't any `localhost/` image.
+		cmd = exec.Command("minikube", "image", "tag", "localhost/"+image, "docker.io/"+image)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return ctx, fmt.Errorf("minikube image tag %s: %w\n%s", image, err, out)
+		}
+		return ctx, nil
+	}
 }

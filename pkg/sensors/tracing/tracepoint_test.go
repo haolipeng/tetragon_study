@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cilium/ebpf"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
@@ -37,11 +36,11 @@ import (
 	"github.com/cilium/tetragon/pkg/observer/observertesthelper"
 	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/reader/notify"
-	"github.com/cilium/tetragon/pkg/sensors"
 	testsensor "github.com/cilium/tetragon/pkg/sensors/test"
 	"github.com/cilium/tetragon/pkg/testutils"
 	tuo "github.com/cilium/tetragon/pkg/testutils/observer"
 	"github.com/cilium/tetragon/pkg/testutils/perfring"
+	"github.com/cilium/tetragon/pkg/testutils/policytest"
 	tus "github.com/cilium/tetragon/pkg/testutils/sensors"
 
 	_ "github.com/cilium/tetragon/pkg/sensors/exec"
@@ -82,9 +81,9 @@ func TestGenericTracepointSimple(t *testing.T) {
 
 	sm := tuo.GetTestSensorManager(t)
 	// create and add sensor
-	policyInfo, err := newPolicyInfoFromSpec("", "policyName", policyfilter.NoFilterID, &spec, nil)
+	policyInfo, err := newPolicyInfoFromSpec("", "", "policyName", policyfilter.NoFilterID, &spec, nil)
 	require.NoError(t, err)
-	sensor, err := createGenericTracepointSensor(&spec, "GtpLseekTest", policyInfo)
+	sensor, err := createGenericTracepointSensor(&spec, "GtpLseekTest", policyInfo, nil)
 	if err != nil {
 		t.Fatalf("failed to create generic tracepoint sensor: %s", err)
 	}
@@ -148,9 +147,9 @@ func doTestGenericTracepointPidFilter(t *testing.T, conf v1alpha1.TracepointSpec
 
 	sm := tuo.GetTestSensorManager(t)
 	// create and add sensor
-	policyInfo, err := newPolicyInfoFromSpec("", "policyName", policyfilter.NoFilterID, &spec, nil)
+	policyInfo, err := newPolicyInfoFromSpec("", "", "policyName", policyfilter.NoFilterID, &spec, nil)
 	require.NoError(t, err)
-	sensor, err := createGenericTracepointSensor(&spec, "GtpLseekTest", policyInfo)
+	sensor, err := createGenericTracepointSensor(&spec, "GtpLseekTest", policyInfo, nil)
 	if err != nil {
 		t.Fatalf("failed to create generic tracepoint sensor: %s", err)
 	}
@@ -285,6 +284,69 @@ func TestGenericTracepointArgFilterLseek(t *testing.T) {
 	doTestGenericTracepointPidFilter(t, tracepointConf, op, check)
 }
 
+func TestGenericTracepointArgFilterLseekIntType(t *testing.T) {
+	fdU := int32(100)
+	fd := 100
+	whenceU := int32(whenceBogusValue)
+	whenceStr := strconv.Itoa(whenceBogusValue)
+	whence := whenceBogusValue
+
+	tracepointConf := v1alpha1.TracepointSpec{
+		Subsystem: "syscalls",
+		Event:     "sys_enter_lseek",
+		Args: []v1alpha1.KProbeArg{
+			{
+				Index: 7, Type: "int", /* whence, forced generic int type */
+			},
+			{
+				Index: 5, Type: "sint32", /* fd */
+			},
+		},
+		Selectors: []v1alpha1.KProbeSelector{
+			{
+				MatchArgs: []v1alpha1.ArgSelector{
+					{
+						Index:    7,
+						Operator: "Equal",
+						Values:   []string{whenceStr},
+					},
+				},
+			},
+		},
+	}
+
+	op := func() {
+		t.Logf("Calling lseek...\n")
+		unix.Seek(fd, 0, whence)
+		unix.Seek(fd, 0, whence+1)
+	}
+
+	check := func(event *tetragon.ProcessTracepoint) error {
+		if len(event.Args) != 2 {
+			return fmt.Errorf("unexpected number of arguments: %d", len(event.Args))
+		}
+		arg0, ok := event.Args[0].GetArg().(*tetragon.KprobeArgument_IntArg)
+		if !ok {
+			return fmt.Errorf("unexpected first arg: %s", event.Args[0])
+		}
+		xwhence := arg0.IntArg
+		if xwhence != whenceU {
+			return fmt.Errorf("unexpected arg val. got:%d expecting:%d", xwhence, whence)
+		}
+		arg1, ok := event.Args[1].GetArg().(*tetragon.KprobeArgument_IntArg)
+		if !ok {
+			return fmt.Errorf("unexpected second arg: %s", event.Args[1])
+		}
+		xfd := arg1.IntArg
+		if xfd != fdU {
+			return fmt.Errorf("unexpected arg val. got:%d expecting:%d", xfd, fd)
+		}
+		return nil
+	}
+
+	doTestGenericTracepointPidFilter(t, tracepointConf, op, check)
+}
+
 func TestGenericTracepointMeta(t *testing.T) {
 	// We want to write to a file so we can filter by non-stdout fd and thus avoid
 	// catching all the writes to test logs
@@ -300,8 +362,8 @@ func TestGenericTracepointMeta(t *testing.T) {
 				Index: 5, /* fd */
 			},
 			{
-				Index:        6,     /* char *buf */
-				SizeArgIndex: 7 + 1, /* count */
+				Index:            6,              /* char *buf */
+				SizeFromArgIndex: new(uint32(7)), /* count */
 
 			},
 		},
@@ -428,109 +490,6 @@ func TestGenericTracepointRawSyscall(t *testing.T) {
 	doTestGenericTracepointPidFilter(t, tracepointConf, op, check)
 }
 
-func TestLoadTracepointSensor(t *testing.T) {
-	var sensorProgs = []tus.SensorProg{
-		0: {Name: "generic_tracepoint_event", Type: ebpf.TracePoint},
-		1: {Name: "generic_tracepoint_arg", Type: ebpf.TracePoint},
-		2: {Name: "generic_tracepoint_process_event", Type: ebpf.TracePoint},
-		3: {Name: "generic_tracepoint_filter", Type: ebpf.TracePoint},
-		4: {Name: "generic_tracepoint_actions", Type: ebpf.TracePoint},
-		5: {Name: "generic_tracepoint_output", Type: ebpf.TracePoint},
-	}
-
-	var sensorMaps = []tus.SensorMap{
-		// generic_tracepoint_output
-		{Name: "tcpmon_map", Progs: []uint{5}},
-	}
-
-	if config.EnableLargeProgs() {
-		// all programs
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5}})
-
-		// all but generic_tracepoint_output
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tp_calls", Progs: []uint{0, 1, 2, 3, 4}})
-
-		// all but generic_tracepoint_event,generic_tracepoint_filter
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "retprobe_map", Progs: []uint{1, 2}})
-
-		// all kprobe but generic_tracepoint_filter
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "config_map", Progs: []uint{0, 2}})
-
-		// shared with base sensor
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "execve_map", Progs: []uint{3, 4, 5}})
-
-		// generic_tracepoint_event*,generic_tracepoint_filter
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "buffer_heap_map", Progs: []uint{2, 3}})
-
-		if config.EnableV511Progs() {
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0, 5}})
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_rb_events", Progs: []uint{5}})
-		} else {
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0}})
-		}
-	} else {
-		sensorProgs = append(sensorProgs, tus.SensorProg{Name: "generic_tracepoint_process_event_2", Type: ebpf.TracePoint})
-		sensorProgs = append(sensorProgs, tus.SensorProg{Name: "generic_tracepoint_arg_2", Type: ebpf.TracePoint})
-
-		// all programs
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5, 6, 7}})
-
-		// all but generic_tracepoint_output
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tp_calls", Progs: []uint{0, 1, 2, 3, 4, 6, 7}})
-
-		// all but generic_tracepoint_event,generic_tracepoint_filter
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "retprobe_map", Progs: []uint{1, 2, 6, 7}})
-
-		// all kprobe but generic_tracepoint_filter
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "config_map", Progs: []uint{0, 2, 6}})
-
-		// shared with base sensor
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "execve_map", Progs: []uint{3}})
-
-		// only generic_tracepoint_event*
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "buffer_heap_map", Progs: []uint{2, 6}})
-
-		sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0}})
-	}
-
-	readHook := `
-apiVersion: cilium.io/v1alpha1
-kind: TracingPolicy
-metadata:
-  name: "raw-syscalls"
-spec:
-  tracepoints:
-    - subsystem: "raw_syscalls"
-      event: "sys_enter"
-      # args: add both the syscall id, and the array with the arguments
-      args:
-        - index: 4
-        - index: 5
-`
-
-	var sens []*sensors.Sensor
-	var err error
-
-	readConfigHook := []byte(readHook)
-	err = os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
-	sens, err = observertesthelper.GetDefaultSensorsWithFile(t, testConfigFile, tus.Conf().TetragonLib,
-		observertesthelper.WithKeepCollection())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-
-	tus.CheckSensorLoad(sens, sensorMaps, sensorProgs, t)
-
-	sensi := make([]sensors.SensorIface, 0, len(sens))
-	for _, s := range sens {
-		sensi = append(sensi, s)
-	}
-	sensors.UnloadSensors(sensi)
-}
-
 func TestTracepointCloneThreads(t *testing.T) {
 	testutils.CaptureLog(t, logger.GetLogger())
 	var doneWG, readyWG sync.WaitGroup
@@ -571,9 +530,9 @@ func TestTracepointCloneThreads(t *testing.T) {
 
 	sm := tuo.GetTestSensorManager(t)
 	// create and add sensor
-	policyInfo, err := newPolicyInfoFromSpec("", "policyName", policyfilter.NoFilterID, &spec, nil)
+	policyInfo, err := newPolicyInfoFromSpec("", "", "policyName", policyfilter.NoFilterID, &spec, nil)
 	require.NoError(t, err)
-	sensor, err := createGenericTracepointSensor(&spec, "GtpLseekTest", policyInfo)
+	sensor, err := createGenericTracepointSensor(&spec, "GtpLseekTest", policyInfo, nil)
 	if err != nil {
 		t.Fatalf("failed to create generic tracepoint sensor: %s", err)
 	}
@@ -668,11 +627,7 @@ spec:
       type: "int32"
 `
 
-	lseekConfigHook := []byte(lseekConfigHook_)
-	err := os.WriteFile(testConfigFile, lseekConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, lseekConfigHook_)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -882,17 +837,14 @@ func TestUInt16Tracepoint(t *testing.T) {
 	require.Equal(t, 3, count, "expected three events: one for each of 7777, 7779 and 7780")
 }
 
-func testListSyscallsDupsRange(t *testing.T, checker *ec.UnorderedEventChecker, configHook string) {
+func testListSyscallsDupsRange(t *testing.T, checker *ec.UnorderedEventChecker, configHook string, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	err := os.WriteFile(testConfigFile, []byte(configHook), 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, configHook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -969,64 +921,9 @@ spec:
 		checker.AddChecks(tpCheckerDup)
 	}
 
-	testListSyscallsDupsRange(t, checker, configHook)
+	testListSyscallsDupsRange(t, checker, configHook, false)
 }
 
 func TestTracepointResolve(t *testing.T) {
-	if !kernels.MinKernelVersion("5.4") {
-		t.Skip("Test requires kernel 5.4+")
-	}
-
-	var doneWG, readyWG sync.WaitGroup
-	defer doneWG.Wait()
-
-	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
-	defer cancel()
-
-	hook := `
-apiVersion: cilium.io/v1alpha1
-kind: TracingPolicy
-metadata:
-  name: "rawtp"
-spec:
-  tracepoints:
-    - subsystem: "sched"
-      event: "sched_process_exec"
-      raw: true
-      args:
-        - index: 2
-          type: "file"
-          resolve: "file"
-`
-
-	createCrdFile(t, hook)
-
-	testNop := testutils.RepoRootPath("contrib/tester-progs/nop")
-
-	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
-	readyWG.Wait()
-
-	if err := exec.Command(testNop).Run(); err != nil {
-		fmt.Printf("Failed to execute test binary: %s\n", err)
-	}
-
-	tpChecker := ec.NewProcessTracepointChecker("").
-		WithSubsys(stringmatcher.Full("sched")).
-		WithEvent(stringmatcher.Full("sched_process_exec")).
-		WithArgs(ec.NewKprobeArgumentListMatcher().
-			WithOperator(lc.Ordered).
-			WithValues(
-				ec.NewKprobeArgumentChecker().WithFileArg(ec.NewKprobeFileChecker().
-					WithPath(stringmatcher.Full(testNop)),
-				),
-			))
-
-	checker := ec.NewUnorderedEventChecker(tpChecker)
-
-	err = jsonchecker.JsonTestCheck(t, checker)
-	require.NoError(t, err)
+	policytest.AllPolicyTests.DoObserverTest(t, "tracepoint-resolve", nil)
 }

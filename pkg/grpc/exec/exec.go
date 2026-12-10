@@ -6,9 +6,11 @@ package exec
 import (
 	"errors"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
+	"github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/ops"
 	"github.com/cilium/tetragon/pkg/api/processapi"
 	"github.com/cilium/tetragon/pkg/cgroups"
@@ -44,16 +46,20 @@ func GetProcessExec(event *MsgExecveEventUnix, useCache bool) *tetragon.ProcessE
 	var tetragonParent *tetragon.Process
 	var tetragonAncestors []*tetragon.Process
 	var ancestors []*process.ProcessInternal
+	var parent *process.ProcessInternal
+	var err error
 
-	proc := process.AddExecEvent(event.Unix)
+	proc := process.AddExecEvent(&event.Unix)
 	tetragonProcess := proc.UnsafeGetProcess()
 
 	parentId := tetragonProcess.ParentExecId
 	processId := tetragonProcess.ExecId
 
-	parent, err := process.Get(parentId)
-	if err == nil {
-		tetragonParent = parent.UnsafeGetProcess()
+	if !option.Config.DisableProcessCache {
+		parent, err = process.Get(parentId)
+		if err == nil {
+			tetragonParent = parent.UnsafeGetProcess()
+		}
 	}
 
 	// Set the ancestors only if --enable-ancestors flag includes 'base'.
@@ -91,18 +97,18 @@ func GetProcessExec(event *MsgExecveEventUnix, useCache bool) *tetragon.ProcessE
 			(ec.Needed(tetragonProcess) ||
 				(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 				(option.Config.EnableProcessAncestors && ec.NeededAncestors(parent, ancestors))) {
-			ec.Add(proc, tetragonEvent, event.Unix.Msg.Common.Ktime, event.Unix.Process.Ktime, event)
+			ec.Add(proc, tetragonEvent, event.eventTime(), event.Unix.Process.Ktime, event)
 			return nil
 		}
 	}
 
 	if option.Config.EnableProcessAncestors {
 		for _, ancestor := range ancestors {
-			ancestor.RefInc("ancestor")
+			ancestor.RefInc(process.RefAncestor)
 		}
 	}
 	if parent != nil {
-		parent.RefInc("parent")
+		parent.RefInc(process.RefParent)
 	}
 
 	// Finalize the process event with extra fields
@@ -182,7 +188,7 @@ func (msg *MsgCgroupEventUnix) Cast(o any) notify.Message {
 }
 
 type MsgExecveEventUnix struct {
-	Unix       *processapi.MsgExecveEventUnix
+	Unix       processapi.MsgExecveEventUnix
 	RefCntDone [3]bool
 }
 
@@ -226,7 +232,7 @@ func (msg *MsgExecveEventUnix) Retry(internal *process.ProcessInternal, ev notif
 			eventcache.CacheRetries(eventcache.ParentInfo).Inc()
 			return err
 		}
-		parent.RefInc("parent")
+		parent.RefInc(process.RefParent)
 		ev.SetParent(parent.UnsafeGetProcess())
 		msg.RefCntDone[ParentRefCnt] = true
 	}
@@ -242,7 +248,7 @@ func (msg *MsgExecveEventUnix) Retry(internal *process.ProcessInternal, ev notif
 			var tetragonAncestors []*tetragon.Process
 			for _, ancestor := range ancestors {
 				tetragonAncestors = append(tetragonAncestors, ancestor.UnsafeGetProcess())
-				ancestor.RefInc("ancestor")
+				ancestor.RefInc(process.RefAncestor)
 			}
 			ev.SetAncestors(tetragonAncestors)
 			msg.RefCntDone[AncestorsRefCnt] = true
@@ -284,15 +290,20 @@ func (msg *MsgExecveEventUnix) HandleMessage() *tetragon.GetEventsResponse {
 	if e := GetProcessExec(msg, true); e != nil {
 		res = &tetragon.GetEventsResponse{
 			Event: &tetragon.GetEventsResponse_ProcessExec{ProcessExec: e},
-			Time:  ktime.ToProto(msg.Unix.Msg.Common.Ktime),
+			Time:  msg.eventTime(),
 		}
 	}
 	return res
 }
 
+// eventTime decodes the event's ktime, which procfs exec events take from
+// their process's procfs start time.
+func (msg *MsgExecveEventUnix) eventTime() *timestamppb.Timestamp {
+	return ktime.ToProtoOpt(msg.Unix.Msg.Common.Ktime, msg.Unix.Process.Flags&api.EventProcFS == 0)
+}
+
 func (msg *MsgExecveEventUnix) Cast(o any) notify.Message {
-	t := o.(processapi.MsgExecveEventUnix)
-	return &MsgExecveEventUnix{Unix: &t}
+	return &MsgExecveEventUnix{Unix: o.(processapi.MsgExecveEventUnix)}
 }
 
 // finalize() is called to finalize Process of the event ExecveEvent
@@ -354,7 +365,7 @@ func (msg *MsgCloneEventUnix) Retry(internal *process.ProcessInternal, _ notify.
 	if option.Config.EnableProcessAncestors && internal.NeededAncestors() {
 		if ancestors, err := process.GetAncestorProcessesInternal(tetragonProcess.ParentExecId); err == nil {
 			for _, ancestor := range ancestors {
-				ancestor.RefInc("ancestor")
+				ancestor.RefInc(process.RefAncestor)
 			}
 		} else {
 			eventcache.CacheRetries(eventcache.AncestorsInfo).Inc()
@@ -368,6 +379,10 @@ func (msg *MsgCloneEventUnix) Retry(internal *process.ProcessInternal, _ notify.
 func (msg *MsgCloneEventUnix) HandleMessage() *tetragon.GetEventsResponse {
 	var ancestors []*process.ProcessInternal
 
+	if option.Config.DisableProcessCache {
+		return nil
+	}
+
 	proc, _ := process.AddCloneEvent(&msg.MsgCloneEvent)
 	if option.Config.EnableProcessAncestors && proc.NeededAncestors() {
 		ancestors, _ = process.GetAncestorProcessesInternal(proc.UnsafeGetProcess().ParentExecId)
@@ -376,7 +391,7 @@ func (msg *MsgCloneEventUnix) HandleMessage() *tetragon.GetEventsResponse {
 	if ec := eventcache.Get(); ec != nil {
 		if proc == nil {
 			// adding to the cache due to missing parent
-			ec.Add(nil, nil, msg.Common.Ktime, msg.Ktime, msg)
+			ec.Add(nil, nil, nil, msg.Ktime, msg)
 			return nil
 		}
 
@@ -385,14 +400,14 @@ func (msg *MsgCloneEventUnix) HandleMessage() *tetragon.GetEventsResponse {
 		if ec.Needed(proc.UnsafeGetProcess()) ||
 			option.Config.EnableProcessAncestors && ec.NeededAncestors(parent, ancestors) {
 			// adding to the cache due to missing pod info or ancestors
-			ec.Add(proc, nil, msg.Common.Ktime, msg.Ktime, msg)
+			ec.Add(proc, nil, nil, msg.Ktime, msg)
 			return nil
 		}
 	}
 
 	if option.Config.EnableProcessAncestors {
 		for _, ancestor := range ancestors {
-			ancestor.RefInc("ancestor")
+			ancestor.RefInc(process.RefAncestor)
 		}
 	}
 	return nil
@@ -489,20 +504,20 @@ func GetProcessExit(event *MsgExitEventUnix) *tetragon.ProcessExit {
 		(ec.Needed(tetragonProcess) ||
 			(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, event.Common.Ktime, event.ProcessKey.Ktime, event)
+		ec.Add(nil, tetragonEvent, tetragonEvent.Time, event.ProcessKey.Ktime, event)
 		return nil
 	}
 
 	if option.Config.EnableProcessAncestors {
 		for _, ancestor := range ancestors {
-			ancestor.RefDec("ancestor")
+			ancestor.RefDec(process.RefAncestor)
 		}
 	}
 	if parent != nil {
-		parent.RefDec("parent")
+		parent.RefDec(process.RefParent)
 	}
 	if proc != nil {
-		proc.RefDec("process")
+		proc.RefDec(process.RefProcess)
 	}
 	return tetragonEvent
 }
@@ -520,15 +535,13 @@ func (msg *MsgExitEventUnix) RetryInternal(ev notify.Event, timestamp uint64) (*
 	proc, parent := process.GetParentProcessInternal(msg.ProcessKey.Pid, timestamp)
 	var err error
 
-	if option.Config.EnableProcessAncestors && proc.NeededAncestors() && !msg.RefCntDone[AncestorsRefCnt] {
+	if option.Config.EnableProcessAncestors && proc.NeededAncestors() {
 		if ancestors, perr := process.GetAncestorProcessesInternal(proc.UnsafeGetProcess().ParentExecId); perr == nil {
 			var tetragonAncestors []*tetragon.Process
 			for _, ancestor := range ancestors {
 				tetragonAncestors = append(tetragonAncestors, ancestor.UnsafeGetProcess())
-				ancestor.RefDec("ancestor")
 			}
 			ev.SetAncestors(tetragonAncestors)
-			msg.RefCntDone[AncestorsRefCnt] = true
 		} else {
 			eventcache.CacheRetries(eventcache.AncestorsInfo).Inc()
 			err = eventcache.ErrFailedToGetAncestorsInfo
@@ -537,10 +550,6 @@ func (msg *MsgExitEventUnix) RetryInternal(ev notify.Event, timestamp uint64) (*
 
 	if parent != nil {
 		ev.SetParent(parent.UnsafeGetProcess())
-		if !msg.RefCntDone[ParentRefCnt] {
-			parent.RefDec("parent")
-			msg.RefCntDone[ParentRefCnt] = true
-		}
 	} else {
 		eventcache.CacheRetries(eventcache.ParentInfo).Inc()
 		err = eventcache.ErrFailedToGetParentInfo
@@ -549,10 +558,6 @@ func (msg *MsgExitEventUnix) RetryInternal(ev notify.Event, timestamp uint64) (*
 	if proc != nil {
 		// Use cached version of the process
 		ev.SetProcess(proc.UnsafeGetProcess())
-		if !msg.RefCntDone[ProcessRefCnt] {
-			proc.RefDec("process")
-			msg.RefCntDone[ProcessRefCnt] = true
-		}
 	} else {
 		eventcache.CacheRetries(eventcache.ProcessInfo).Inc()
 		err = eventcache.ErrFailedToGetProcessInfo
@@ -565,7 +570,48 @@ func (msg *MsgExitEventUnix) RetryInternal(ev notify.Event, timestamp uint64) (*
 }
 
 func (msg *MsgExitEventUnix) Retry(internal *process.ProcessInternal, ev notify.Event) error {
-	return eventcache.HandleGenericEvent(internal, ev, nil)
+	if err := eventcache.HandleGenericEvent(internal, ev, nil); err != nil {
+		return err
+	}
+
+	msg.releaseRefs(internal)
+	return nil
+}
+
+// Expire releases the exit's references once the event cache stops retrying
+// it, so a process whose parent never showed up is still freed.
+func (msg *MsgExitEventUnix) Expire(timestamp uint64) {
+	if internal, _ := process.GetParentProcessInternal(msg.ProcessKey.Pid, timestamp); internal != nil {
+		msg.releaseRefs(internal)
+	}
+}
+
+// releaseRefs drops the ancestor, parent and process references held by the
+// exiting process.
+func (msg *MsgExitEventUnix) releaseRefs(internal *process.ProcessInternal) {
+	tetragonProcess := internal.UnsafeGetProcess()
+	if option.Config.EnableProcessAncestors && !msg.RefCntDone[AncestorsRefCnt] {
+		if ancestors, err := process.GetAncestorProcessesInternal(tetragonProcess.ParentExecId); err == nil {
+			for _, ancestor := range ancestors {
+				ancestor.RefDec(process.RefAncestor)
+			}
+			msg.RefCntDone[AncestorsRefCnt] = true
+		}
+	}
+
+	if tetragonProcess.Pid.Value > 1 && !msg.RefCntDone[ParentRefCnt] {
+		if parent, _ := process.Get(tetragonProcess.ParentExecId); parent != nil {
+			if internal.ClaimParentRefcntDecrease() {
+				parent.RefDec(process.RefParent)
+			}
+			msg.RefCntDone[ParentRefCnt] = true
+		}
+	}
+
+	if !msg.RefCntDone[ProcessRefCnt] {
+		internal.RefDec(process.RefProcess)
+		msg.RefCntDone[ProcessRefCnt] = true
+	}
 }
 
 func (msg *MsgExitEventUnix) HandleMessage() *tetragon.GetEventsResponse {
@@ -604,7 +650,7 @@ func (msg *MsgProcessCleanupEventUnix) RetryInternal(_ notify.Event, timestamp u
 	if option.Config.EnableProcessAncestors && proc.NeededAncestors() && !msg.RefCntDone[AncestorsRefCnt] {
 		if ancestors, perr := process.GetAncestorProcessesInternal(proc.UnsafeGetProcess().ParentExecId); perr == nil {
 			for _, ancestor := range ancestors {
-				ancestor.RefDec("ancestor")
+				ancestor.RefDec(process.RefAncestor)
 			}
 			msg.RefCntDone[AncestorsRefCnt] = true
 		} else {
@@ -615,7 +661,7 @@ func (msg *MsgProcessCleanupEventUnix) RetryInternal(_ notify.Event, timestamp u
 
 	if parent != nil {
 		if !msg.RefCntDone[ParentRefCnt] {
-			parent.RefDec("parent")
+			parent.RefDec(process.RefParent)
 			msg.RefCntDone[ParentRefCnt] = true
 		}
 	} else {
@@ -625,7 +671,7 @@ func (msg *MsgProcessCleanupEventUnix) RetryInternal(_ notify.Event, timestamp u
 
 	if proc != nil {
 		if !msg.RefCntDone[ProcessRefCnt] {
-			proc.RefDec("process")
+			proc.RefDec(process.RefProcess)
 			msg.RefCntDone[ProcessRefCnt] = true
 		}
 	} else {
@@ -646,6 +692,10 @@ func (msg *MsgProcessCleanupEventUnix) Retry(_ *process.ProcessInternal, _ notif
 func (msg *MsgProcessCleanupEventUnix) HandleMessage() *tetragon.GetEventsResponse {
 	var ancestors []*process.ProcessInternal
 
+	if option.Config.DisableProcessCache {
+		return nil
+	}
+
 	msg.RefCntDone = [3]bool{false, false, false}
 	proc, parent := process.GetParentProcessInternal(msg.PID, msg.Ktime)
 	if option.Config.EnableProcessAncestors && proc.NeededAncestors() {
@@ -656,20 +706,20 @@ func (msg *MsgProcessCleanupEventUnix) HandleMessage() *tetragon.GetEventsRespon
 		(proc == nil ||
 			parent == nil ||
 			option.Config.EnableProcessAncestors && ec.NeededAncestors(parent, ancestors)) {
-		ec.Add(nil, nil, msg.Ktime, msg.Ktime, msg)
+		ec.Add(nil, nil, nil, msg.Ktime, msg)
 		return nil
 	}
 
 	if option.Config.EnableProcessAncestors {
 		for _, ancestor := range ancestors {
-			ancestor.RefDec("ancestor")
+			ancestor.RefDec(process.RefAncestor)
 		}
 	}
 	if parent != nil {
-		parent.RefDec("parent")
+		parent.RefDec(process.RefParent)
 	}
 	if proc != nil {
-		proc.RefDec("process")
+		proc.RefDec(process.RefProcess)
 	}
 	return nil
 }

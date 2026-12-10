@@ -8,14 +8,17 @@
   // config, for example the regex. See:
   // https://docs.renovatebot.com/self-hosted-configuration/#requireconfig
   "requireConfig": "ignored",
+  "allowShellExecutorForPostUpgradeCommands": true,
   "allowedCommands": [
-    "^/tmp/install-buildx$", 
+    "^/tmp/install-buildx$",
+    // the docker CLI is not part of the renovate image since Renovate 45, see:
+    // https://github.com/renovatebot/renovate/discussions/48431
+    "^install-tool docker$",
     "^make protogen$",
     "^make crds$",
     "^make vendor$",
     "^make -C install/kubernetes$",
     "^go mod vendor$",
-    "^install-tool golang \\$\\(grep -oP '\\^toolchain go\\\\K\\.\\+\\$' go.mod \\|\\| grep -oP '\\^go \\\\K\\.\\+\\$' go.mod\\)$",
     "^make gen-docs-references$",
   ],
   // repository configuration
@@ -30,6 +33,7 @@
   "includePaths": [
     ".github/renovate.json5",
     ".github/workflows/**",
+    ".github/actions/**",
     "go.mod",
     "go.sum",
     "api/go.mod",
@@ -38,6 +42,8 @@
     "pkg/k8s/go.sum",
     "contrib/tetragon-rthooks/go.mod",
     "contrib/tetragon-rthooks/go.sum",
+    "tools/go.mod",
+    "tools/go.sum",
     "*Dockerfile*",
     "docs/hugo.toml",
     "install/kubernetes/*/Chart.yaml",
@@ -58,11 +64,11 @@
   "separateMultipleMajor": true,
   "separateMinorPatch": true,
   "pruneStaleBranches": true,
-  "baseBranches": [
+  "baseBranchPatterns": [
     "main",
-    "v1.4",
-    "v1.5",
     "v1.6",
+    "v1.7",
+    "v1.8",
   ],
   "vulnerabilityAlerts": {
     "enabled": true
@@ -88,10 +94,14 @@
       "groupName": "all github action dependencies",
       "groupSlug": "all-github-action",
       "matchFileNames": [
-        ".github/workflows/**"
+        ".github/workflows/**",
+        ".github/actions/**"
       ],
       "matchManagers": [
         "github-actions"
+      ],
+      "matchDepTypes": [
+        "action"
       ],
       "matchUpdateTypes": [
         "major",
@@ -107,7 +117,8 @@
     },
     {
       "matchFileNames": [
-        ".github/workflows/**"
+        ".github/workflows/**",
+        ".github/actions/**"
       ],
       "matchManagers": [
         "github-actions"
@@ -166,7 +177,7 @@
       "groupSlug": "all-rthook-go-deps-main",
       "matchFileNames": [
         "contrib/tetragon-rthooks/go.mod",
-        "contrib/tetragon-rthooks/go.mod",
+        "contrib/tetragon-rthooks/go.sum",
       ],
       "matchUpdateTypes": [
         "minor",
@@ -177,14 +188,33 @@
       ],
     },
     {
+      "groupName": "all tools go dependencies main",
+      "groupSlug": "all-tools-go-deps-main",
+      "matchFileNames": [
+        "tools/go.mod",
+        "tools/go.sum",
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "postUpdateOptions": [
+        "gomodSkipVendor",
+      ],
+    },
+    {
       // postUpgradeTasks and postUpdateOptions for all Go updates
       "matchManagers": ["gomod"],
       "postUpdateOptions": [
         // update source import paths on major updates
+        "gomodVendor",
         "gomodUpdateImportPaths",
       ],
-      postUpgradeTasks: {
-        "commands": ["/tmp/install-buildx", "make protogen", "make crds", "make vendor", "make gen-docs-references"],
+      "postUpgradeTasks": {
+        "commands": ["install-tool docker", "/tmp/install-buildx", "make vendor", "make protogen", "make crds", "make gen-docs-references"],
         "fileFilters": ["**/**"],
         "executionMode": "branch"
       }
@@ -211,9 +241,12 @@
         // We need to trigger a golang install manually here because in some
         // cases it might not be preinstalled, see:
         // https://github.com/renovatebot/renovate/discussions/23485
-        "commands": ["install-tool golang $(grep -oP '^toolchain go\\K.+$' go.mod || grep -oP '^go \\K.+$' go.mod)", "make vendor", "make gen-docs-references"],
+        "commands": ["install-tool docker", "make vendor", "make gen-docs-references"],
         "fileFilters": ["**/**"],
-        "executionMode": "branch"
+        "executionMode": "branch",
+        "installTools": {
+          "golang": {}
+        }
       },
     },
     {
@@ -223,18 +256,21 @@
         "docker.io/library/golang"
       ],
       "matchBaseBranches": [
-        "v1.4",
-        "v1.5",
         "v1.6",
+        "v1.7",
+        "v1.8",
       ],
       // postUpgradeTasks is only for when the Go module directives are bumped
       "postUpgradeTasks": {
         // We need to trigger a golang install manually here because in some
         // cases it might not be preinstalled, see:
         // https://github.com/renovatebot/renovate/discussions/23485
-        "commands": ["install-tool golang $(grep -oP '^toolchain go\\K.+$' go.mod || grep -oP '^go \\K.+$' go.mod)", "make vendor", "make gen-docs-references"],
+        "commands": ["install-tool docker", "make vendor", "make gen-docs-references"],
         "fileFilters": ["**/**"],
-        "executionMode": "branch"
+        "executionMode": "branch",
+        "installTools": {
+          "golang": {}
+        }
       },
     },
     {
@@ -243,7 +279,8 @@
       // GHA files and other usages. This needs to be after the GHA grouping.
       "groupName": "golangci-lint",
       "matchDepNames": [
-        "golangci/golangci-lint"
+        "golangci/golangci-lint",
+        "docker.io/golangci/golangci-lint"
       ]
     },
     {
@@ -255,7 +292,7 @@
       ],
       // Generate files for the Helm chart
       "postUpgradeTasks": {
-        "commands": ["make -C install/kubernetes"],
+        "commands": ["install-tool docker", "make -C install/kubernetes"],
         "fileFilters": ["**/**"],
         "executionMode": "branch"
       }
@@ -267,10 +304,10 @@
       ],
       // LVH uses custom versioning for its images, need to match those kinds of tags:
       // - bpf-next-20230914.012459
-      // - rhel8-20240304.134252
+      // - rhel8.10-20260206.193128
       // - 5.15-20230912.232842
       // - 5.19-20230912.232842@sha256:24abe3fbb8e829fa41a68a3b76cb4df84fd5a87a7d1d6254c1c1fe5effb5bd1b
-      "versioning": "regex:^((?<compatibility>[a-z0-9-]+)|((?<major>\\d+)\\.(?<minor>\\d+)))\\-(?<patch>\\d+)\\.(?<build>\\d+)(@(?<currentDigest>sha256:[a-f0-9]+))?$"
+      "versioning": "regex:^((?<compatibility>[a-z0-9.-]+)|((?<major>\\d+)\\.(?<minor>\\d+)))\\-(?<patch>\\d+)\\.(?<build>\\d+)(@(?<currentDigest>sha256:[a-f0-9]+))?$"
     },
     {
       "groupName": "all lvh-images main",
@@ -286,15 +323,20 @@
         "pinDigest"
       ],
     },
+    {
+      // limit Renovate's own container image updates to once a month.
+      "matchPackageNames": ["ghcr.io/renovatebot/renovate"],
+      "schedule": ["* * 1-7 * *"]
+    },
     // stable branches section
     {
       // no updates into stable branches (apart from security ones)
       "enabled": false,
       "matchPackageNames": ["*"],
       "matchBaseBranches": [
-        "v1.4",
-        "v1.5",
         "v1.6",
+        "v1.7",
+        "v1.8",
       ]
     },
     {
@@ -302,24 +344,51 @@
       "enabled": true,
       "matchPackageNames": ["docker.io/library/alpine"],
       "matchBaseBranches": [
-        "v1.4",
-        "v1.5",
         "v1.6",
+        "v1.7",
+        "v1.8",
       ]
     },
     {
-      // update go patch for 1.24 for stable branches
+      // update go patch for 1.26 for stable branches
       "enabled": true,
       "matchPackageNames": [
         "go",
         "docker.io/library/golang"
       ],
-      "allowedVersions": "/^1\\.24\\.[0-9]+-?(alpine)?$/",
+      "allowedVersions": "/^1\\.26\\.[0-9]+-?(alpine)?$/",
       "matchBaseBranches": [
-        "v1.4",
-        "v1.5",
         "v1.6",
+        "v1.7",
       ]
+    },
+    {
+      // update go patch for 1.27 for stable branches
+      "enabled": true,
+      "matchPackageNames": [
+        "go",
+        "docker.io/library/golang"
+      ],
+      "allowedVersions": "/^1\\.27\\.[0-9]+-?(alpine)?$/",
+      "matchBaseBranches": [
+        "v1.8",
+      ]
+    },
+    {
+      // update lvh-images for stable branches, once a month is enough as we
+      // rarely cut patch releases.
+      "enabled": true,
+      "matchPackageNames": [
+        "quay.io/lvh-images/kernel-images",
+        "quay.io/lvh-images/kind"
+      ],
+      "matchBaseBranches": [
+        "v1.6",
+        "v1.7",
+        "v1.8",
+      ],
+      // Any day in the first week of the month.
+      "schedule": ["* * 1-7 * *"]
     },
     // ignore deps section
     {
@@ -331,6 +400,7 @@
         "api/go.mod",
         "pkg/k8s/go.mod",
         "contrib/tetragon-rthooks/go.mod",
+        "tools/go.mod",
       ],
       "matchPackageNames": [
         "go"
@@ -362,6 +432,13 @@
       "enabled": false
     },
     {
+      // do not update digest versions for these go modules. We frequently need to pin a digest, but don't want to update again until the following release
+      "enabled": false,
+      "matchPackageNames": ["github.com/cilium/ebpf", "github.com/cilium/little-vm-helper"],
+      "matchManagers": ["gomod"],
+      "matchUpdateTypes": ["digest"],
+    },
+    {
       // do not update sigstore/cosign-installer as it breaks CI
       "matchPackageNames": ["sigstore/cosign-installer"],
       "matchManagers": ["github-actions"],
@@ -390,19 +467,18 @@
       ],
     },
     {
-      // This major update is breaking tetragon rthooks
-      "enabled": false,
-      "matchFileNames": ["contrib/tetragon-rthooks/go.*"],
-      "matchPackageNames": ["github.com/containerd/containerd"],
-      "matchUpdateTypes": ["major"],
-    },
-    {
       // Disable digest updates on Docker images except for the base image of
       // our build that needs to have all deps updated
       "enabled": false,
       "matchDatasources": ["docker"],
       "matchUpdateTypes": ["digest"],
       "matchPackageNames": ["!docker.io/library/alpine"],
+    },
+    {
+      // Disable automatic Windows GH runner upgrades
+      "matchDepTypes": ["github-runner"],
+      "matchPackageNames": ["windows"],
+      "enabled": false,
     },
     // automerge section
     {
@@ -441,6 +517,16 @@
       ],
       "automerge": true
     },
+    {
+      // Group all yq updates into a single branch. Refresh once every 3 months
+      "groupName": "yq",
+      "groupSlug": "mikefarah-yq",
+      "matchDepNames": [
+        "mikefarah/yq",
+        "docker.io/mikefarah/yq",
+      ],
+      "schedule": ["* * 1 */3 *"],
+    }
   ],
   // Those regexes manage version strings in variousfiles, similar to the
   // examples shown here: https://docs.renovatebot.com/modules/manager/regex/#advanced-capture
@@ -449,6 +535,7 @@
       "customType": "regex",
       "managerFilePatterns": [
         "/^\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/^\\.github/actions/[^/]+/[^/]+\\.ya?ml$/",
         "docs/hugo.toml",
       ],
       "matchStrings": [
@@ -496,7 +583,7 @@
         "Dockerfile"
       ],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>.*?) depName=(?<depName>.*?)\\s+&& git clone --depth 1 --branch (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+        "# renovate: datasource=(?<datasource>.*?) depName=(?<depName>.*?)\\s+.*(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ]
     },
     {

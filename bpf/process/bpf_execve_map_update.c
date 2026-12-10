@@ -40,7 +40,7 @@ __execve_map_update_idx(struct update_data *data, int idx)
 	pid = data->pids[idx];
 	curr = execve_map_get_noinit(pid);
 	if (curr)
-		lock_and(&curr->bin.mb_bitset, ~(1 << data->bit));
+		lock_and(&curr->bin.mb_bitset, ~(1ULL << data->bit));
 	return 0;
 }
 
@@ -69,7 +69,7 @@ __execve_map_update(struct update_data *data)
 }
 #endif /* __LARGE_BPF_PROG */
 
-__attribute__((section("seccomp"), used)) int
+__attribute__((section("socket"), used)) int
 execve_map_update(void *ctx)
 {
 	struct update_data *data;

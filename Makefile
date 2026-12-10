@@ -10,7 +10,7 @@ LOCAL_CLANG ?= 0
 LOCAL_CLANG_FORMAT ?= 0
 FORMAT_FIND_FLAGS ?= -name '*.c' -o -name '*.h'
 NOOPT ?= 0
-CLANG_IMAGE = quay.io/cilium/clang:b97f5b3d5c38da62fb009f21a53cd42aefd54a2f@sha256:e1c8ed0acd2e24ed05377f2861d8174af28e09bef3bbc79649c8eba165207df0
+CLANG_IMAGE = quay.io/cilium/clang:969f95f8ef7923af36bf657ba6d4c65691f56882@sha256:ff83e52d3ea150b3d93e4ae40ae86620003ac3f6d91fe6e939dcc95469f83ff2
 TESTER_PROGS_DIR = "contrib/tester-progs"
 # Extra flags to pass to test binary
 EXTRA_TESTFLAGS ?=
@@ -64,6 +64,7 @@ endif
 # GO_BUILD_LDFLAGS is initialized to empty use EXTRA_GO_BUILD_LDFLAGS to add link flags
 GO_BUILD_LDFLAGS =
 GO_BUILD_LDFLAGS += -X 'github.com/cilium/tetragon/pkg/version.Version=$(VERSION)'
+GO_BUILD_LDFLAGS += -X 'github.com/cilium/tetragon/pkg/version.Name=tetragon'
 ifeq ($(NOSTRIP),)
     # Note: these options will not remove annotations needed for stack
     # traces, so panic backtraces will still be readable.
@@ -90,6 +91,9 @@ endif
 GO_BUILD = CGO_ENABLED=0 GOARCH=$(GOARCH) $(GO) build $(GO_BUILD_FLAGS)
 GO_BUILD_HOOK = CGO_ENABLED=0 GOARCH=$(GOARCH) $(GO) -C contrib/tetragon-rthooks build $(GO_BUILD_FLAGS)
 
+GO_BUILD_FLAGS_NOK8S = $(subst version.Name=tetragon,version.Name=tetragon-nok8s,$(GO_BUILD_FLAGS))
+GO_BUILD_NOK8S = CGO_ENABLED=0 GOARCH=$(GOARCH) $(GO) build $(GO_BUILD_FLAGS_NOK8S) -tags nok8s
+
 .PHONY: all
 all: tetragon-bpf tetragon tetra test-compile tester-progs protoc-gen-go-tetragon tetragon-bench
 
@@ -108,6 +112,10 @@ clean: cli-clean tarball-clean
 tetragon: ## Compile the Tetragon agent.
 	$(GO_BUILD) ./cmd/tetragon/
 
+.PHONY: tetragon-nok8s
+tetragon-nok8s: ## Compile the Tetragon agent without k8s support.
+	$(GO_BUILD_NOK8S) -o tetragon-nok8s ./cmd/tetragon/
+
 .PHONY: tetragon-operator
 tetragon-operator: ## Compile the Tetragon operator.
 	$(GO_BUILD) -o $@ ./operator
@@ -115,6 +123,10 @@ tetragon-operator: ## Compile the Tetragon operator.
 .PHONY: tetra
 tetra: ## Compile the Tetragon gRPC client.
 	$(GO_BUILD) ./cmd/tetra/
+
+.PHONY: tetra-nok8s
+tetra-nok8s: ## Compile the Tetragon gRPC client.
+	$(GO_BUILD_NOK8S) -o $@ ./cmd/tetra/
 
 .PHONY: tetragon-bpf
 ifeq (1,$(LOCAL_CLANG))
@@ -178,6 +190,10 @@ image-operator: ## Build the Tetragon operator container image.
 	@echo "Push like this when ready:"
 	@echo "${CONTAINER_ENGINE} push cilium/tetragon-operator:$(DOCKER_IMAGE_TAG)"
 
+.PHONY: image-tester-progs
+image-tester-progs: ## Build the Tetragon tester-progs container image (tetra + tester-progs).
+	$(CONTAINER_ENGINE) build -f Dockerfile.tester-progs -t "cilium/tetragon-tester-progs:${DOCKER_IMAGE_TAG}" --build-arg TETRAGON_VERSION=$(VERSION) --platform=linux/${TARGET_ARCH} .
+
 .PHONY: image-rthooks
 image-rthooks:
 	$(CONTAINER_ENGINE) build -f Dockerfile.rthooks -t "cilium/tetragon-rthooks:${DOCKER_IMAGE_TAG}" --platform=linux/${TARGET_ARCH} .
@@ -192,7 +208,7 @@ image-test: image-clang
 
 .PHONY: image-clang
 image-clang:
-	$(CONTAINER_ENGINE) build -f Dockerfile.clang --build-arg VERSION=1:15.0.7-0ubuntu0.22.04.2 -t "cilium/clang:${DOCKER_IMAGE_TAG}" .
+	$(CONTAINER_ENGINE) build -f Dockerfile.clang -t "cilium/clang:${DOCKER_IMAGE_TAG}" .
 	@echo "Push like this when ready:"
 	@echo "${CONTAINER_ENGINE} push cilium/clang:$(DOCKER_IMAGE_TAG)"
 
@@ -215,11 +231,11 @@ tarball: tarball-clean image ## Build Tetragon compressed tarball.
 	tar xC $(BUILD_PKG_DIR)/docker/ -f $(BUILD_PKG_DIR)/tetragon-$(VERSION)-$(TARGET_ARCH).tmp.tar
 	sync $(BUILD_PKG_DIR)/docker/manifest.json
 	cat $(BUILD_PKG_DIR)/docker/manifest.json
-	cp "${BUILD_PKG_DIR}/docker/$$(jq -r '.[].Layers[0]' "${BUILD_PKG_DIR}/docker/manifest.json")" ${BUILD_PKG_DIR}/linux-tarball/tetragon-$(VERSION)-$(TARGET_ARCH).tar
-	@tar -tf ${BUILD_PKG_DIR}/linux-tarball/tetragon-$(VERSION)-$(TARGET_ARCH).tar | grep "/usr/local/bin/tetragon" - \
-		|| (echo "make: '$@' Error: could not find tetragon inside generated tarball"; exit 1)
+	gzip -dcf "${BUILD_PKG_DIR}/docker/$$(jq -r '.[].Layers[0]' "${BUILD_PKG_DIR}/docker/manifest.json")" > ${BUILD_PKG_DIR}/linux-tarball/tetragon-$(VERSION)-$(TARGET_ARCH).tar
 	$(QUIET)rm -fr $(BUILD_PKG_DIR)/tetragon-$(VERSION)-$(TARGET_ARCH).tmp.tar
 	gzip -6 $(BUILD_PKG_DIR)/linux-tarball/tetragon-$(VERSION)-$(TARGET_ARCH).tar
+	@tar -tzf ${BUILD_PKG_DIR}/linux-tarball/tetragon-$(VERSION)-$(TARGET_ARCH).tar.gz | grep "/usr/local/bin/tetragon" - \
+		|| (echo "make: '$@' Error: could not find tetragon inside generated tarball"; exit 1)
 	@echo "Tetragon tarball is ready: $(BUILD_PKG_DIR)/linux-tarball/tetragon-$(VERSION)-$(TARGET_ARCH).tar.gz"
 
 .PHONY: tarball-release
@@ -232,20 +248,26 @@ tarball-release: tarball ## Build Tetragon release tarball.
 tarball-clean:
 	rm -fr $(BUILD_PKG_DIR)
 
+.PHONY: tester-progs-tarball ## Buld Tetragon tester progs tarball
+tester-progs-tarball: tester-progs
+	tar -C contrib/tester-progs -cvzf tester-progs.tar.gz --owner=0 --group=0 --numeric-owner --transform 's:^:tester-progs/:' $(shell make -s -C contrib/tester-progs all-files)
+
+
 ##@ Test
 
 # renovate: datasource=docker
-GOLANGCILINT_IMAGE=docker.io/golangci/golangci-lint:v2.8.0@sha256:bebcfa63db7df53e417845ed61e4540519cf74fcba22793cdd174b3415a9e4e2
+GOLANGCILINT_IMAGE=docker.io/golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481
 GOLANGCILINT_WANT_VERSION := $(subst @sha256,,$(patsubst v%,%,$(word 2,$(subst :, ,$(lastword $(subst /, ,$(GOLANGCILINT_IMAGE)))))))
 GOLANGCILINT_VERSION = $(shell golangci-lint version 2>/dev/null)
-.PHONY: check
 ifneq (,$(findstring $(GOLANGCILINT_WANT_VERSION),$(GOLANGCILINT_VERSION)))
-check: ## Run Go linters.
-	golangci-lint run
+GOLANGCILINT_BIN = golangci-lint
 else
-check:
-	$(CONTAINER_ENGINE) run --rm -v `pwd`:/app:Z -w /app --env GOTOOLCHAIN=auto $(GOLANGCILINT_IMAGE) golangci-lint run
+GOLANGCILINT_BIN = $(CONTAINER_ENGINE) run --rm -v `pwd`:/app:Z -w /app --env GOTOOLCHAIN=auto $(GOLANGCILINT_IMAGE) golangci-lint
 endif
+
+.PHONY: check
+check: ## Run Go linters.
+	$(GOLANGCILINT_BIN) run
 
 .PHONY: copy-golangci-lint
 copy-golangci-lint:
@@ -259,6 +281,30 @@ copy-golangci-lint:
 test: tester-progs tetragon-bpf ## Run Go tests.
 	$(GO) test -exec "$(SUDO)" -p 1 -parallel 1 $(GOFLAGS) -gcflags=$(GO_BUILD_GCFLAGS) -timeout $(GO_TEST_TIMEOUT) -failfast -cover ./pkg/... ./cmd/... ./operator/... ${EXTRA_TESTFLAGS}
 
+# Packages exercised by `make test-race`. Override on the command line to
+# expand or narrow the scope.
+RACE_PKGS ?= ./pkg/sensors ./pkg/metrics/... ./pkg/process/... ./pkg/reader/... ./pkg/server/... ./pkg/ratelimit/...
+RACE_TEST_TIMEOUT ?= 30m
+
+.PHONY: test-race
+test-race: tester-progs tetragon-bpf ## Run Go tests with the race detector (use RACE_PKGS=... to override scope).
+	$(GO) test $(GOFLAGS) -gcflags=$(GO_BUILD_GCFLAGS) -timeout $(RACE_TEST_TIMEOUT) -race $(RACE_PKGS) ${EXTRA_TESTFLAGS}
+
+FUZZ_TIME ?= 30s
+
+.PHONY: test-fuzz
+test-fuzz: ## Discover and run all Go fuzz targets
+	@package_tests=$$($(GO) list -f '{{.ImportPath}} {{range .TestGoFiles}}{{$$.Dir}}/{{.}} {{end}}{{range .XTestGoFiles}}{{$$.Dir}}/{{.}} {{end}}' ./...) || exit $$?; \
+	printf '%s\n' "$$package_tests" | \
+	while read -r pkg test_files; do \
+		[ -n "$$test_files" ] || continue; \
+		fuzz_tests=$$(awk '$$1 == "func" && $$2 ~ /^Fuzz/ { sub(/\(.*/, "", $$2); print $$2 }' $$test_files); \
+		for fuzz_test in $$fuzz_tests; do \
+			echo "fuzzing $$pkg/$$fuzz_test"; \
+			$(GO) test -exec "$(SUDO)" $(GOFLAGS) -gcflags=$(GO_BUILD_GCFLAGS) -run '^$$' -fuzz "^$${fuzz_test}$$" -fuzztime $(FUZZ_TIME) "$$pkg" ${EXTRA_TESTFLAGS} || exit $$?; \
+		done; \
+	done
+
 .PHONY: tester-progs
 tester-progs: ## Compile helper programs for unit testing.
 	$(MAKE) -C $(TESTER_PROGS_DIR)
@@ -271,7 +317,8 @@ bpf-test:
 
 .PHONY: verify
 verify: tetragon-bpf ## Verify BPF programs.
-	sudo DEBUG=${DEBUG} TETRAGONDIR=$(CURDIR)/bpf/objs $(GO) test contrib/verify/verify_test.go -v
+	$(GO) test ./contrib/verify/ -skip TestVerifyTetragonPrograms
+	$(GO) test -exec 'sudo -E' ./contrib/verify/ -v -run TestVerifyTetragonPrograms -tetragon-dir=$(CURDIR)/bpf/objs $(if $(DEBUG),-debug)
 
 .PHONY: alignchecker
 alignchecker: ## Run alignchecker.
@@ -295,6 +342,11 @@ test-compile: ## Compile unit tests.
 		echo -c ./$$localpkg -o go-tests/$$localtestfile; \
 	done | GOMAXPROCS=1 xargs -P $(JOBS) -L 1 $(GO) test -gcflags=$(GO_BUILD_GCFLAGS)
 
+.PHONY: split-tetragon-gotests
+split-tetragon-gotests:
+	$(GO) -C tools build -o ../bin/split-tetragon-gotests ./split-tetragon-gotests
+	./bin/split-tetragon-gotests -ci-run 1
+
 .PHONY: fetch-testdata
 fetch-testdata:
 	wget -nc -P testdata/btf 'https://github.com/cilium/tetragon-testdata/raw/main/btf/vmlinux-5.4.104+'
@@ -303,6 +355,8 @@ fetch-testdata:
 E2E_AGENT ?= "cilium/tetragon:$(DOCKER_IMAGE_TAG)"
 # Operator image to use for end-to-end tests
 E2E_OPERATOR ?= "cilium/tetragon-operator:$(DOCKER_IMAGE_TAG)"
+# RTHooks image to use for end-to-end tests
+E2E_RTHOOKS ?= "cilium/tetragon-rthooks:$(DOCKER_IMAGE_TAG)"
 # BTF file to use in the E2E test. Set to nothing to use system BTF.
 E2E_BTF ?= ""
 # Actual flags to use for BTF file in e2e test. Use E2E_BTF instead.
@@ -325,11 +379,38 @@ ls-e2e-test:
 ## e2e-test E2E_TESTS=./tests/e2e/tests/skeleton: ## run a specific e2e test
 .PHONY: e2e-test
 ifneq ($(E2E_BUILD_IMAGES), 0)
-e2e-test: image image-operator
+e2e-test: image image-operator image-tester-progs
 else
 e2e-test:
 endif
-	$(GO) list $(E2E_TESTS) | xargs -Ipkg $(GO) test $(GOFLAGS) -gcflags=$(GO_BUILD_GCFLAGS) -timeout $(E2E_TEST_TIMEOUT) -failfast -cover pkg ${EXTRA_TESTFLAGS} -fail-fast -tetragon.helm.set tetragon.image.override="$(E2E_AGENT)" -tetragon.helm.set tetragonOperator.image.override="$(E2E_OPERATOR)" -tetragon.helm.url="" -tetragon.helm.chart="$(realpath ./install/kubernetes/tetragon)" $(E2E_BTF_FLAGS)
+	$(GO) list $(E2E_TESTS) | xargs -Ipkg $(GO) test $(GOFLAGS) -gcflags=$(GO_BUILD_GCFLAGS) -timeout $(E2E_TEST_TIMEOUT) -failfast -cover pkg ${EXTRA_TESTFLAGS} -fail-fast \
+	-tetragon.helm.set tetragon.image.override="$(E2E_AGENT)" \
+	-tetragon.helm.set tetragonOperator.image.override="$(E2E_OPERATOR)" \
+	-tetragon.helm.set tetragon.gops.enabled=true \
+	-tetragon.helm.url="" -tetragon.helm.chart="$(realpath ./install/kubernetes/tetragon)" $(E2E_BTF_FLAGS)
+
+
+MINIKUBE_DRIVER ?= docker # docker,kvm2
+MINIKUBE_CONTAINER_RUNTIME ?= containerd # containerd,cri-o
+# Some e2e tests are special because they require a more proper Kubernetes implementation.
+# We use minikube for those and list them here.
+E2E_TESTS_MINIKUBE ?= ./tests/e2e/tests/rthooks
+
+## e2e-test-minikube: ## run e2e tests with minikube
+## e2e-test-minikube E2E_TESTS_MINIKUBE=./tests/e2e/tests/foo: ## run a specific e2e test with minikube
+.PHONY: e2e-test-minikube
+e2e-test-minikube: image-rthooks
+	@if minikube status 2>/dev/null; then \
+		echo "Error: a minikube instance already exists. Delete it first with 'minikube delete'."; \
+		exit 1; \
+	fi
+	minikube start --driver=$(MINIKUBE_DRIVER) --container-runtime=$(MINIKUBE_CONTAINER_RUNTIME)
+	kubectl config set-context minikube
+
+	$(MAKE) e2e-test E2E_TESTS=$(E2E_TESTS_MINIKUBE) EXTRA_TESTFLAGS="$(EXTRA_TESTFLAGS) -minikube -kubeconfig=$$HOME/.kube/config"; \
+	EXIT_CODE=$$?; \
+	minikube delete; \
+	exit $$EXIT_CODE
 
 ##@ Development
 
@@ -346,7 +427,7 @@ ifeq ($(BEAR_CLI),)
 	@exit 1
 else
 	@echo "Generating compile_commands.json using bear..."
-	@$(BEAR_CLI) $(MAKE) tetragon-bpf LOCAL_CLANG=1 LOCAL_CLANG_FORMAT=1
+	@$(BEAR_CLI) -- $(MAKE) tetragon-bpf LOCAL_CLANG=1 LOCAL_CLANG_FORMAT=1
 endif
 
 
@@ -399,7 +480,7 @@ protogen: protoc-gen-go-tetragon ## Generate code based on .proto files.
 
 .PHONY: protoc-gen-go-tetragon
 protoc-gen-go-tetragon:
-	$(GO_BUILD) -o bin/$@ ./tools/protoc-gen-go-tetragon/
+	CGO_ENABLED=0 GOARCH=$(GOARCH) $(GO) -C tools build -ldflags "$(GO_BUILD_LDFLAGS)" -o ../bin/$@ ./protoc-gen-go-tetragon/
 
 .PHONY: generate crds
 generate: | crds
@@ -413,7 +494,12 @@ crds: ## Generate kubebuilder files.
 	$(GO) mod vendor
 	$(GO) mod verify
 	# YAML CRDs also live in the helm charts, so update them as well.
-	$(MAKE) -C install/kubernetes tetragon/crds-yaml
+	$(MAKE) -C install/kubernetes tetragon/crds-yaml tetragon/schemas
+	$(MAKE) tracing-policy-docs
+
+.PHONY: cel-cost
+cel-cost: crds ## Generate the TracingPolicy CEL cost report.
+	$(GO) run -mod=vendor ./tools/cel-cost/main.go
 
 .PHONY: vendor
 vendor: ## Tidy and vendor Go modules.
@@ -423,6 +509,7 @@ vendor: ## Tidy and vendor Go modules.
 	$(GO) mod tidy
 	$(GO) mod vendor
 	$(GO) mod verify
+	$(MAKE) -C tools vendor
 
 .PHONY: clang-format
 ifeq (1,$(LOCAL_CLANG_FORMAT))
@@ -437,8 +524,14 @@ endif
 
 .PHONY: go-format
 go-format: ## Run code formatter on Go code.
-	find . -name '*.go' -not -path '**/vendor/*' -not -path './pkg/k8s/vendor/*' -not -path './api/v1/tetragon/*' -not -path './pkg/k8s/apis/cilium.io/v1alpha1/zz_generated.deepcopy.go' | \
-	  xargs goimports -local github.com/cilium/tetragon,github.com/cilium/tetragon/api,github.com/cilium/tetragon/pkg/k8s -w
+	find . -name '*.go' \
+	-not -path '**/vendor/*' \
+	-not -path './pkg/k8s/vendor/*' \
+	-not -path './api/v1/tetragon/*' \
+	-not -path '**/zz_generated.deepcopy.go' | \
+	  xargs realpath | \
+	  xargs $(GO) -C tools tool goimports -local github.com/cilium/tetragon,github.com/cilium/tetragon/api,github.com/cilium/tetragon/pkg/k8s,github.com/cilium/tetragon/tools -w
+	$(GOLANGCILINT_BIN) run --fix --enable-only wsl_v5
 
 .PHONY: format
 format: go-format clang-format ## Convenience alias for clang-format and go-format.
@@ -509,9 +602,9 @@ metrics-docs: tetragon-metrics-docs ## Generate metrics reference documentation 
 	echo '{{< comment >}}' >> $(METRICS_DOCS_PATH)
 	echo 'This page is autogenerated via `make metrics-doc` please do not edit directly.' >> $(METRICS_DOCS_PATH)
 	echo '{{< /comment >}}' >> $(METRICS_DOCS_PATH)
-	$(CONTAINER_ENGINE) run --rm -v $(PWD):$(PWD) -w $(PWD) $(GO_IMAGE) ./tetragon-metrics-docs health >> $(METRICS_DOCS_PATH)
-	$(CONTAINER_ENGINE) run --rm -v $(PWD):$(PWD) -w $(PWD) $(GO_IMAGE) ./tetragon-metrics-docs resources >> $(METRICS_DOCS_PATH)
-	$(CONTAINER_ENGINE) run --rm -v $(PWD):$(PWD) -w $(PWD) $(GO_IMAGE) ./tetragon-metrics-docs events >> $(METRICS_DOCS_PATH)
+	$(CONTAINER_ENGINE) run --rm -v $(CURDIR):$(CURDIR) -w $(CURDIR) $(GO_IMAGE) ./tetragon-metrics-docs health >> $(METRICS_DOCS_PATH)
+	$(CONTAINER_ENGINE) run --rm -v $(CURDIR):$(CURDIR) -w $(CURDIR) $(GO_IMAGE) ./tetragon-metrics-docs resources >> $(METRICS_DOCS_PATH)
+	$(CONTAINER_ENGINE) run --rm -v $(CURDIR):$(CURDIR) -w $(CURDIR) $(GO_IMAGE) ./tetragon-metrics-docs events >> $(METRICS_DOCS_PATH)
 
 
 ##@ Others
@@ -531,6 +624,9 @@ help: ## Display this help, based on https://www.thapaliya.com/en/writings/well-
 	$(call print_help_option,EXTRA_GO_BUILD_LDFLAGS,extra flags to pass to the Go linker)
 	$(call print_help_option,EXTRA_GO_BUILD_FLAGS,extra flags to pass to the Go builder)
 	$(call print_help_option,EXTRA_TESTFLAGS,extra flags to pass to the test binary)
+	$(call print_help_option,RACE_PKGS,packages exercised by test-race target)
+	$(call print_help_option,RACE_TEST_TIMEOUT,timeout for test-race target)
+	$(call print_help_option,FUZZ_TIME,time to run each fuzz target)
 
 .PHONY: version chart-version
 version: ## Print Tetragon version.
@@ -538,4 +634,3 @@ version: ## Print Tetragon version.
 
 chart-version: ## Print Tetragon OCI Helm chart version.
 	@echo $(VERSION) | sed 's/^v\(.*\)/\1/'
-

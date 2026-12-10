@@ -4,10 +4,12 @@
 package program
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -23,7 +25,7 @@ import (
 
 type uprobeAttachFunc func(*Program, *ebpf.Program, *ebpf.ProgramSpec, string, ...string) (unloader.Unloader, error)
 
-func linkPin(lnk link.Link, bpfDir string, load *Program, extra ...string) error {
+func LinkPin(lnk link.Link, bpfDir string, load *Program, extra ...string) error {
 	// pinned link is not supported
 	if !bpf.HasLinkPin() {
 		return nil
@@ -41,7 +43,6 @@ func linkPin(lnk link.Link, bpfDir string, load *Program, extra ...string) error
 func RawAttachWithFlags(targetFD int, flags uint32) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		err := link.RawAttachProgram(link.RawAttachProgramOptions{
 			Target:  targetFD,
 			Program: prog,
@@ -69,7 +70,6 @@ func RawAttachWithFlags(targetFD int, flags uint32) AttachFunc {
 func TracepointAttach(load *Program, bpfDir string) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		parts := strings.Split(load.Attach, "/")
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("tracepoint attach argument must be in the form category/tracepoint, got: %s", load.Attach)
@@ -78,7 +78,7 @@ func TracepointAttach(load *Program, bpfDir string) AttachFunc {
 		if err != nil {
 			return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
 		}
-		err = linkPin(tpLink, bpfDir, load)
+		err = LinkPin(tpLink, bpfDir, load)
 		if err != nil {
 			tpLink.Close()
 			return nil, err
@@ -94,10 +94,9 @@ func TracepointAttach(load *Program, bpfDir string) AttachFunc {
 	}
 }
 
-func RawTracepointAttach(load *Program) AttachFunc {
+func RawTracepointAttach(load *Program, bpfDir string) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		var lnk link.Link
 		var err error
 
@@ -111,6 +110,11 @@ func RawTracepointAttach(load *Program) AttachFunc {
 		})
 		if err != nil {
 			return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
+		}
+		err = LinkPin(lnk, bpfDir, load)
+		if err != nil {
+			lnk.Close()
+			return nil, err
 		}
 		return unloader.ChainUnloader{
 			unloader.ProgUnloader{
@@ -167,7 +171,7 @@ func kprobeAttach(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpec,
 	if err != nil {
 		return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
 	}
-	err = linkPin(lnk, bpfDir, load, extra...)
+	err = LinkPin(lnk, bpfDir, load, extra...)
 	if err != nil {
 		lnk.Close()
 		return nil, err
@@ -183,7 +187,6 @@ func kprobeAttach(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpec,
 
 func kprobeAttachOverride(load *Program, bpfDir string,
 	coll *ebpf.Collection, collSpec *ebpf.CollectionSpec) error {
-
 	spec, ok := collSpec.Programs["generic_kprobe_override"]
 	if !ok {
 		return errors.New("spec for generic_kprobe_override program not found")
@@ -215,7 +218,6 @@ func kprobeAttachOverride(load *Program, bpfDir string,
 
 func fmodretAttachOverride(load *Program, bpfDir string,
 	coll *ebpf.Collection, collSpec *ebpf.CollectionSpec) error {
-
 	spec, ok := collSpec.Programs["generic_fmodret_override"]
 	if !ok {
 		return errors.New("spec for generic_fmodret_override program not found")
@@ -248,7 +250,7 @@ func fmodretAttachOverride(load *Program, bpfDir string,
 		return fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
 	}
 
-	err = linkPin(lnk, bpfDir, load, "override")
+	err = LinkPin(lnk, bpfDir, load, "override")
 	if err != nil {
 		lnk.Close()
 		return err
@@ -267,7 +269,6 @@ func fmodretAttachOverride(load *Program, bpfDir string,
 func KprobeAttach(load *Program, bpfDir string) AttachFunc {
 	return func(coll *ebpf.Collection, collSpec *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		if load.Override {
 			if load.OverrideFmodRet {
 				if err := fmodretAttachOverride(load, bpfDir, coll, collSpec); err != nil {
@@ -300,14 +301,12 @@ func UprobeOpen(load *Program) OpenFunc {
 func UprobeAttach(load *Program, bpfDir string) AttachFunc {
 	return func(coll *ebpf.Collection, collSpec *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		return uprobeAttach(load, bpfDir, coll, collSpec, prog, spec, uprobeAttachSingle)
 	}
 }
 
 func uprobeAttachSingle(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpec,
 	bpfDir string, extra ...string) (unloader.Unloader, error) {
-
 	data, ok := load.AttachData.(*UprobeAttachData)
 	if !ok {
 		return nil, fmt.Errorf("attaching '%s' failed: wrong attach data", spec.Name)
@@ -334,7 +333,7 @@ func uprobeAttachSingle(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpe
 		return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
 	}
 
-	err = linkPin(lnk, bpfDir, load, extra...)
+	err = LinkPin(lnk, bpfDir, load, extra...)
 	if err != nil {
 		lnk.Close()
 		return nil, err
@@ -351,14 +350,43 @@ func uprobeAttachSingle(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpe
 func MultiUprobeAttach(load *Program, bpfDir string) AttachFunc {
 	return func(coll *ebpf.Collection, collSpec *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		return uprobeAttach(load, bpfDir, coll, collSpec, prog, spec, uprobeAttachMulti)
 	}
 }
 
+func attachMultiUpobeLink(load *Program, prog *ebpf.Program, path string,
+	attach *MultiUprobeAttachSymbolsCookies, bpfDir string,
+	idx int, extra ...string) (link.Link, error) {
+	exec, err := link.OpenExecutable(path)
+	if err != nil {
+		return nil, err
+	}
+	opts := &link.UprobeMultiOptions{
+		Addresses:     attach.Addresses,
+		Offsets:       attach.Offsets,
+		RefCtrOffsets: attach.RefCtrOffsets,
+		Cookies:       attach.Cookies,
+	}
+	var lnk link.Link
+	if load.RetProbe {
+		lnk, err = exec.UretprobeMulti(attach.Symbols, prog, opts)
+	} else {
+		lnk, err = exec.UprobeMulti(attach.Symbols, prog, opts)
+	}
+	if err != nil {
+		return nil, err
+	}
+	pinExtra := append(extra, strconv.Itoa(idx))
+	err = LinkPin(lnk, bpfDir, load, pinExtra...)
+	if err != nil {
+		lnk.Close()
+		return nil, err
+	}
+	return lnk, nil
+}
+
 func uprobeAttachMulti(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpec,
 	bpfDir string, extra ...string) (unloader.Unloader, error) {
-
 	data, ok := load.AttachData.(*MultiUprobeAttachData)
 	if !ok {
 		return nil, fmt.Errorf("attaching '%s' failed: wrong attach data", spec.Name)
@@ -366,33 +394,15 @@ func uprobeAttachMulti(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpec
 
 	linkFn := func() ([]link.Link, error) {
 		var links []link.Link
-		var lnk link.Link
 
+		idx := 0
 		for path, attach := range data.Attach {
-			exec, err := link.OpenExecutable(path)
+			lnk, err := attachMultiUpobeLink(load, prog, path, attach, bpfDir, idx, extra...)
 			if err != nil {
-				return nil, err
-			}
-			opts := &link.UprobeMultiOptions{
-				Addresses:     attach.Addresses,
-				Offsets:       attach.Offsets,
-				RefCtrOffsets: attach.RefCtrOffsets,
-				Cookies:       attach.Cookies,
-			}
-			if load.RetProbe {
-				lnk, err = exec.UretprobeMulti(attach.Symbols, prog, opts)
-			} else {
-				lnk, err = exec.UprobeMulti(attach.Symbols, prog, opts)
-			}
-			if err != nil {
-				return nil, err
-			}
-			err = linkPin(lnk, bpfDir, load, extra...)
-			if err != nil {
-				lnk.Close()
 				return nil, err
 			}
 			links = append(links, lnk)
+			idx++
 		}
 		return links, nil
 	}
@@ -417,7 +427,6 @@ func uprobeAttachMulti(load *Program, prog *ebpf.Program, spec *ebpf.ProgramSpec
 func uprobeAttachExtra(load *Program, bpfDir string,
 	coll *ebpf.Collection, collSpec *ebpf.CollectionSpec,
 	progName, pin string, attach uprobeAttachFunc) (unloader.Unloader, error) {
-
 	spec, ok := collSpec.Programs[progName]
 	if !ok {
 		return nil, fmt.Errorf("spec for %s program not found", progName)
@@ -439,13 +448,16 @@ func uprobeAttachExtra(load *Program, bpfDir string,
 		return nil, fmt.Errorf("pinning '%s' to '%s' failed: %w", load.Label, pinPath, err)
 	}
 
-	return attach(load, prog, spec, bpfDir, pin)
+	un, err := attach(load, prog, spec, bpfDir, pin)
+	if err != nil {
+		prog.Unpin()
+	}
+	return un, err
 }
 
 func uprobeAttach(load *Program, bpfDir string,
 	coll *ebpf.Collection, collSpec *ebpf.CollectionSpec,
 	prog *ebpf.Program, spec *ebpf.ProgramSpec, attach uprobeAttachFunc) (un unloader.Unloader, err error) {
-
 	var (
 		main             unloader.Unloader
 		sleepableOffload unloader.Unloader
@@ -494,6 +506,19 @@ func uprobeAttach(load *Program, bpfDir string,
 	return un, err
 }
 
+func TracingOpen(load *Program) OpenFunc {
+	return func(coll *ebpf.CollectionSpec) error {
+		data, ok := load.AttachData.(*TracingAttachData)
+		if !ok {
+			return nil
+		}
+		for _, spec := range coll.Programs {
+			spec.AttachTo = data.AttachTo
+		}
+		return nil
+	}
+}
+
 func TracingAttach(load *Program, bpfDir string) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
@@ -506,7 +531,7 @@ func TracingAttach(load *Program, bpfDir string) AttachFunc {
 		if err != nil {
 			return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
 		}
-		err = linkPin(lnk, bpfDir, load)
+		err = LinkPin(lnk, bpfDir, load)
 		if err != nil {
 			lnk.Close()
 			return nil, err
@@ -533,10 +558,9 @@ func LSMOpen(load *Program) OpenFunc {
 	}
 }
 
-func LSMAttach() AttachFunc {
+func LSMAttach(load *Program, bpfDir string) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		linkFn := func() (link.Link, error) {
 			return link.AttachLSM(link.LSMOptions{
 				Program: prog,
@@ -545,6 +569,10 @@ func LSMAttach() AttachFunc {
 		lnk, err := linkFn()
 		if err != nil {
 			return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
+		}
+		if err := LinkPin(lnk, bpfDir, load, spec.Name); err != nil {
+			lnk.Close()
+			return nil, err
 		}
 		return &unloader.RelinkUnloader{
 			UnloadProg: unloader.ProgUnloader{Prog: prog}.Unload,
@@ -558,7 +586,6 @@ func LSMAttach() AttachFunc {
 func multiKprobeAttach(load *Program, prog *ebpf.Program,
 	spec *ebpf.ProgramSpec, opts link.KprobeMultiOptions,
 	bpfDir string, extra ...string) (unloader.Unloader, error) {
-
 	var lnk link.Link
 	var err error
 
@@ -570,7 +597,7 @@ func multiKprobeAttach(load *Program, prog *ebpf.Program,
 	if err != nil {
 		return nil, fmt.Errorf("attaching '%s' failed: %w", spec.Name, err)
 	}
-	err = linkPin(lnk, bpfDir, load, extra...)
+	err = LinkPin(lnk, bpfDir, load, extra...)
 	if err != nil {
 		lnk.Close()
 		return nil, err
@@ -589,7 +616,6 @@ func multiKprobeAttach(load *Program, prog *ebpf.Program,
 func MultiKprobeAttach(load *Program, bpfDir string) AttachFunc {
 	return func(coll *ebpf.Collection, collSpec *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		data, ok := load.AttachData.(*MultiKprobeAttachData)
 		if !ok {
 			return nil, fmt.Errorf("attaching '%s' failed: wrong attach data", spec.Name)
@@ -646,7 +672,7 @@ func LoadTracepointProgram(bpfDir string, load *Program, maps []*Map, verbose in
 
 func LoadRawTracepointProgram(bpfDir string, load *Program, maps []*Map, verbose int) error {
 	opts := &LoadOpts{
-		Attach: RawTracepointAttach(load),
+		Attach: RawTracepointAttach(load, bpfDir),
 		Maps:   maps,
 	}
 	return loadProgram(bpfDir, load, opts, verbose)
@@ -664,7 +690,6 @@ func LoadKprobeProgram(bpfDir string, load *Program, maps []*Map, verbose int) e
 func KprobeAttachMany(load *Program, syms []string, bpfDir string) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		unloader := unloader.ChainUnloader{
 			unloader.ProgUnloader{
 				Prog: prog,
@@ -749,6 +774,7 @@ func LoadFmodRetProgram(bpfDir string, load *Program, maps []*Map, progName stri
 func LoadTracingProgram(bpfDir string, load *Program, maps []*Map, verbose int) error {
 	opts := &LoadOpts{
 		Attach: TracingAttach(load, bpfDir),
+		Open:   TracingOpen(load),
 		Maps:   maps,
 	}
 	return loadProgram(bpfDir, load, opts, verbose)
@@ -756,7 +782,7 @@ func LoadTracingProgram(bpfDir string, load *Program, maps []*Map, verbose int) 
 
 func LoadLSMProgram(bpfDir string, load *Program, maps []*Map, verbose int) error {
 	opts := &LoadOpts{
-		Attach: LSMAttach(),
+		Attach: LSMAttach(load, bpfDir),
 		Open:   LSMOpen(load),
 		Maps:   maps,
 	}
@@ -765,7 +791,7 @@ func LoadLSMProgram(bpfDir string, load *Program, maps []*Map, verbose int) erro
 
 func LoadLSMProgramSimple(bpfDir string, load *Program, maps []*Map, verbose int) error {
 	opts := &LoadOpts{
-		Attach: LSMAttach(),
+		Attach: LSMAttach(load, bpfDir),
 		Maps:   maps,
 	}
 	return loadProgram(bpfDir, load, opts, verbose)
@@ -783,7 +809,6 @@ func LoadMultiUprobeProgram(bpfDir string, load *Program, maps []*Map, verbose i
 func SeccompAttach() AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, _ *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		return &unloader.ProgUnloader{
 			Prog: prog,
 		}, nil
@@ -802,7 +827,6 @@ func slimVerifierError(errStr string) string {
 	// The error is potentially up to 'verifierLogBufferSize' bytes long,
 	// and most of it is not interesting. For a user-friendly output, we'll
 	// only keep the first and last N lines.
-
 	nLines := 30
 	headLines := 0
 	headEnd := 0
@@ -835,7 +859,6 @@ func slimVerifierError(errStr string) string {
 
 func installTailCalls(bpfDir string, spec *ebpf.CollectionSpec, coll *ebpf.Collection, load *Program) error {
 	// FIXME(JM): This should be replaced by using the cilium/ebpf prog array initialization.
-
 	secToProgName := make(map[string]string)
 	for name, prog := range spec.Programs {
 		secToProgName[prog.SectionName] = name
@@ -890,29 +913,24 @@ func rewriteConstants(spec *ebpf.CollectionSpec, consts map[string]any) error {
 		}
 	}
 
-	confs := map[string]func(v *ebpf.VariableSpec) error{
-		"CONFIG_ITER_NUM": func(v *ebpf.VariableSpec) error {
-			enabled := bpf.HasKfunc("bpf_iter_num_new")
-			if err := v.Set(enabled); err != nil {
-				return fmt.Errorf("failed  to set config variable '%s': %w", v, err)
-			}
-			return nil
-		},
-	}
-
-	for n, c := range spec.Variables {
-		if conf, ok := confs[n]; ok {
-			if err := conf(c); err != nil {
-				return err
-			}
-		}
-	}
-
 	if len(missing) != 0 {
 		return fmt.Errorf("rewrite constants: %w", &MissingConstantsError{Constants: missing})
 	}
 
 	return nil
+}
+
+// fullVerifierError loads spec again with an instruction-level verifier log. It
+// returns nil if that load does not fail in the verifier.
+func fullVerifierError(spec *ebpf.CollectionSpec, opts ebpf.CollectionOptions) *ebpf.VerifierError {
+	opts.Programs.LogLevel = ebpf.LogLevelInstruction | ebpf.LogLevelStats
+	coll, err := ebpf.NewCollectionWithOptions(spec, opts)
+	if err == nil {
+		coll.Close()
+		return nil
+	}
+	ve, _ := errors.AsType[*ebpf.VerifierError](err)
+	return ve
 }
 
 func doLoadProgram(
@@ -935,6 +953,23 @@ func doLoadProgram(
 	spec, err := ebpf.LoadCollectionSpec(load.Name)
 	if err != nil {
 		return nil, fmt.Errorf("loading collection spec failed: %w", err)
+	}
+
+	if err := handleKsyms(spec); err != nil {
+		return nil, err
+	}
+
+	dropSplitFilterProgs(spec)
+
+	// add functions
+	for name, prog := range spec.Programs {
+		rewriteFn := load.RewriteProg[name]
+		if rewriteFn != nil {
+			err := rewriteFn(prog)
+			if err != nil {
+				return nil, fmt.Errorf("failed to rewrite program %s: %w", prog.Name, err)
+			}
+		}
 	}
 
 	if load.RewriteConstants != nil {
@@ -1004,6 +1039,8 @@ func doLoadProgram(
 			}
 			ms.InnerMap.MaxEntries = innerMax
 		}
+
+		ms.Flags |= m.GetFlags()
 	}
 
 	// Find all the maps referenced by the program, so we'll rewrite only
@@ -1026,24 +1063,44 @@ func doLoadProgram(
 		return nil, fmt.Errorf("program for section '%s' not found", load.Label)
 	}
 
-	pinnedMaps := make(map[string]*ebpf.Map)
-	for name := range refMaps {
-		var m *ebpf.Map
-		var err error
+	resolveRefMap := func(name string) (*ebpf.Map, error) {
 		var mapPath string
 
 		if pm, ok := resolveMap(name); ok {
 			mapPath = filepath.Join(bpfDir, pm.PinPath)
+		} else if pinName, ok := lookupRodataConfigMap(name); ok {
+			mapPath = filepath.Join(bpfDir, pinName)
 		} else {
 			mapPath = filepath.Join(bpfDir, name)
 		}
-		m, err = ebpf.LoadPinnedMap(mapPath, nil)
-		if err == nil {
-			defer m.Close()
-			pinnedMaps[name] = m
-		} else {
+		return ebpf.LoadPinnedMap(mapPath, nil)
+	}
+
+	isSharedMapPinned := func(pinPath string) bool {
+		return sharedMapRefs[pinPath] > 0
+	}
+
+	pinnedMaps := make(map[string]*ebpf.Map)
+	for name := range refMaps {
+		m, err := resolveRefMap(name)
+		if err != nil {
+			if _, ok := lookupRodataConfigMap(name); ok {
+				return nil, fmt.Errorf("loading required shared map %q: %w", name, err)
+			}
 			logger.GetLogger().Debug(fmt.Sprintf("pin file for map '%s' not found, map is not shared!\n", name), "prog", load.Label)
+			continue
 		}
+		defer m.Close()
+
+		// Shared map referenced but not declared by this sensor, take
+		// max entries and flags from the pin. Declared ones are checked in loadMap.
+		if isSharedMapPinned(name) {
+			if ms, ok := spec.Maps[name]; ok {
+				ms.MaxEntries = m.MaxEntries()
+				ms.Flags = m.Flags()
+			}
+		}
+		pinnedMaps[name] = m
 	}
 
 	var opts ebpf.CollectionOptions
@@ -1071,14 +1128,13 @@ func doLoadProgram(
 		// gets properly pretty-printed.
 		if verbose != 0 {
 			logger.GetLogger().Info("Opening collection failed, dumping verifier log.")
-			var ve *ebpf.VerifierError
-			if errors.As(err, &ve) {
+			if ve, ok := errors.AsType[*ebpf.VerifierError](err); ok {
 				// Print a truncated version if we have verbose=1, otherwise dump the
 				// full log.
 				if verbose < 2 {
 					fmt.Println(slimVerifierError(fmt.Sprintf("%+v", ve)))
 				} else {
-					fmt.Printf("%+v\n", ve)
+					fmt.Printf("%+v\n", cmp.Or(fullVerifierError(spec, opts), ve))
 				}
 			}
 		}
@@ -1111,7 +1167,7 @@ func doLoadProgram(
 		}
 		collMaps[id] = m
 	}
-	load.LoadedMapsInfo = map[int]bpf.ExtendedMapInfo{}
+	loadedMaps := map[int]bpf.ExtendedMapInfo{}
 	for _, p := range coll.Programs {
 		i, err := p.Info()
 		if err != nil {
@@ -1124,7 +1180,7 @@ func doLoadProgram(
 			break
 		}
 		for _, id := range ids {
-			if _, exist := load.LoadedMapsInfo[int(id)]; exist {
+			if _, exist := loadedMaps[int(id)]; exist {
 				continue
 			}
 			xInfo, err := bpf.ExtendedInfoFromMap(collMaps[id])
@@ -1132,9 +1188,12 @@ func doLoadProgram(
 				logger.GetLogger().Warn("failed to retrieve extended map info", "mapID", id, logfields.Error, err)
 				break
 			}
-			load.LoadedMapsInfo[int(id)] = xInfo
+			loadedMaps[int(id)] = xInfo
 		}
 	}
+	// Publish the fully-built map under the program's lock so concurrent
+	// readers never observe a partially-populated map.
+	load.SetLoadedMapsInfo(loadedMaps)
 
 	err = installTailCalls(bpfDir, spec, coll, load)
 	if err != nil {
@@ -1198,7 +1257,7 @@ func doLoadProgram(
 
 	// Copy the loaded collection before it's destroyed
 	if keepCollection {
-		return copyLoadedCollection(coll)
+		return copyLoadedCollection(coll, refMaps)
 	}
 	return nil, nil
 }

@@ -126,6 +126,7 @@ func (msg *CheckedMessage) generateChecker(g *protogen.GeneratedFile, isEvent bo
 	for _, rawField := range msg.Fields {
 		field := &Field{Field: rawField, IsInnerField: false}
 		field.generateWith(g, msg)
+		field.generateUnset(g, msg)
 	}
 
 	// Generate From funcs
@@ -158,6 +159,15 @@ func (msg *CheckedMessage) checkerName(g *protogen.GeneratedFile) string {
 	return ret
 }
 
+func (msg *CheckedMessage) hasField(name string) bool {
+	for _, field := range msg.Fields {
+		if field.GoName == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (msg *CheckedMessage) fieldsBody(g *protogen.GeneratedFile) (string, error) {
 	var fieldsStr strings.Builder
 	for _, field := range msg.Fields {
@@ -167,11 +177,11 @@ func (msg *CheckedMessage) fieldsBody(g *protogen.GeneratedFile) (string, error)
 			return "", err
 		}
 		if !f.isList() && !f.isMap() {
-			fieldsStr.WriteString(fmt.Sprintf("%s *%s `%s`\n", f.name(), typeName, f.jsonTag()))
+			fmt.Fprintf(&fieldsStr, "%s *%s `%s`\n", f.name(), typeName, f.jsonTag())
 		} else if f.isList() {
-			fieldsStr.WriteString(fmt.Sprintf("%s *%s `%s`\n", f.name(), f.listCheckerName(g), f.jsonTag()))
+			fmt.Fprintf(&fieldsStr, "%s *%s `%s`\n", f.name(), f.listCheckerName(g), f.jsonTag())
 		} else {
-			fieldsStr.WriteString(fmt.Sprintf("%s %s `%s`\n", f.name(), typeName, f.jsonTag()))
+			fmt.Fprintf(&fieldsStr, "%s %s `%s`\n", f.name(), typeName, f.jsonTag())
 		}
 	}
 	return fieldsStr.String(), nil

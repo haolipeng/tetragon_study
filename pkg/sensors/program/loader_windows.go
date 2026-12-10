@@ -44,7 +44,6 @@ func makeGUID(data1 uint32, data2 uint16, data3 uint16, data4 [8]byte) windows.G
 
 func winAttachStub(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 	_ *ebpf.Program, _ *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 	return nil, constants.ErrWindowsNotSupported
 }
 
@@ -62,7 +61,6 @@ func getAttachTypeForAttachTarget(attachTarget string) (ebpf.AttachType, error) 
 
 func windowsAttach(_ *Program, prog *ebpf.Program, _ *ebpf.ProgramSpec,
 	attach string, _ string, _ ...string) (unloader.Unloader, error) {
-
 	attachType, err := getAttachTypeForAttachTarget(attach)
 	if err != nil {
 		return nil, err
@@ -89,7 +87,6 @@ func windowsAttach(_ *Program, prog *ebpf.Program, _ *ebpf.ProgramSpec,
 func WindowsAttach(load *Program, bpfDir string) AttachFunc {
 	return func(_ *ebpf.Collection, _ *ebpf.CollectionSpec,
 		prog *ebpf.Program, spec *ebpf.ProgramSpec) (unloader.Unloader, error) {
-
 		return windowsAttach(load, prog, spec, load.Attach, bpfDir)
 	}
 }
@@ -122,9 +119,8 @@ func doLoadProgram(
 	load *Program,
 	loadOpts *LoadOpts,
 	_ int,
-	keepCollection bool,
+	_ bool,
 ) (*LoadedCollection, error) {
-
 	coll, err := bpf.GetCollectionByPath(load.Name)
 	if err != nil {
 		coll, err = ebpf.LoadCollection(load.Name)
@@ -138,7 +134,6 @@ func doLoadProgram(
 	collMaps := map[ebpf.MapID]*ebpf.Map{}
 	// we need a mapping by ID
 	for _, m := range coll.Maps {
-
 		info, err := m.Info()
 		if err != nil {
 			logger.GetLogger().Warn("failed to retrieve BPF map info", "map", m.String(), logfields.Error, err)
@@ -166,17 +161,17 @@ func doLoadProgram(
 		// }
 	}
 
-	load.LoadedMapsInfo = map[int]bpf.ExtendedMapInfo{}
+	loadedMaps := map[int]bpf.ExtendedMapInfo{}
 
 	var prog *ebpf.Program
 	for _, p := range coll.Programs {
 		i, err := p.Info()
-		if i.Name == load.Label {
-			prog = p
-		}
 		if err != nil {
 			logger.GetLogger().Warn("failed to retrieve BPF program info, you might be running <4.10", "program", p.String(), logfields.Error, err)
 			break
+		}
+		if i.Name == load.Label {
+			prog = p
 		}
 		ids, available := i.MapIDs()
 		if !available {
@@ -184,7 +179,7 @@ func doLoadProgram(
 			break
 		}
 		for _, id := range ids {
-			if _, exist := load.LoadedMapsInfo[int(id)]; exist {
+			if _, exist := loadedMaps[int(id)]; exist {
 				continue
 			}
 			xInfo, err := bpf.ExtendedInfoFromMap(collMaps[id])
@@ -192,9 +187,10 @@ func doLoadProgram(
 				logger.GetLogger().Warn("failed to retrieve extended map info", "mapID", id, logfields.Error, err)
 				break
 			}
-			load.LoadedMapsInfo[int(id)] = xInfo
+			loadedMaps[int(id)] = xInfo
 		}
 	}
+	load.SetLoadedMapsInfo(loadedMaps)
 
 	for _, mapLoad := range load.MapLoad {
 		pinPath := ""
@@ -247,9 +243,5 @@ func doLoadProgram(
 	// the memory from it.
 	load.KernelTypes = nil
 
-	// Copy the loaded collection before it's destroyed
-	if keepCollection {
-		return copyLoadedCollection(coll)
-	}
 	return nil, nil
 }

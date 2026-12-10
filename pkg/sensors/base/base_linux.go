@@ -4,12 +4,28 @@
 package base
 
 import (
+	"log"
+
+	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/config"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/sensors/program"
 	"github.com/cilium/tetragon/pkg/strutils"
 )
+
+func initExitProbe() {
+	if err := setExitProbe(option.Config.ProcFS + "/kallsyms"); err != nil {
+		log.Fatalf("Failed to detect exit probe symbol: %v", err)
+	}
+	logger.GetLogger().Info("Exit probe on " + Exit.Attach)
+}
+
+// BPFProcScanEnabled returns true if the startup process scan is done by the
+// proc_scan BPF program instead of reading procfs.
+func BPFProcScanEnabled() bool {
+	return config.EnableV61Progs() && bpf.HasTaskIterAllProcs() && !option.Config.DisableBpfProcScan
+}
 
 func GetDefaultPrograms() []*program.Program {
 	progs := []*program.Program{
@@ -18,6 +34,9 @@ func GetDefaultPrograms() []*program.Program {
 		Execve,
 		ExecveBprmCommit,
 		ExecveMapUpdate,
+	}
+	if BPFProcScanEnabled() {
+		progs = append(progs, BpfProcScan)
 	}
 	return progs
 }
@@ -28,7 +47,6 @@ func GetDefaultMaps() []*program.Map {
 		ExecveJoinMap,
 		ExecveStats,
 		ExecveJoinMapStats,
-		ExecveTailCallsMap,
 		ExecveMapUpdateData,
 		TCPMonMap,
 		TetragonConfMap,
@@ -38,8 +56,18 @@ func GetDefaultMaps() []*program.Map {
 		ErrMetricsMap,
 	}
 
+	if !config.EnableV61Progs() {
+		maps = append(maps, ExecveTailCallsMap)
+	}
+
 	if option.Config.ParentsMapEnabled {
 		maps = append(maps, ParentBinariesMap)
+	}
+	if BPFProcScanEnabled() {
+		maps = append(maps, BpfProcScanMap)
+	}
+	if config.EnableV511Progs() {
+		maps = append(maps, RodataConfigMap)
 	}
 
 	// The BPF ring buffer is available from v5.8, but rather than add another set of

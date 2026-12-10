@@ -70,18 +70,28 @@ Example entry:
       L: https://www.parseable.io/blog/ebpf-log-analytics
       Q: @nitisht
 
+    * N: Protet
+      D: Protet is CI/CD runtime security designed for GitLab: it detects attacks in CI jobs, supply-chain compromises among them, from what the jobs do when they run. Protet runs Tetragon in production to screen newly published npm package versions for its public threat-intel feed
+      U: Process monitoring (execution, arguments, ancestry), Network monitoring (outbound TCP connections, DNS lookups), JSON export
+      L: https://protet.io
+
     * N: Reddit
       D: Reddit uses Tetragon to identify security risks and policy violations
       U: Visibility into linux system calls, use of kernel modules, process events, file access behavior, and network behavior
       L: https://www.reddit.com/r/RedditEng/comments/1hv3sc7/tetragon_configuration_gotchas/
 
     * N: SINAD
-      D: SINAD uses Cilium and integrates Tetragon into their application EzyKube 
+      D: SINAD uses Cilium and integrates Tetragon into their application EzyKube
       U: Runtime security
-      L: https://sinad.io 
+      L: https://sinad.io
 
     * N: Stream Security
       D: Stream Security uses Tetragon for Network, Process, and File observability and protection in Kubernetes clusters
       U: Network monitoring, Process monitoring, File access monitoring
       L: https://www.stream.security/
       Q: @vitali-streamsec
+
+    * N: Xata
+      D: Xata uses Tetragon to identify security risks and policy violations
+      U: Runtime security
+      L: https://xata.io

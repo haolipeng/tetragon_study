@@ -13,28 +13,27 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
+	"github.com/cilium/tetragon/pkg/build"
 	"github.com/cilium/tetragon/pkg/watcher"
 )
 
 func TestK8sWatcher_GetPodInfo(t *testing.T) {
-	controller := true
+	build.SkipIfK8sDisabled(t)
 	var pods []any
 	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "test-pod",
-			Namespace:         "kube-system",
-			UID:               "1",
-			ResourceVersion:   "1",
-			Generation:        1,
-			CreationTimestamp: metav1.Time{},
-			Labels:            map[string]string{"a": "b", "c": "d"},
-			GenerateName:      "test-workload-",
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					Name:       "test-workload",
-					Kind:       "Deployment",
-					Controller: &controller,
-				},
+		Name:              "test-pod",
+		Namespace:         "kube-system",
+		UID:               "1",
+		ResourceVersion:   "1",
+		Generation:        1,
+		CreationTimestamp: metav1.Time{},
+		Labels:            map[string]string{"a": "b", "c": "d"},
+		GenerateName:      "test-workload-",
+		OwnerReferences: []metav1.OwnerReference{
+			{
+				Name:       "test-workload",
+				Kind:       "Deployment",
+				Controller: new(true),
 			},
 		},
 		Status: v1.PodStatus{

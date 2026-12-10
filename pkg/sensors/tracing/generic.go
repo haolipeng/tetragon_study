@@ -6,7 +6,10 @@
 package tracing
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
+	"strconv"
 	"strings"
 
 	ebtf "github.com/cilium/ebpf/btf"
@@ -14,69 +17,179 @@ import (
 	api "github.com/cilium/tetragon/pkg/api/tracingapi"
 	"github.com/cilium/tetragon/pkg/btf"
 	conf "github.com/cilium/tetragon/pkg/config"
+	"github.com/cilium/tetragon/pkg/constants"
 	"github.com/cilium/tetragon/pkg/generictypes"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
 	"github.com/cilium/tetragon/pkg/logger"
+	"github.com/cilium/tetragon/pkg/logger/logfields"
 	"github.com/cilium/tetragon/pkg/selectors"
+	"github.com/cilium/tetragon/pkg/sensors/program"
 )
+
+type genericStackTraceData struct {
+	// stackTraceMap resolves the stack IDs carried by kprobe and uprobe events.
+	stackTraceMap *program.Map
+}
+
+type stackTraceDestinations struct {
+	// optional destinations for stack IDs resolved from BPF stack_trace_map
+	kernel *[constants.PERF_MAX_STACK_DEPTH]uint64
+	user   *[constants.PERF_MAX_STACK_DEPTH]uint64
+}
+
+func lookupStackTraces(
+	m *api.MsgGenericKprobe,
+	data *genericStackTraceData,
+	destinations stackTraceDestinations,
+	logAttrs func(slog.Level, string, ...slog.Attr),
+) {
+	hasKernel := destinations.kernel != nil && m.HasKernelStack()
+	hasUser := destinations.user != nil && m.HasUserStack()
+
+	if !hasKernel && !hasUser {
+		return
+	}
+	if data == nil || data.stackTraceMap == nil || data.stackTraceMap.MapHandle == nil {
+		logAttrs(slog.LevelWarn, "stack trace map not initialized")
+		return
+	}
+	if hasKernel {
+		if m.KernelStackID < 0 {
+			logAttrs(slog.LevelWarn, "failed to retrieve kernel stacktrace", slog.Any("errno", m.KernelStackID))
+		} else if err := data.stackTraceMap.MapHandle.Lookup(uint32(m.KernelStackID), destinations.kernel); err != nil {
+			logAttrs(slog.LevelWarn, "failed to lookup kernel stacktrace", slog.Any(logfields.Error, err))
+		}
+	}
+	if hasUser {
+		if m.UserStackID < 0 {
+			logAttrs(slog.LevelDebug, "failed to retrieve user stacktrace", slog.Any("errno", m.UserStackID))
+		} else if err := data.stackTraceMap.MapHandle.Lookup(uint32(m.UserStackID), destinations.user); err != nil {
+			logAttrs(slog.LevelWarn, "failed to lookup user stacktrace", slog.Any(logfields.Error, err))
+		}
+	}
+}
+
+func createStackTraceMap(enabled bool, load *program.Program) *program.Map {
+	if !enabled {
+		return nil
+	}
+	stackTraceMap := program.MapBuilderProgram("stack_trace_map", load)
+	// The BPF map defaults to one entry to minimize memory usage. Expand it
+	// only when a policy requests stack traces.
+	stackTraceMap.SetMaxEntries(stackTraceMapMaxEntries)
+
+	return stackTraceMap
+}
+
+func getHeapMaps(prefix string, size, userSize int, load ...*program.Program) []*program.Map {
+	var maps []*program.Map
+
+	for _, name := range []string{
+		"process_call_heap",
+		"buffer_heap_map",
+		"string_maps_heap",
+		"string_prefix_maps_heap",
+		"string_postfix_maps_heap",
+		"ratelimit_heap",
+	} {
+		var m *program.Map
+
+		if userSize != 0 {
+			m = program.MapBuilderProgram(name, load...)
+			m.SetMaxEntries(userSize)
+		} else {
+			m = program.MapSharedPin(name, prefix+name, load...)
+			m.SetMaxEntries(size)
+		}
+		maps = append(maps, m)
+	}
+	return maps
+}
 
 // Takes arg.Resolve as input and return the path in []string
 // Input   : my.super.field[123].my.sub.field
 // Output  : []string{"my", "super", "field", "[123]", "my", "sub", "field"}
 func formatBTFPath(resolvePath string) ([]string, error) {
-	var path []string
-	var buffer strings.Builder
-	inBracket := false
-	invalidFormat := false
+	var pathToFind []string
 
-	for i, r := range resolvePath {
-		switch r {
-		case '.':
-			if inBracket || i > 0 && resolvePath[i-1] == '.' {
-				invalidFormat = true
-				break
-			}
-			if buffer.Len() > 0 {
-				path = append(path, buffer.String())
-				buffer.Reset()
-			}
-		case '[':
-			if inBracket || i > 0 && resolvePath[i-1] == '.' {
-				invalidFormat = true
-				break
-			}
-			if buffer.Len() > 0 {
-				path = append(path, buffer.String())
-				buffer.Reset()
-			}
-			inBracket = true
-			buffer.WriteRune(r)
-		case ']':
-			if !inBracket || i > 0 && resolvePath[i-1] == '[' {
-				invalidFormat = true
-				break
-			}
-			buffer.WriteRune(r)
-			inBracket = false
-			path = append(path, buffer.String())
-			buffer.Reset()
-		default:
-			buffer.WriteRune(r)
+	for i, step := range strings.Split(resolvePath, ".") {
+		if step == "" {
+			return nil, fmt.Errorf("invalid resolve path %q: empty segment", resolvePath)
 		}
+		if i > 0 && step[0] == '[' {
+			return nil, fmt.Errorf("invalid resolve path %q: dot before '['", resolvePath)
+		}
+
+		head, rest, err := parseIdent(step)
+		if err != nil {
+			return nil, fmt.Errorf("invalid resolve path %q: %w", resolvePath, err)
+		}
+		indexes, err := parseIndexes(rest)
+		if err != nil {
+			return nil, fmt.Errorf("invalid resolve path %q: %w", resolvePath, err)
+		}
+		if head != "" {
+			pathToFind = append(pathToFind, head)
+		}
+		pathToFind = append(pathToFind, indexes...)
 	}
-	if invalidFormat || inBracket {
-		return []string{}, fmt.Errorf("invalid format for resolve path: %q", resolvePath)
+
+	return pathToFind, nil
+}
+
+// parseIndexes parses zero or more "[N]" indexes from s, e.g. "[0][1]" ->
+// ["[0]", "[1]"]. N must be a decimal uint32.
+func parseIndexes(s string) ([]string, error) {
+	var tokens []string
+	for len(s) > 0 {
+		if s[0] != '[' {
+			return nil, fmt.Errorf("unexpected character %q, expected '['", s[0])
+		}
+		inner, rest, found := strings.Cut(s[1:], "]")
+		if !found {
+			return nil, fmt.Errorf("unclosed bracket: %q", s)
+		}
+		if inner == "" {
+			return nil, errors.New("empty bracket")
+		}
+		if _, err := strconv.ParseUint(inner, 10, 32); err != nil {
+			return nil, fmt.Errorf("invalid bracket content %q: must be a decimal uint32", inner)
+		}
+		tokens = append(tokens, "["+inner+"]")
+		s = rest
 	}
-	if buffer.Len() > 0 {
-		path = append(path, buffer.String())
+	return tokens, nil
+}
+
+// parseIdent parses an optional identifier at the start of s, e.g.
+// "field[0][1]" -> ("field", "[0][1]") or "[0]" -> ("", "[0]").
+func parseIdent(s string) (ident, rest string, err error) {
+	ident, rest = s, ""
+	if i := strings.IndexByte(s, '['); i >= 0 {
+		ident, rest = s[:i], s[i:]
 	}
-	return path, nil
+
+	if strings.ContainsAny(ident, "()[]") {
+		return "", "", fmt.Errorf("invalid identifier: %q", ident)
+	}
+	return ident, rest, nil
+}
+
+// First argument is added to enforce the method to be called on a pointer type
+func isPointerToIndexedArray(_ *ebtf.Pointer, firstResolvePath string) bool {
+	var idx int
+	n, _ := fmt.Sscanf(firstResolvePath, `[%d]`, &idx)
+	return n == 1
 }
 
 func addPaddingOnNestedPtr(ty ebtf.Type, path []string) []string {
 	if t, ok := ty.(*ebtf.Pointer); ok {
-		updatedPath := append([]string{"[0]"}, path...)
-		return addPaddingOnNestedPtr(t.Target, updatedPath)
+		// If we are going to dereference the pointer by index,
+		// there is no need to force-dereference it.
+		if !isPointerToIndexedArray(t, path[0]) {
+			updatedPath := append([]string{"[0]"}, path...)
+			return addPaddingOnNestedPtr(t.Target, updatedPath)
+		}
 	}
 	return path
 }
@@ -119,6 +232,30 @@ func resolveUserBTFArg(arg *v1alpha1.KProbeArg, btfPath string) (*ebtf.Type, [ap
 	return resolveBTFType(arg, ty)
 }
 
+func findBTFTypeStruct(hook string, arg *v1alpha1.KProbeArg) (*ebtf.Struct, error) {
+	if arg.BTFTypeModule != "" {
+		st, err := btf.FindBTFStructInModule(arg.BTFType, arg.BTFTypeModule)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find BTF type %q in module %q: %w", arg.BTFType, arg.BTFTypeModule, err)
+		}
+		return st, nil
+	}
+
+	st, err := btf.FindBTFStruct(arg.BTFType)
+	if err == nil || !errors.Is(err, ebtf.ErrNotFound) {
+		return st, err
+	}
+
+	st, module, moduleErr := btf.FindBTFStructInHookModule(hook, arg.BTFType)
+	if moduleErr == nil {
+		return st, nil
+	}
+	if module == "" {
+		return nil, err
+	}
+	return nil, fmt.Errorf("failed to find BTF type %q in kernel BTF or module %q: %w", arg.BTFType, module, errors.Join(err, moduleErr))
+}
+
 func resolveBTFArg(hook string, arg *v1alpha1.KProbeArg, tp bool) (*ebtf.Type, [api.MaxBTFArgDepth]api.ConfigBTFArg, error) {
 	// tracepoints have extra first internal argument, so we need to adjust the index
 	index := int(arg.Index)
@@ -137,6 +274,12 @@ func resolveBTFArg(hook string, arg *v1alpha1.KProbeArg, tp bool) (*ebtf.Type, [
 			return nil, [api.MaxBTFArgDepth]api.ConfigBTFArg{}, err
 		}
 		ty = ebtf.Type(st)
+	} else if arg.BTFType != "" {
+		st, err := findBTFTypeStruct(hook, arg)
+		if err != nil {
+			return nil, [api.MaxBTFArgDepth]api.ConfigBTFArg{}, err
+		}
+		ty = ebtf.Type(st)
 	} else {
 		param, err := btf.FindBTFFuncParamFromHook(hook, index)
 		if err != nil {
@@ -145,7 +288,11 @@ func resolveBTFArg(hook string, arg *v1alpha1.KProbeArg, tp bool) (*ebtf.Type, [
 
 		ty = param.Type
 		if ptr, isPointer := param.Type.(*ebtf.Pointer); isPointer {
-			ty = ptr.Target
+			if !isPointerToIndexedArray(ptr, arg.Resolve) {
+				// If we are going to dereference the pointer by index,
+				// there is no need to force-dereference it.
+				ty = ptr.Target
+			}
 		}
 	}
 	return resolveBTFType(arg, ty)
@@ -172,4 +319,157 @@ func pathArgWarning(index uint32, ty int, s []v1alpha1.KProbeSelector) {
 		logger.GetLogger().Warn(fmt.Sprintf("argument filter for '%s' (index %d) does not support the whole path retrieval",
 			name, index))
 	}
+}
+
+func appendMacrosSelectors(selectors []v1alpha1.KProbeSelector, macros map[string]v1alpha1.KProbeSelector) error {
+	for i := range selectors {
+		selector := &selectors[i]
+		for _, macroName := range selector.Macros {
+			if len(macros) == 0 {
+				return fmt.Errorf("macro '%s' is used in selector, but no macros were defined in policy spec", macroName)
+			}
+			macro, ok := macros[macroName]
+			if !ok {
+				return fmt.Errorf("undefined macro '%s'", macroName)
+			}
+			if len(macro.Macros) > 0 {
+				return errors.New("macro definition cannot use other macros")
+			}
+			if selector.Label == "" {
+				selector.Label = macro.Label
+			}
+
+			var err error
+			selector.MatchPIDs, err = useMacro(selector.MatchPIDs, macro.MatchPIDs)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchArgs, err = useMacro(selector.MatchArgs, macro.MatchArgs)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchCmdArgs, err = useMacro(selector.MatchCmdArgs, macro.MatchCmdArgs)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchData, err = useMacro(selector.MatchData, macro.MatchData)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchActions, err = useMacro(selector.MatchActions, macro.MatchActions)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchReturnArgs, err = useMacro(selector.MatchReturnArgs, macro.MatchReturnArgs)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchReturnActions, err = useMacro(selector.MatchReturnActions, macro.MatchReturnActions)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchBinaries, err = useMacro(selector.MatchBinaries, macro.MatchBinaries)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchParentBinaries, err = useMacro(selector.MatchParentBinaries, macro.MatchParentBinaries)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchNamespaces, err = useMacro(selector.MatchNamespaces, macro.MatchNamespaces)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchNamespaceChanges, err = useMacro(selector.MatchNamespaceChanges, macro.MatchNamespaceChanges)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchCapabilities, err = useMacro(selector.MatchCapabilities, macro.MatchCapabilities)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchCapabilityChanges, err = useMacro(selector.MatchCapabilityChanges, macro.MatchCapabilityChanges)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchWorkloads, err = useMacroPtr(selector.MatchWorkloads, macro.MatchWorkloads)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchUserCallers, err = useMacro(selector.MatchUserCallers, macro.MatchUserCallers)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchStates, err = useMacro(selector.MatchStates, macro.MatchStates)
+			if err != nil {
+				return err
+			}
+
+			selector.MatchCEL, err = useMacroPtr(selector.MatchCEL, macro.MatchCEL)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func useMacro[T any](filters []T, macrosFilters []T) ([]T, error) {
+	if len(filters) > 0 && len(macrosFilters) > 0 {
+		return nil, fmt.Errorf("%T: field is defined in multiple macros and/or policy selectors", filters[0])
+	}
+	return append(filters, macrosFilters...), nil
+}
+
+func useMacroPtr[T any](filter *T, macroFilter *T) (*T, error) {
+	if filter != nil && macroFilter != nil {
+		return nil, fmt.Errorf("%T: field is already defined in the policy selector or in another macro", filter)
+	}
+	if filter != nil {
+		return filter, nil
+	}
+	return macroFilter, nil
+}
+
+type InstanceID int
+
+func (i InstanceID) PinProg(name string) string {
+	if i != 0 {
+		return fmt.Sprintf("%s:%d", name, i)
+	}
+	return name
+}
+
+type DupInstance struct {
+	dups map[string]InstanceID
+}
+
+func NewDupInstance() *DupInstance {
+	return &DupInstance{make(map[string]InstanceID)}
+}
+
+func (d *DupInstance) GetID(name string) InstanceID {
+	// Make sure duplicate symbols got non zero instance value
+	instance, ok := d.dups[name]
+	if ok {
+		instance = instance + 1
+	}
+	d.dups[name] = instance
+	return instance
 }

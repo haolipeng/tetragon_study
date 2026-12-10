@@ -10,7 +10,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
-	"go.uber.org/multierr"
 	"golang.org/x/sys/unix"
 )
 
@@ -119,15 +118,17 @@ func (u *RelinkUnloader) Unload(unpin bool) error {
 	var ret error
 	if u.IsLinked {
 		if unpin {
-			u.Link.Unpin()
+			if err := ignoreUnpinNotSupported(u.Link.Unpin()); err != nil {
+				ret = errors.Join(ret, fmt.Errorf("unpin link: %w", err))
+			}
 		}
 		if err := u.Link.Close(); err != nil {
-			ret = multierr.Append(ret, err)
+			ret = errors.Join(ret, err)
 		} else {
 			u.IsLinked = false
 		}
 	}
-	ret = multierr.Append(ret, u.UnloadProg(unpin))
+	ret = errors.Join(ret, u.UnloadProg(unpin))
 	return ret
 }
 
@@ -173,15 +174,17 @@ type MultiRelinkUnloader struct {
 
 func (u *MultiRelinkUnloader) Unload(unpin bool) error {
 	var ret error
-	for _, link := range u.Links {
+	for i, link := range u.Links {
 		if unpin {
-			link.Unpin()
+			if err := ignoreUnpinNotSupported(link.Unpin()); err != nil {
+				ret = errors.Join(ret, fmt.Errorf("unpin link %d: %w", i, err))
+			}
 		}
 		if err := link.Close(); err != nil {
-			ret = multierr.Append(ret, err)
+			ret = errors.Join(ret, err)
 		}
 	}
-	ret = multierr.Append(ret, u.UnloadProg(unpin))
+	ret = errors.Join(ret, u.UnloadProg(unpin))
 	return ret
 }
 
@@ -192,11 +195,11 @@ func (u *MultiRelinkUnloader) Unlink() error {
 	}
 	for _, link := range u.Links {
 		if err := link.Close(); err != nil {
-			ret = multierr.Append(ret, err)
+			ret = errors.Join(ret, err)
 		}
 	}
 	u.IsLinked = false
-	return nil
+	return ret
 }
 
 func (u *MultiRelinkUnloader) Relink() error {

@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define __naked __attribute__((naked))
 #define noinline __attribute__((noinline))
@@ -30,6 +31,7 @@ __asm__ (
 	"mov     w0, #0x3\n"
 	"ldp     x29, x30, [sp], #16\n"
 	"ret\n"
+	".size test_1, .-test_1\n"
 );
 #endif
 
@@ -55,10 +57,11 @@ __asm__ (
 	"ldr	x0, =0xdeadbeefdeadbeef\n"
 	"ldp	x29, x30, [sp], #16\n"
 	"ret\n"
+	".size test_2, .-test_2\n"
 );
 #endif
 
-static const char *test_3_string = "test_3_string_CASE";
+static const char *test_3_string __attribute__((used)) = "test_3_string_CASE";
 
 #if defined(__x86_64__)
 static __naked unsigned long test_3()
@@ -75,12 +78,34 @@ static __naked unsigned long test_3()
 		: [str] "m" (test_3_string)
 	);
 }
+#elif defined(__aarch64__)
+unsigned long test_3();
+__asm__ (
+    ".text\n"                                        /* asm follows a .data definition, force back to .text */
+    ".global test_3\n"
+    ".type test_3, %function\n"
+    "test_3:\n"
+	"adrp	x1, test_3_string\n"                 /* +0  load the string pointer into x1 */
+	"ldr	x1, [x1, #:lo12:test_3_string]\n"    /* +4                                  */
+	"mov	x0, #0x0\n"                          /* +8                                  */
+	"mov	x0, #0xff\n"                         /* +12                                 */
+	"ret\n"                                      /* +16                                 */
+    ".size test_3, .-test_3\n"
+);
 #else
 static unsigned long test_3()
 {
 	return 0;
 }
 #endif
+
+static volatile int return_body_ran;
+
+static noinline const char *test_return_string(const char *value)
+{
+	return_body_ran = 1;
+	return value;
+}
 
 int main(int argc, char **argv)
 {
@@ -101,6 +126,18 @@ int main(int argc, char **argv)
 		return test_2() == val ? 0 : -1;
 	case 3:
 		return test_3();
+	case 4: {
+		const char *value;
+
+		if (argc != 4)
+			return -1;
+		value = test_return_string(argv[2]);
+		if (!return_body_ran)
+			return -1;
+		if (!strcmp(argv[3], "NULL"))
+			return value == NULL ? 0 : -1;
+		return value && !strcmp(value, argv[3]) ? 0 : -1;
+	}
 	}
 
 	return -1;

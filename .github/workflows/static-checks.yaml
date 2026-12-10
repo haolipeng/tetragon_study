@@ -24,16 +24,16 @@ jobs:
     if: ${{ github.event_name == 'pull_request' }}
     steps:
     - name: Checkout code
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         fetch-depth: 0
 
     - name: Install Go
-      uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
         # renovate: datasource=golang-version depName=go
-        go-version: '1.25.6'
+        go-version: '1.27.5'
 
     - name: Check if build works for every commit
       run: |
@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       
       - name: Ensure No Binary Files Checked In
         run: |
@@ -66,41 +66,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: '1.25.6'
+          go-version: '1.27.5'
           # using golangci-lint cache instead
           cache: false
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@1e7e51e771db61008b38414a730f564565cf7c20 # v9.2.0
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         env:
           GOOS: ${{ matrix.os }}
         with:
           # renovate: datasource=docker depName=docker.io/golangci/golangci-lint
-          version: v2.8.0
+          version: v2.15.0
           args: --config=.golangci.yml --verbose
 
   format:
     runs-on: ubuntu-latest 
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: '1.25.6'
+          go-version: '1.27.5'
 
-      - name: Check gofmt formatting
+      - name: Check Go formatting
         run: |
-          go fmt ./...
-          git diff --exit-code || (echo "gofmt checks failed. Please run 'go -w fmt ./...', and submit your changes"; exit 1)
+          make go-format
+          git diff --exit-code || (echo "Go format checks failed. Please run 'make go-format', and submit your changes"; exit 1)
 
       - name: Build clang-format Docker image
         run: docker build -f Dockerfile.clang-format -t "isovalent/clang-format:latest" .
@@ -108,9 +108,8 @@ jobs:
       - name: Verify clang-format on BPF code
         run: |
           set -o pipefail
-          find bpf -name '*.c' -o -name '*.h' | xargs -n 1000 \
-            docker run -v $(realpath .):/tetragon "isovalent/clang-format:latest" --Werror -n -style=file
-          if [ $? != 0 ]; then
+          if ! find bpf -name '*.c' -o -name '*.h' | xargs -n 1000 \
+            docker run -v $(realpath .):/tetragon "isovalent/clang-format:latest" --Werror -n -style=file; then
             echo "clang-format checks failed. Please run 'make format' and submit your changes."; exit 1
           fi
 
@@ -118,13 +117,13 @@ jobs:
     runs-on: ubuntu-latest 
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: '1.25.6'
+          go-version: '1.27.5'
 
       - name: Check module vendoring
         run: |
@@ -136,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build CLI release binaries
         run: make cli-release
@@ -145,18 +144,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build tetragon Windows binaries
         run: |
           GOOS=windows GOARCH=amd64 make tetragon
           GOOS=windows GOARCH=arm64 make tetragon
 
+  build-nok8s:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build tetragon no-k8s binaries
+        run: |
+          GOARCH=amd64 make tetragon-nok8s tetra-nok8s
+          GOARCH=arm64 make tetragon-nok8s tetra-nok8s
+
   errmetrics-fileids-check:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check errmetrics file IDs are in sync
         run: ./contrib/fileids-check.sh

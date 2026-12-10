@@ -4,9 +4,12 @@
 package procevents
 
 import (
+	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
-	"unicode/utf8"
+	"strings"
 
 	"github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/ops"
@@ -19,33 +22,32 @@ import (
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/reader/proc"
 	"github.com/cilium/tetragon/pkg/sensors/exec/userinfo"
+	"github.com/cilium/tetragon/pkg/strutils"
 )
 
 const (
 	kernelPid = uint32(0)
 )
 
-func stringToUTF8(s []byte) []byte {
-	var utf8Cursor int
-	var i int
+type procReader interface {
+	scan(string) ([]procs, map[uint32]struct{}, error)
+	enabled() bool
+}
 
-	for i < len(s) {
-		r, size := utf8.DecodeRune(s[i:])
-		utf8Cursor += utf8.EncodeRune(s[utf8Cursor:], r)
-		i += size
-	}
-	return s
+var procReaders = make(map[string]procReader)
+
+type bpfProcs struct {
+	cwd      string
+	cwdFlags uint32
+	dockerId string
+	cgrpid   uint64
 }
 
 type procs struct {
-	psize             uint32
 	ppid              uint32
 	pnspid            uint32
 	pflags            uint32
 	pktime            uint64
-	pcmdline          []byte
-	pexe              []byte
-	size              uint32
 	uids              []uint32
 	gids              []uint32
 	pid               uint32
@@ -70,77 +72,81 @@ type procs struct {
 	cgroupNs          uint32
 	userNs            uint32
 	kernelThread      bool
+
+	// bpf scan pre-filled data
+	*bpfProcs
 }
 
-func (p procs) args() []byte {
-	// exe and cmdline are already in UTF8
-	return proc.PrependPath(string(p.exe), p.cmdline)
-}
-
-func (p procs) pargs() []byte {
-	return proc.PrependPath(string(p.pexe), p.pcmdline)
-}
-
-func pushExecveEvents(p procs, inInitTreeMap map[uint32]struct{}) {
-	var err error
-
-	/* If we can't fit this in the buffer lets trim some parts and
-	 * make it fit.
-	 */
-	rawArgs := p.args()
-	rawPargs := p.pargs()
-
-	if p.size+p.psize > processapi.MSG_SIZEOF_BUFFER {
-		var deduct uint32
-		var need int32
-
-		need = int32((p.size + p.psize) - processapi.MSG_SIZEOF_BUFFER)
-		// First consume CWD space from parent because this speculative extra space
-		// next try to consume CWD space from child and finally start truncating args
-		// if necessary.
-		deduct = processapi.MSG_SIZEOF_CWD
-		p.pflags = p.pflags & ^uint32(api.EventNeedsCWD)
-		p.pflags = p.pflags | api.EventNoCWDSupport
-		p.psize -= deduct
-		need -= int32(deduct)
-		if need > 0 {
-			deduct = processapi.MSG_SIZEOF_CWD
-			p.size -= deduct
-			p.flags = p.flags & ^uint32(api.EventNeedsCWD)
-			p.flags = p.flags | api.EventNoCWDSupport
-			need -= int32(deduct)
-		}
-
-		for range need {
-			if len(rawPargs) > len(rawArgs) {
-				p.pflags |= api.EventTruncArgs
-				rawPargs = rawPargs[:len(rawPargs)-1]
-				p.psize--
-			} else {
-				p.flags |= api.EventTruncArgs
-				rawArgs = rawArgs[:len(rawArgs)-1]
-				p.size--
-			}
-		}
-	}
-
-	args, filename := procsFilename(rawArgs)
-	cwd, flags := getCWD(p.pid)
-	if (flags & api.EventRootCWD) == 0 {
-		args = args + " " + cwd
-	}
+func procFilename(p *procs) string {
+	filename := strutils.UTF8FromBPFBytes(p.exe)
 
 	// If this is a kernel thread, we use its filename as process name
 	// similarly to what ps reports.
 	if p.kernelThread {
-		filename = fmt.Sprintf("[%s]", filename)
-		args = ""
+		return "[" + filename + "]"
+	}
+
+	return filename
+}
+
+func procArgs(p *procs) string {
+	if p.kernelThread {
+		return ""
+	}
+
+	// skip argv[0], it's already resolved as the filename
+	_, data, _ := bytes.Cut(p.cmdline, []byte{'\x00'})
+	if len(data) > 0 && data[len(data)-1] == '\x00' {
+		data = data[:len(data)-1]
+	}
+
+	if len(data) == 0 {
+		return ""
+	}
+
+	var args strings.Builder
+	for arg := range bytes.SplitSeq(data, []byte{'\x00'}) {
+		if args.Len() > 0 {
+			args.WriteByte(' ')
+		}
+
+		if len(arg) == 0 {
+			args.WriteString(`""`)
+			continue
+		}
+
+		hasWhiteSpace := bytes.Contains(arg, []byte{' '})
+		if hasWhiteSpace {
+			args.WriteByte('"')
+		}
+
+		strutils.WriteUTF8FromBPFBytes(&args, arg)
+
+		if hasWhiteSpace {
+			args.WriteByte('"')
+		}
+	}
+
+	return args.String()
+}
+
+func pushExecveEvents(procPath string, p procs, inInitTreeMap map[uint32]struct{}) {
+	var err error
+	var cwd string
+	var flags uint32
+
+	filename := procFilename(&p)
+	args := procArgs(&p)
+
+	if p.bpfProcs == nil {
+		cwd, flags = getCWD(procPath, p.pid)
+	} else {
+		cwd, flags = p.cwd, p.cwdFlags
 	}
 
 	if p.kernelThread {
 		m := exec.MsgKThreadInitUnix{}
 		m.Unix = &processapi.MsgExecveEventUnix{}
-		m.Unix.Msg = &processapi.MsgExecveEvent{}
 
 		m.Unix.Msg.Common = processapi.MsgCommon{}
 		m.Unix.Msg.Kube = processapi.MsgK8s{}
@@ -152,7 +158,6 @@ func pushExecveEvents(p procs, inInitTreeMap map[uint32]struct{}) {
 		m.Unix.Msg.Creds.Cap = processapi.MsgCapabilities{}
 		m.Unix.Msg.Namespaces = processapi.MsgNamespaces{}
 
-		m.Unix.Process.Size = p.size
 		m.Unix.Process.PID = p.pid
 		m.Unix.Process.TID = p.pid
 		m.Unix.Process.NSPID = p.nspid
@@ -167,13 +172,14 @@ func pushExecveEvents(p procs, inInitTreeMap map[uint32]struct{}) {
 		observer.AllListeners(&m)
 	} else {
 		m := exec.MsgExecveEventUnix{}
-		m.Unix = &processapi.MsgExecveEventUnix{}
-		m.Unix.Msg = &processapi.MsgExecveEvent{}
 		m.Unix.Msg.Common.Op = ops.MSG_OP_EXECVE
-		m.Unix.Msg.Common.Size = processapi.MsgUnixSize + p.psize + p.size
 
 		m.Unix.Msg.Kube.Cgrpid = 0
-		if p.pid > 0 {
+		if p.bpfProcs != nil {
+			m.Unix.Kube.Docker = p.dockerId
+			m.Unix.Msg.Kube.Cgrpid = p.cgrpid
+			m.Unix.Kube.Cgrpid = p.cgrpid
+		} else if p.pid > 0 {
 			m.Unix.Kube.Docker, err = procsDockerId(p.pid)
 			if err != nil {
 				logger.GetLogger().Warn("Procfs execve event pods/ identifier error", logfields.Error, err)
@@ -210,7 +216,6 @@ func pushExecveEvents(p procs, inInitTreeMap map[uint32]struct{}) {
 		m.Unix.Msg.Namespaces.CgroupInum = p.cgroupNs
 		m.Unix.Msg.Namespaces.UserInum = p.userNs
 
-		m.Unix.Process.Size = p.size
 		m.Unix.Process.PID = p.pid
 		m.Unix.Process.TID = p.tid
 		m.Unix.Process.NSPID = p.nspid
@@ -227,12 +232,13 @@ func pushExecveEvents(p procs, inInitTreeMap map[uint32]struct{}) {
 		m.Unix.Msg.Common.Ktime = p.ktime
 		m.Unix.Process.Filename = filename
 		m.Unix.Process.Args = args
+		m.Unix.Process.Cwd = cwd
 
 		if _, ok := inInitTreeMap[m.Unix.Process.PID]; ok {
 			m.Unix.Process.Flags |= api.EventInInitTree
 		}
 
-		err := userinfo.MsgToExecveAccountUnix(m.Unix)
+		err := userinfo.MsgToExecveAccountUnix(&m.Unix)
 		if err != nil {
 			logger.Trace(logger.GetLogger(), "Resolving process uid to username record failed",
 				logfields.Error, err,
@@ -245,25 +251,63 @@ func pushExecveEvents(p procs, inInitTreeMap map[uint32]struct{}) {
 	}
 }
 
-func pushEvents(ps []procs) {
-	inInitTreeMap := writeExecveMap(ps)
-
+func pushEvents(procPath string, ps []procs, inInitTreeMap map[uint32]struct{}) {
 	sort.Slice(ps, func(i, j int) bool {
 		return ps[i].ppid < ps[j].ppid
 	})
 	ps = append([]procs{procKernel()}, ps...)
 	for _, p := range ps {
-		pushExecveEvents(p, inInitTreeMap)
+		pushExecveEvents(procPath, p, inInitTreeMap)
 	}
 }
 
+type procReaderError struct {
+	errs map[string]error
+}
+
+func newProcReaderErr() *procReaderError {
+	return &procReaderError{make(map[string]error)}
+}
+
+func (e *procReaderError) Error() string {
+	var errorStr strings.Builder
+	for readerName, err := range e.errs {
+		fmt.Fprintf(&errorStr, "failed to list running processes via %s: %v", readerName, err)
+	}
+	return errorStr.String()
+}
+
 func GetRunningProcs() error {
-	procs, err := listRunningProcs(option.Config.ProcFS)
-	if err != nil {
-		logger.GetLogger().Error(fmt.Sprintf("Failed to list running processes from '%s'", option.Config.ProcFS), logfields.Error, err)
-		return err
+	var processes []procs
+	var inInitTreeMap map[uint32]struct{}
+	var err error
+
+	// Prefer the BPF scan, which also fills execve_map, fall back to
+	// procfs if it is not available.
+	sortedKeys := slices.Sorted(maps.Keys(procReaders))
+	procReaderErr := newProcReaderErr()
+	for _, key := range sortedKeys {
+		reader := procReaders[key]
+		if !reader.enabled() {
+			continue
+		}
+		processes, inInitTreeMap, err = reader.scan(option.Config.ProcFS)
+		if err == nil {
+			break
+		}
+		procReaderErr.errs[key] = err
 	}
 
-	pushEvents(procs)
-	return nil
+	// error nil means last reader.scan was successful
+	if err == nil {
+		pushEvents(option.Config.ProcFS, processes, inInitTreeMap)
+		if len(procReaderErr.errs) > 0 {
+			// Only warn in this case since we were still able to load initial proc scan
+			logger.GetLogger().Warn(procReaderErr.Error())
+		}
+	} else {
+		// Error log this time since we weren't able to load initial proc scan
+		logger.GetLogger().Error(procReaderErr.Error())
+	}
+	return err
 }

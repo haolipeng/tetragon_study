@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package explain
 
 import (
@@ -8,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -20,11 +21,13 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"sigs.k8s.io/yaml"
 
+	"github.com/cilium/tetragon/pkg/option"
+
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/client"
 )
 
 var (
-	outputFormat string
+	outputFormat *option.Enum
 	recursive    bool
 	showExample  bool
 	listMode     bool
@@ -62,20 +65,18 @@ Examples:
 			}
 			return cobra.ExactArgs(1)(cmd, args)
 		},
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if listMode {
 				listResources(cmd.OutOrStdout())
-				return
+				return nil
 			}
 
-			if err := runExplain(cmd.OutOrStdout(), args[0]); err != nil {
-				fmt.Fprintf(cmd.OutOrStderr(), "Error: %v\n", err)
-				os.Exit(1)
-			}
+			return runExplain(cmd.OutOrStdout(), args[0])
 		},
 	}
 
-	cmd.Flags().StringVarP(&outputFormat, "output", "o", "", "Output format. One of: json|yaml")
+	outputFormat, _ = option.NewEnum([]string{"text", "json", "yaml"}, "text")
+	cmd.Flags().VarP(outputFormat, "output", "o", "Output format "+outputFormat.Allowed())
 	cmd.Flags().BoolVarP(&recursive, "recursive", "R", false, "Print the fields of fields recursively")
 	cmd.Flags().BoolVar(&showExample, "example", false, "Show example usage")
 	cmd.Flags().BoolVar(&listMode, "list", false, "List all supported resources")
@@ -253,7 +254,7 @@ func runExplain(w io.Writer, path string) error {
 	}
 
 	// Handle different output formats
-	switch outputFormat {
+	switch outputFormat.Value {
 	case "json":
 		return outputJSON(w, current)
 	case "yaml":

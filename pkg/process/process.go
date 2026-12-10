@@ -4,6 +4,7 @@
 package process
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -49,42 +50,50 @@ type ProcessInternal struct {
 	// will be constructed on the fly when returning these extra fields
 	// about the binary during the corresponding ProcessExec only.
 	apiBinaryProp *tetragon.BinaryProperties
-	// garbage collector metadata
-	color  int // Writes should happen only inside gc select channel
+	// garbage collector metadata. color is accessed from the GC goroutine and
+	// concurrently read by dump()/getEntries() and the LRU eviction callback, so
+	// it is stored as an atomic and must only be touched via getColor/setColor.
+	color  atomic.Int32
 	refcnt atomic.Uint32
-	// refcntOps is a map of operations to refcnt change
-	// keys can be:
-	// - "process++": process increased refcnt (i.e. this process starts)
-	// - "process--": process decreased refcnt (i.e. this process exits)
-	// - "parent++": parent increased refcnt (i.e. a process starts that has this process as a parent)
-	// - "parent--": parent decreased refcnt (i.e. a process exits that has this process as a parent)
-	refcntOps map[string]int32
-	// protects the refcntOps map
-	refcntOpsLock sync.Mutex
+	// parentRefcntDecreased tracks whether the parent reference count has been
+	// decreased for this process. This is used to avoid double parent-- when
+	// a process is evicted by the LRU and then handled by the exit handler.
+	// It must only be set via ClaimParentRefcntDecrease.
+	parentRefcntDecreased atomic.Bool
+	// refcntOps counts, per reason, how many times the refcnt was increased
+	// and decreased. It is exposed through DumpProcessCache().
+	refcntOps refcntOps
 }
 
 var (
 	procCache *Cache
-	k8s       watcher.PodAccessor
 )
 
 var (
 	ErrProcessInfoMissing = errors.New("failed process info missing")
 )
 
-func InitCache(w watcher.PodAccessor, size int, GCInterval time.Duration) error {
+func InitCache(ctx context.Context, w watcher.PodAccessor, size int, GCInterval time.Duration) error {
 	var err error
 
 	if procCache != nil {
 		FreeCache()
 	}
 
-	k8s = w
-	procCache, err = NewCache(size, GCInterval)
+	SetK8sWatcher(w)
+	procCache, err = NewCache(ctx, size, GCInterval)
 	if err != nil {
-		k8s = nil
+		SetK8sWatcher(nil)
 	}
 	return err
+}
+
+// SetK8sWatcher sets the k8s watcher used to retrieve pod metadata for
+// processes. This is independent of the process cache, so callers should
+// invoke it even when the process cache is disabled (e.g. via
+// --disable-process-cache) to ensure pod info is still attached to events.
+func SetK8sWatcher(w watcher.PodAccessor) {
+	k8s = w
 }
 
 func FreeCache() {
@@ -115,9 +124,9 @@ func (pi *ProcessInternal) cloneInternalProcessCopy() *ProcessInternal {
 		apiCreds:      pi.apiCreds,
 		apiBinaryProp: pi.apiBinaryProp,
 		namespaces:    pi.namespaces,
-		refcntOps:     map[string]int32{"process++": 1},
 	}
 	npi.refcnt.Store(1) // Explicitly initialize refcnt to 1
+	npi.refcntOps.inc(RefProcess)
 	return npi
 }
 
@@ -165,7 +174,7 @@ func (pi *ProcessInternal) UnsafeGetProcess() *tetragon.Process {
 //     c. if it is a filesystem capability execution
 //     d. Execution of an unlinked binary (shm, memfd, or deleted binaries)
 //
-//     a b and c are subject to the --enable-process-creds flag
+//     a b and c are subject to the --enable-process-cred flag
 func (pi *ProcessInternal) UpdateExecOutsideCache(cred bool) (*tetragon.Process, bool) {
 	update := false
 	// Get reference on the process
@@ -221,16 +230,31 @@ func (pi *ProcessInternal) AnnotateProcess(cred, ns bool) error {
 	return nil
 }
 
-func (pi *ProcessInternal) RefDec(reason string) {
-	procCache.refDec(pi, reason+"--")
+func (pi *ProcessInternal) RefDec(reason RefReason) {
+	procCache.refDec(pi, reason)
 }
 
-func (pi *ProcessInternal) RefInc(reason string) {
-	procCache.refInc(pi, reason+"++")
+func (pi *ProcessInternal) RefInc(reason RefReason) {
+	procCache.refInc(pi, reason)
 }
 
 func (pi *ProcessInternal) RefGet() uint32 {
 	return pi.refcnt.Load()
+}
+
+// ClaimParentRefcntDecrease marks the parent reference of pi as released and
+// reports whether this call is the one that released it. Callers must only
+// decrease the parent reference count when it returns true.
+func (pi *ProcessInternal) ClaimParentRefcntDecrease() bool {
+	return pi.parentRefcntDecreased.CompareAndSwap(false, true)
+}
+
+func (pi *ProcessInternal) getColor() processColor {
+	return processColor(pi.color.Load())
+}
+
+func (pi *ProcessInternal) setColor(c processColor) {
+	pi.color.Store(int32(c))
 }
 
 func (pi *ProcessInternal) NeededAncestors() bool {
@@ -296,7 +320,9 @@ func initProcessInternalExec(
 	parent tetragonAPI.MsgExecveKey,
 ) *ProcessInternal {
 	process := event.Process
-	args, cwd := ArgsDecoder(process.Args, process.Flags)
+	args := process.Args
+	cwd := process.Cwd
+
 	var parentExecID string
 	if parent.Pid != 0 {
 		parentExecID = GetExecIDFromKey(&parent)
@@ -305,7 +331,10 @@ func initProcessInternalExec(
 	}
 	creds := &event.Msg.Creds
 	execID := GetExecID(&process)
-	protoPod := GetPodInfo(event.Kube.Docker, process.Filename, args, process.NSPID)
+	var protoPod *tetragon.Pod
+	if option.Config.EnableK8s && event.Kube.Docker != "" {
+		protoPod = GetPodInfo(event.Kube.Docker, process.Filename, args, process.NSPID)
+	}
 	apiCaps := caps.GetMsgCapabilities(event.Msg.Creds.Cap)
 	binary := path.GetBinaryAbsolutePath(process.Filename, cwd)
 	apiNs, err := namespace.GetMsgNamespaces(event.Msg.Namespaces)
@@ -420,9 +449,9 @@ func initProcessInternalExec(
 		apiCreds:      apiCreds,
 		apiBinaryProp: apiBinaryProp,
 		namespaces:    apiNs,
-		refcntOps:     map[string]int32{"process++": 1},
 	}
 	pi.refcnt.Store(1)
+	pi.refcntOps.inc(RefProcess)
 
 	// Set in_init_tree flag
 	if event.Process.Flags&api.EventInInitTree == api.EventInInitTree {
@@ -491,12 +520,16 @@ func initProcessInternalClone(event *tetragonAPI.MsgCloneEvent,
 	return pi, nil
 }
 
-// GetPodInfo constructs and returns the Kubernetes Pod information associated with an an event.
+// GetPodInfo constructs and returns the Kubernetes Pod information associated with an event.
 func GetPodInfo(containerID, bin, args string, nspid uint32) *tetragon.Pod {
 	return getPodInfo(k8s, containerID, bin, args, nspid)
 }
 
 func GetParentProcessInternal(pid uint32, ktime uint64) (*ProcessInternal, *ProcessInternal) {
+	if option.Config.DisableProcessCache {
+		return nil, nil
+	}
+
 	var parent, process *ProcessInternal
 	var err error
 
@@ -556,7 +589,10 @@ func AddExecEvent(event *tetragonAPI.MsgExecveEventUnix) *ProcessInternal {
 		proc = initProcessInternalExec(event, event.Msg.CleanupProcess)
 	}
 
-	procCache.add(proc)
+	if !option.Config.DisableProcessCache {
+		procCache.add(proc)
+	}
+
 	return proc
 }
 
@@ -578,7 +614,7 @@ func AddCloneEvent(event *tetragonAPI.MsgCloneEvent) (*ProcessInternal, error) {
 		return nil, err
 	}
 
-	parent.RefInc("parent")
+	parent.RefInc(RefParent)
 	procCache.add(proc)
 	return proc, nil
 }
@@ -587,19 +623,17 @@ func Get(execId string) (*ProcessInternal, error) {
 	return procCache.get(execId)
 }
 
-// GetK8s returns PodAccessor. You must call InitCache before calling this function to ensure
-// that k8s has been initialized.
-func GetK8s() watcher.PodAccessor {
-	return k8s
-}
-
 func DumpProcessCache(opts *tetragon.DumpProcessCacheReqArgs) []*tetragon.ProcessInternal {
-	return procCache.dump(opts)
+	if !option.Config.DisableProcessCache {
+		return procCache.dump(opts)
+	}
+	return []*tetragon.ProcessInternal{}
 }
 
 // This function returns the process cache entries (and not the copies
 // of them as opposed to dump function). Thus any changes to the return
 // value results in affecting the process cache entries.
+// The exception is RefcntOps, which is a snapshot of the counters.
 // This is mainly for tests where we want to check the values of the
 // process cache.
 func GetCacheEntries() []*tetragon.ProcessInternal {

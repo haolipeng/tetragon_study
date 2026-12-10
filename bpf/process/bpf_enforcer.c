@@ -7,16 +7,26 @@ FUNC_INLINE int do_enforcer(void *ctx)
 {
 	__u64 id = get_current_pid_tgid();
 	struct enforcer_data *data;
+	__s16 error;
 
 	data = map_lookup_elem(&enforcer_data, &id);
 	if (!data)
 		return 0;
 
+	/* drop a record left behind by an exited task with the same pid_tgid */
+	if (data->start_time != enforcer_task_start_time()) {
+		enforcer_update_missed_notifications(data->act_info, ENFORCER_MISSED_STALE);
+		map_delete_elem(&enforcer_data, &id);
+		return 0;
+	}
+
 	if (data->signal)
 		send_signal(data->signal);
 
+	/* data points into the map entry, so read it before deleting it */
+	error = data->error;
 	map_delete_elem(&enforcer_data, &id);
-	return data->error;
+	return error;
 }
 
 #if defined(__BPF_OVERRIDE_RETURN)

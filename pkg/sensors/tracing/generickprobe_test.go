@@ -6,16 +6,15 @@
 package tracing
 
 import (
-	"bytes"
 	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
+	tetragonapi "github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/idtable"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
@@ -25,8 +24,15 @@ import (
 )
 
 func Fuzz_parseString(f *testing.F) {
+	f.Add([]byte{6, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0})
+	f.Add([]byte{3, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0})
+	f.Add([]byte{0, 0, 0, 1, 'p', 'i', 'z', 'z', 'a', 0})
+	f.Add([]byte{254, 255, 255, 255, 'p', 'i', 'z', 'z', 'a', 0})
+	f.Add([]byte{253, 255, 255, 255, 'p', 'i', 'z', 'z', 'a', 0})
+	f.Add([]byte{1, 0, 0, 0})
+
 	f.Fuzz(func(_ *testing.T, input []byte) {
-		reader := bytes.NewReader(input)
+		reader := tetragonapi.NewBPFReader(input)
 		parseString(reader)
 	})
 }
@@ -34,20 +40,20 @@ func Fuzz_parseString(f *testing.F) {
 func Test_parseString(t *testing.T) {
 	tests := []struct {
 		name    string
-		input   bytes.Reader
+		input   []byte
 		want    string
 		wantErr bool
 	}{
-		{"normal", *bytes.NewReader([]byte{6, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0}), "pizza", false},
-		{"shortened", *bytes.NewReader([]byte{3, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0}), "piz", false},
-		{"too large", *bytes.NewReader([]byte{0, 0, 0, 1, 'p', 'i', 'z', 'z', 'a', 0}), "", true},
-		{"error code -2", *bytes.NewReader([]byte{254, 255, 255, 255, 'p', 'i', 'z', 'z', 'a', 0}), "", true},
-		{"negative size", *bytes.NewReader([]byte{253, 255, 255, 255, 'p', 'i', 'z', 'z', 'a', 0}), "", true},
-		{"missing content", *bytes.NewReader([]byte{1, 0, 0, 0}), "", true},
+		{"normal", []byte{6, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0}, "pizza", false},
+		{"shortened", []byte{3, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0}, "piz", false},
+		{"too large", []byte{0, 0, 0, 1, 'p', 'i', 'z', 'z', 'a', 0}, "", true},
+		{"error code -2", []byte{254, 255, 255, 255, 'p', 'i', 'z', 'z', 'a', 0}, "", true},
+		{"negative size", []byte{253, 255, 255, 255, 'p', 'i', 'z', 'z', 'a', 0}, "", true},
+		{"missing content", []byte{1, 0, 0, 0}, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseString(&tt.input)
+			got, err := parseString(tetragonapi.NewBPFReader(tt.input))
 			if (err != nil) != tt.wantErr {
 				t.Errorf("got error = %s, wantErr %t", err, tt.wantErr)
 			}
@@ -57,7 +63,7 @@ func Test_parseString(t *testing.T) {
 		})
 	}
 	t.Run("remove trailing null byte", func(t *testing.T) {
-		out, err := parseString(bytes.NewReader([]byte{6, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0}))
+		out, err := parseString(tetragonapi.NewBPFReader([]byte{6, 0, 0, 0, 'p', 'i', 'z', 'z', 'a', 0}))
 		if err != nil {
 			t.Errorf("unexpected error %v", err)
 		}
@@ -98,9 +104,9 @@ func Test_SensorDestroyHook(t *testing.T) {
 	// insertion in the table in AddKprobe, but this is done by the caller to
 	// have just DestroyHook that regroups all the potential multiple kprobes
 	// contained in one sensor.
-	policyInfo, err := newPolicyInfoFromSpec("", "test_policy", policyfilter.NoFilterID, spec, nil)
+	policyInfo, err := newPolicyInfoFromSpec("", "", "test_policy", policyfilter.NoFilterID, spec, nil)
 	require.NoError(t, err)
-	sensor, err := createGenericKprobeSensor(spec, "test_sensor", policyInfo, simpleValidateInfo(spec.KProbes))
+	sensor, err := createGenericKprobeSensor(spec, "test_sensor", policyInfo, simpleValidateInfo(spec.KProbes), kprobe)
 	if err != nil {
 		t.Errorf("createGenericKprobeSensor err expected: nil, got: %s", err)
 	}
@@ -139,9 +145,7 @@ const (
 )
 
 var tcpConnectPolicy = v1alpha1.TracingPolicy{
-	ObjectMeta: v1.ObjectMeta{
-		Name: tcpConnectPolicyName,
-	},
+	Name: tcpConnectPolicyName,
 	Spec: v1alpha1.TracingPolicySpec{
 		KProbes: []v1alpha1.KProbeSpec{
 			{
@@ -164,31 +168,17 @@ func Test_DisableEnablePolicy_Kprobe(t *testing.T) {
 	mgr, err := sensors.StartSensorManager(path)
 	require.NoError(t, err)
 
-	t.Run("sensor", func(t *testing.T) {
-		err = mgr.AddTracingPolicy(ctx, &tcpConnectPolicy)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			err = mgr.DeleteTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
-			require.NoError(t, err)
-		})
-
-		err = mgr.DisableSensor(ctx, tcpConnectPolicyName)
-		require.NoError(t, err)
-		err = mgr.EnableSensor(ctx, tcpConnectPolicyName)
-		require.NoError(t, err)
-	})
-
 	t.Run("tracing-policy", func(t *testing.T) {
 		err = mgr.AddTracingPolicy(ctx, &tcpConnectPolicy)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			err = mgr.DeleteTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
+			err = mgr.DeleteTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace, tcpConnectPolicy.TpDomain())
 			require.NoError(t, err)
 		})
 
-		err = mgr.DisableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
+		err = mgr.DisableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace, tcpConnectPolicy.TpDomain())
 		require.NoError(t, err)
-		err = mgr.EnableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
+		err = mgr.EnableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace, tcpConnectPolicy.TpDomain())
 		require.NoError(t, err)
 	})
 }
@@ -208,29 +198,29 @@ func Test_DisableEnablePolicy_KernelMemoryBytes(t *testing.T) {
 	err = mgr.AddTracingPolicy(ctx, &tcpConnectPolicy)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		err = mgr.DeleteTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
+		err = mgr.DeleteTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace, tcpConnectPolicy.TpDomain())
 		require.NoError(t, err)
 	})
 
-	list, err := mgr.ListTracingPolicies(ctx)
+	list, err := mgr.ListTracingPolicies(ctx, tcpConnectPolicy.TpDomain())
 	require.NoError(t, err)
 	require.Len(t, list.Policies, 1)
 	assert.Equal(t, tetragon.TracingPolicyState_TP_STATE_ENABLED, list.Policies[0].State)
 	assert.NotZero(t, list.Policies[0].KernelMemoryBytes)
 
-	err = mgr.DisableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
+	err = mgr.DisableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace, tcpConnectPolicy.TpDomain())
 	require.NoError(t, err)
 
-	list, err = mgr.ListTracingPolicies(ctx)
+	list, err = mgr.ListTracingPolicies(ctx, tcpConnectPolicy.TpDomain())
 	require.NoError(t, err)
 	require.Len(t, list.Policies, 1)
 	assert.Equal(t, tetragon.TracingPolicyState_TP_STATE_DISABLED, list.Policies[0].State)
 	assert.Zero(t, list.Policies[0].KernelMemoryBytes)
 
-	err = mgr.EnableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace)
+	err = mgr.EnableTracingPolicy(ctx, tcpConnectPolicyName, tcpConnectPolicyNamespace, tcpConnectPolicy.TpDomain())
 	require.NoError(t, err)
 
-	list, err = mgr.ListTracingPolicies(ctx)
+	list, err = mgr.ListTracingPolicies(ctx, tcpConnectPolicy.TpDomain())
 	require.NoError(t, err)
 	require.Len(t, list.Policies, 1)
 	assert.Equal(t, tetragon.TracingPolicyState_TP_STATE_ENABLED, list.Policies[0].State)

@@ -6,11 +6,11 @@
 package bpf
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,20 +41,26 @@ type FeatureKfuncs struct {
 }
 
 var (
-	kprobeMulti            Feature
-	uprobeMulti            Feature
-	buildid                Feature
-	modifyReturn           Feature
-	modifyReturnSyscall    Feature
-	linkPin                Feature
-	lsm                    Feature
-	missedStatsKprobe      Feature
-	missedStatsKprobeMulti Feature
-	batchUpdate            Feature
-	uprobeRefCtrOffset     Feature
-	auditLoginuid          Feature
-	uprobeRegsChange       Feature
-	kfuncs                 FeatureKfuncs
+	kprobeMulti                       Feature
+	uprobeMulti                       Feature
+	buildid                           Feature
+	modifyReturn                      Feature
+	modifyReturnSyscall               Feature
+	linkPin                           Feature
+	lsm                               Feature
+	missedStatsKprobe                 Feature
+	missedStatsKprobeMulti            Feature
+	batchUpdate                       Feature
+	uprobeRefCtrOffset                Feature
+	auditLoginuid                     Feature
+	uprobeRegsChange                  Feature
+	uprobeImmediateCallerAddressAMD64 Feature
+	kfuncs                            FeatureKfuncs
+	mixBpfAndTailCalls                Feature
+	getFuncRetHelper                  Feature
+	fentry                            Feature
+	ktimeGetBootNs                    Feature
+	globalFuncArgTrusted              Feature
 )
 
 func HasOverrideHelper() bool {
@@ -67,6 +73,73 @@ func HasSignalHelper() bool {
 
 func HasProbeWriteUserHelper() bool {
 	return features.HaveProgramHelper(ebpf.Kprobe, asm.FnProbeWriteUser) == nil
+}
+
+// detectKtimeGetBootNs makes the check tg_get_ktime() makes through CO-RE:
+// whether the BTF the loader uses has the typedef BPF_CALL_0() emits for the
+// helper. Reading that BTF, not probing the kernel, keeps userspace on the
+// clock BPF picks even when the BTF and the running kernel disagree.
+func detectKtimeGetBootNs() bool {
+	spec, err := btf.NewBTF()
+	if err != nil {
+		return false
+	}
+
+	var typedef *ebtf.Typedef
+	return spec.TypeByName("btf_bpf_ktime_get_boot_ns", &typedef) == nil
+}
+
+func HasKtimeGetBootNs() bool {
+	ktimeGetBootNs.init.Do(func() {
+		ktimeGetBootNs.detected = detectKtimeGetBootNs()
+	})
+	return ktimeGetBootNs.detected
+}
+
+func HasTaskStorageHelper() bool {
+	return features.HaveProgramHelper(ebpf.Kprobe, asm.FnTaskStorageGet) == nil
+}
+
+// detectFentry checks if the kernel supports BPF fentry programs.
+// On amd64, the program type check is sufficient (trampolines landed with it in 5.5).
+// On other archs (e.g. arm64), trampolines came later than the program type, so we
+// must load and attach a probe to verify support.
+func detectFentry() bool {
+	if runtime.GOARCH == "amd64" {
+		return features.HaveProgramType(ebpf.Tracing) == nil
+	}
+
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name: "probe_fentry",
+		Type: ebpf.Tracing,
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		},
+		AttachType: ebpf.AttachTraceFEntry,
+		AttachTo:   "security_task_prctl",
+		License:    "MIT",
+	})
+	if err != nil {
+		return false
+	}
+	defer prog.Close()
+
+	l, err := link.AttachTracing(link.TracingOptions{
+		Program: prog,
+	})
+	if err != nil {
+		return false
+	}
+	l.Close()
+	return true
+}
+
+func HasFentryProgram() bool {
+	fentry.init.Do(func() {
+		fentry.detected = detectFentry()
+	})
+	return fentry.detected
 }
 
 func detectKprobeMulti() bool {
@@ -103,37 +176,12 @@ func HasKprobeMulti() bool {
 	return kprobeMulti.detected
 }
 
+// detectUprobeMulti uses the cilium/ebpf feature test, which checks for
+// uprobe_multi links without attaching to an instruction. Attaching to an
+// arbitrary address, as done before, fails on arm64, where uprobes must be
+// at instruction-aligned addresses, so uprobe_multi was never detected there.
 func detectUprobeMulti() bool {
-	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
-		Name: "probe_upm_link",
-		Type: ebpf.Kprobe,
-		Instructions: asm.Instructions{
-			asm.Mov.Imm(asm.R0, 0),
-			asm.Return(),
-		},
-		AttachType: ebpf.AttachTraceUprobeMulti,
-		License:    "MIT",
-	})
-	if errors.Is(err, unix.E2BIG) {
-		// Kernel doesn't support AttachType field.
-		return false
-	}
-	if err != nil {
-		return false
-	}
-	defer prog.Close()
-
-	ex, err := link.OpenExecutable("/proc/self/exe")
-	if err != nil {
-		return false
-	}
-
-	um, err := ex.UprobeMulti(nil, prog, &link.UprobeMultiOptions{Addresses: []uint64{1}})
-	if err != nil {
-		return false
-	}
-	um.Close()
-	return true
+	return features.HaveBPFLinkUprobeMulti() == nil
 }
 
 func HasUprobeMulti() bool {
@@ -471,6 +519,33 @@ func HasMissedStatsKprobeMulti() bool {
 	return missedStatsKprobeMulti.detected
 }
 
+func hasBTFStructField(st *ebtf.Struct, name string) bool {
+	for _, member := range st.Members {
+		if member.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func detectUprobeImmediateCallerAddressAMD64() bool {
+	uprobeTask, err := btf.FindBTFStruct("uprobe_task")
+	if err != nil {
+		return false
+	}
+
+	// cfa7f3d2c526 ("perf,x86: avoid missing caller address in stack traces
+	// captured in uprobe") added uprobe_task::auprobe.
+	return hasBTFStructField(uprobeTask, "auprobe")
+}
+
+func HasUprobeImmediateCallerAddressAMD64() bool {
+	uprobeImmediateCallerAddressAMD64.init.Do(func() {
+		uprobeImmediateCallerAddressAMD64.detected = detectUprobeImmediateCallerAddressAMD64()
+	})
+	return uprobeImmediateCallerAddressAMD64.detected
+}
+
 func detectBatchAPI() bool {
 	m, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type:       ebpf.Hash,
@@ -567,6 +642,32 @@ func detectUprobeRegsChange() bool {
 	return true
 }
 
+func detectGetFuncRetHelper() bool {
+	sysGetcpu, err := arch.AddSyscallPrefix("sys_getcpu")
+	if err != nil {
+		return false
+	}
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:       "probe_get_func_ret",
+		Type:       ebpf.Tracing,
+		AttachType: ebpf.AttachTraceFExit,
+		Instructions: asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -8),
+			asm.FnGetFuncRet.Call(),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		},
+		License:  "GPL",
+		AttachTo: sysGetcpu,
+	})
+	if err != nil {
+		return false
+	}
+	prog.Close()
+	return true
+}
+
 func detectUprobeRegsChangeOnce() {
 	uprobeRegsChange.init.Do(func() {
 		uprobeRegsChange.detected = detectUprobeRegsChange()
@@ -589,11 +690,22 @@ func detectKfunc(name string) bool {
 		return false
 	}
 
-	// kfunc has bpf_kfunc tag attached
-	return len(fn.Tags) == 1 && fn.Tags[0] == "bpf_kfunc"
+	// We used to check for 'bpf_kfunc' declaration tag, which is nice to
+	// have but was introduced after kfuncs, so not all kernels have it.
+	// It's enough to check function presence in kernel's BTF.
+
+	return true
 }
 
 func HasKfunc(name string) bool {
+	// If we are using an external BTF file, the loader might poison the kfunc calls,
+	// even if the kernel supports them.
+	// The kfunc fixup logic in the loader ignores the BTF file that tetragon passes
+	// to it and only uses BTF files located at hard-coded paths.
+	if btfFilePath := btf.GetCachedBTFFile(); btfFilePath != "/sys/kernel/btf/vmlinux" {
+		return false
+	}
+
 	kfuncs.mu.Lock()
 	defer kfuncs.mu.Unlock()
 
@@ -609,15 +721,229 @@ func HasKfunc(name string) bool {
 	return detected
 }
 
+// HasIterNum returns true if tetragon can use numeric iterators
+// (bpf_iter_num_* kfuncs) in its BPF programs.
+//
+// We can't use numeric iterator until we get following fix from 6.9 kernel:
+//
+//	4f81c16f50ba bpf: Recognize that two registers are safe when their ranges match
+//
+// otherwise our loop code crosses 1mil instructions verifier limit.
+func HasIterNum() bool {
+	return HasKfunc("bpf_iter_num_new") && kernels.MinKernelVersion("6.9")
+}
+
+// HasSubStringKfunc returns true if the kernel supports the bpf_strnstr kfunc
+// which is required for the SubString operator.
+func HasSubStringKfunc() bool {
+	return HasProgramLargeSize() && HasKfunc("bpf_strnstr")
+}
+
+// HasCopyFromUserStr returns true if the kernel supports the bpf_copy_from_user_str kfunc
+// which is required for many uprobe register-related tests.
+func HasCopyFromUserStr() bool {
+	return HasKfunc("bpf_copy_from_user_str")
+}
+
+// detectGlobalFuncArgTrusted checks for the 'arg:trusted' BTF decl tag on
+// global function arguments (v6.9), by passing a trusted task pointer to a
+// global function. Without the tag support the argument is treated as plain
+// memory, and the call is rejected.
+func detectGlobalFuncArgTrusted() bool {
+	mainFn := &ebtf.Func{
+		Name:    "probe_main",
+		Type:    &ebtf.FuncProto{Return: &ebtf.Int{Name: "int", Size: 4, Encoding: ebtf.Signed}},
+		Linkage: ebtf.GlobalFunc,
+	}
+	subFn := &ebtf.Func{
+		Name: "probe_arg_trusted",
+		Type: &ebtf.FuncProto{
+			Return: &ebtf.Int{Name: "int", Size: 4, Encoding: ebtf.Signed},
+			Params: []ebtf.FuncParam{
+				{Name: "task", Type: &ebtf.Pointer{Target: &ebtf.Struct{Name: "task_struct"}}},
+			},
+		},
+		Linkage:   ebtf.GlobalFunc,
+		ParamTags: [][]string{{"arg:trusted"}},
+	}
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name: "probe_main",
+		Type: ebpf.Kprobe,
+		Instructions: asm.Instructions{
+			ebtf.WithFuncMetadata(asm.FnGetCurrentTaskBtf.Call(), mainFn),
+			asm.Mov.Reg(asm.R1, asm.R0),
+			asm.Call.Label("probe_arg_trusted"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+			ebtf.WithFuncMetadata(asm.Mov.Imm(asm.R0, 0), subFn).WithSymbol("probe_arg_trusted"),
+			asm.Return(),
+		},
+		License: "GPL",
+	})
+	if err != nil {
+		return false
+	}
+	prog.Close()
+	return true
+}
+
+func detectGlobalFuncArgTrustedOnce() {
+	globalFuncArgTrusted.init.Do(func() {
+		globalFuncArgTrusted.detected = detectGlobalFuncArgTrusted()
+	})
+}
+
+// HasGlobalFuncArgTrusted returns true if the kernel supports the
+// 'arg:trusted' tag (v6.9) on global function arguments. Kernels supporting it
+// also support 'arg:nonnull' (v6.8).
+func HasGlobalFuncArgTrusted() bool {
+	detectGlobalFuncArgTrustedOnce()
+	return globalFuncArgTrusted.detected
+}
+
+// HasTaskIterAllProcs returns true if the kernel supports walking all the
+// processes in the system with the open-coded task iterator, i.e.
+// bpf_iter_task_new() with BPF_TASK_ITER_ALL_PROCS. Unlike the task iterator
+// program type, it is not bound to the caller's pid namespace. The other
+// kfuncs are the ones the startup process scan uses along with it, and the
+// scan passes the iterated tasks to a global function with an 'arg:trusted'
+// argument.
+func HasTaskIterAllProcs() bool {
+	return HasKfunc("bpf_iter_task_new") && HasKfunc("bpf_iter_num_new") &&
+		HasKfunc("bpf_rcu_read_lock") && HasKfunc("bpf_task_from_pid") &&
+		HasGlobalFuncArgTrusted()
+}
+
+func detectMixBpfAndTailCalls() bool {
+	// create a tail call map
+	tcMap, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type:       ebpf.ProgramArray,
+		KeySize:    4,
+		ValueSize:  4,
+		MaxEntries: 1,
+	})
+	if err != nil {
+		fmt.Printf("#0 err=%+v\n", err)
+		return false
+	}
+	defer tcMap.Close()
+
+	// create a program
+	tcProg, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Type: ebpf.RawTracepoint,
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		},
+		License: "Dual BSD/GPL",
+	})
+	if err != nil {
+		return false
+	}
+	defer tcProg.Close()
+
+	// insert the program into the map
+	err = tcMap.Update(new(uint32(0)), new(int32(tcProg.FD())), 0)
+	if err != nil {
+		return false
+	}
+
+	// create a program that does both a bpf-to-bpf call and a tail call
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Instructions: asm.Instructions{
+			asm.Mov.Reg(asm.R6, asm.R1),
+			asm.Call.Label("myfn"),
+			asm.Mov.Reg(asm.R1, asm.R6),
+			asm.LoadMapPtr(asm.R2, tcMap.FD()),
+			asm.Mov.Imm(asm.R3, 0),
+			asm.FnTailCall.Call(),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("myfn"),
+			asm.Return(),
+		},
+		Type:    ebpf.RawTracepoint,
+		License: "Dual BSD/GPL",
+	})
+	if err != nil {
+		return false
+	}
+	defer prog.Close()
+	return true
+}
+
+func detectMixBpfAndTailCallsOnce() {
+	mixBpfAndTailCalls.init.Do(func() {
+		mixBpfAndTailCalls.detected = detectMixBpfAndTailCalls()
+	})
+}
+
+func DetectMixBpfAndTailCalls() bool {
+	detectMixBpfAndTailCallsOnce()
+	return mixBpfAndTailCalls.detected
+}
+
+func detectGetFuncRetHelperOnce() {
+	getFuncRetHelper.init.Do(func() {
+		getFuncRetHelper.detected = detectGetFuncRetHelper()
+	})
+}
+
+func HasGetFuncRetHelper() bool {
+	detectGetFuncRetHelperOnce()
+	return getFuncRetHelper.detected
+}
+
 func LogFeatures() string {
-	// once we have detected all features, flush the BTF spec
-	// we cache all values so calling again a Has* function will
-	// not load the BTF again
-	defer ebtf.FlushKernelSpec()
-	return fmt.Sprintf("override_return: %t, buildid: %t, kprobe_multi: %t, uprobe_multi: %t, fmodret: %t, fmodret_syscall: %t, signal: %t, large: %t, link_pin: %t, lsm: %t, missed_stats_kprobe_multi: %t, missed_stats_kprobe: %t, batch_update: %t, uprobe_refctroff: %t, audit_loginuid: %t, probe_write_user: %t, uprobe_regs_change: %t",
-		HasOverrideHelper(), HasBuildId(), HasKprobeMulti(), HasUprobeMulti(),
-		HasModifyReturn(), HasModifyReturnSyscall(), HasSignalHelper(), HasProgramLargeSize(),
-		HasLinkPin(), HasLSMPrograms(), HasMissedStatsKprobeMulti(), HasMissedStatsPerfEvent(),
-		HasBatchAPI(), HasUprobeRefCtrOffset(), HasAuditLoginuid(), HasProbeWriteUserHelper(),
-		HasUprobeRegsChange())
+	probeStr := func(p *FeatureProbe) string {
+		return p.Name + ": " + strconv.FormatBool(p.Fn())
+	}
+
+	switch len(FeatureProbes) {
+	case 0:
+		return ""
+	case 1:
+		return probeStr(&FeatureProbes[0])
+	}
+
+	var bld strings.Builder
+	bld.WriteString(probeStr(&FeatureProbes[0]))
+	for _, p := range FeatureProbes[1:] {
+		bld.WriteString(", " + probeStr(&p))
+	}
+	return bld.String()
+}
+
+type FeatureProbe struct {
+	Name string
+	Fn   func() bool
+}
+
+var FeatureProbes = []FeatureProbe{
+	{OverrideReturnProbe, HasOverrideHelper},
+	{BuildIDProbe, HasBuildId},
+	{KprobeMultiProbe, HasKprobeMulti},
+	{UprobeMultiProbe, HasUprobeMulti},
+	{FmodRetProbe, HasModifyReturn},
+	{FmodRetSyscallProbe, HasModifyReturnSyscall},
+	{SignalHelperProbe, HasSignalHelper},
+	{LargeProgsProbe, HasProgramLargeSize},
+	{LinkPinProbe, HasLinkPin},
+	{LsmProbe, HasLSMPrograms},
+	{MissedStatsKprobeMultiProbe, HasMissedStatsKprobeMulti},
+	{MissedStatsKprobeProbe, HasMissedStatsPerfEvent},
+	{BatchUpdateProbe, HasBatchAPI},
+	{UprobeRefCtrOffsetProbe, HasUprobeRefCtrOffset},
+	{AuditLoginUIDProbe, HasAuditLoginuid},
+	{ProbeWriteUserProbe, HasProbeWriteUserHelper},
+	{UprobeRegsChangeProbe, HasUprobeRegsChange},
+	{UprobeImmediateCallerAddressAMD64Probe, HasUprobeImmediateCallerAddressAMD64},
+	{MixBPFAndTailCallsProbe, DetectMixBpfAndTailCalls},
+	{Fentry, HasFentryProgram},
+	{GetFuncRet, HasGetFuncRetHelper},
+	{SubStringKfuncProbe, HasSubStringKfunc},
+	{CopyFromUserStr, HasCopyFromUserStr},
+	{KtimeGetBootNsProbe, HasKtimeGetBootNs},
+	{TaskStorageGet, HasTaskStorageHelper},
+	{TaskIterAllProcs, HasTaskIterAllProcs},
 }

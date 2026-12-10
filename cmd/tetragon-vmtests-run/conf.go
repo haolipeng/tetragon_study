@@ -6,35 +6,13 @@
 package main
 
 import (
-	"path/filepath"
-
-	"github.com/cilium/little-vm-helper/pkg/runner"
-
 	"github.com/cilium/tetragon/pkg/vmtests"
+	"github.com/cilium/tetragon/pkg/vmtests/lvh"
 )
 
-type RunConf struct {
-	runner.RunConf
-	vmName                string
-	baseImageFilename     string
-	dontRebuildImage      bool
-	useTetragonTesterInit bool
-	testerOut             string
-	qemuPrint             bool
-	justBoot              bool
-	justBuildImage        bool
-	btfFile               string
-	disableUnifiedCgroups bool
-	testerConf            vmtests.Conf
-	detailedResults       bool
-	keepAllLogs           bool
-
-	filesystems []QemuFS
-}
-
-func (rc RunConf) testImageFilename() string {
-	if ext := filepath.Ext(rc.vmName); ext == "" {
-		return rc.vmName + ".qcow2"
-	}
-	return rc.vmName
+type GoTestConf struct {
+	lvh.Conf
+	testerConf      vmtests.Conf
+	detailedResults bool
+	keepAllLogs     bool
 }

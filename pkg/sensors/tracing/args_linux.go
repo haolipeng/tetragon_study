@@ -5,17 +5,17 @@ package tracing
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
+	"strconv"
 
+	tetragonapi "github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/dataapi"
 	processapi "github.com/cilium/tetragon/pkg/api/processapi"
 	api "github.com/cilium/tetragon/pkg/api/tracingapi"
 	gt "github.com/cilium/tetragon/pkg/generictypes"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
-	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
 	"github.com/cilium/tetragon/pkg/observer"
 	"github.com/cilium/tetragon/pkg/reader/network"
@@ -31,12 +31,33 @@ type argPrinter struct {
 	data     bool
 }
 
+// decodeSockaddrUnPath returns the exported sockaddr_un path (prepend '@' for abstract).
+func decodeSockaddrUnPath(rawPath []byte, _ uint8, isAbstract bool) string {
+	if !isAbstract {
+		// Filesystem socket: path is null-terminated in the buffer.
+		n := bytes.IndexByte(rawPath, 0)
+		if n <= 0 {
+			return ""
+		}
+		return strutils.UTF8FromBPFBytes(rawPath[:n])
+	}
+	// Abstract socket: strip all null bytes from the raw buffer, then prepend '@'.
+	strippedPath := bytes.ReplaceAll(rawPath, []byte{0}, nil)
+	if len(strippedPath) == 0 {
+		return ""
+	}
+	path := make([]byte, len(strippedPath)+1)
+	path[0] = '@'
+	copy(path[1:], strippedPath)
+	return strutils.UTF8FromBPFBytes(path)
+}
+
 const (
-	argReturnCopyBit    = 1 << 4
-	argMaxDataBit       = 1 << 5
-	argCurrentTaskBit   = 1 << 6
-	argPtRegsBit        = 1 << 7
-	argPtRegsPreloadBit = 1 << 8
+	argReturnCopyBit  = 1 << 4
+	argMaxDataBit     = 1 << 5
+	argCurrentTaskBit = 1 << 6
+	argPtRegsBit      = 1 << 7
+	argPreloadBit     = 1 << 8
 )
 
 func argReturnCopy(meta int) bool {
@@ -46,7 +67,7 @@ func argReturnCopy(meta int) bool {
 // meta value format:
 // bits
 //
-//	0-3 : SizeArgIndex
+//	0-3 : SizeFromArgIndex
 //	  4 : ReturnCopy
 //	  5 : MaxData
 //	  6 : CurrentTask
@@ -55,7 +76,17 @@ func argReturnCopy(meta int) bool {
 func getMetaValue(arg *v1alpha1.KProbeArg) (int, error) {
 	var meta int
 
-	if arg.SizeArgIndex > 0 {
+	// SizeArgIndex is deprecated and the new SizeFromArgIndex takes
+	// precedence, the only difference is a shift by one on the old field:
+	// SizeFromArgIndex = SizeArgIndex - 1
+	if arg.SizeFromArgIndex != nil {
+		if *arg.SizeFromArgIndex > 4 {
+			return 0, fmt.Errorf("invalid SizeArgFromIndex value (>4): %v", *arg.SizeFromArgIndex)
+		}
+		// Keep the BPF encoding one based so zero continues to mean that
+		// no size argument was configured.
+		meta = int(*arg.SizeFromArgIndex) + 1
+	} else if arg.SizeArgIndex > 0 {
 		if arg.SizeArgIndex > 15 {
 			return 0, fmt.Errorf("invalid SizeArgIndex value (>15): %v", arg.SizeArgIndex)
 		}
@@ -76,23 +107,26 @@ func getMetaValue(arg *v1alpha1.KProbeArg) (int, error) {
 	return meta, nil
 }
 
-func getUprobeMetaValue(arg *v1alpha1.KProbeArg, preload bool) (int, error) {
+func getUserMetaValue(arg *v1alpha1.KProbeArg, preload bool) (int, error) {
 	// common meta bits
 	meta, err := getMetaValue(arg)
 	if err != nil {
 		return 0, err
 	}
 
-	// uprobe specific bits
-	if meta&argPtRegsBit != 0 && preload {
-		meta = meta | argPtRegsPreloadBit
+	if preload {
+		meta = meta | argPreloadBit
 	}
+
 	return meta, nil
 }
 
 // getTracepointMetaArg is a temporary helper to find meta values while tracepoint
 // converts into new CRD and config formats.
 func getTracepointMetaValue(arg *v1alpha1.KProbeArg) int {
+	if arg.SizeFromArgIndex != nil {
+		return int(*arg.SizeFromArgIndex) + 1
+	}
 	if arg.SizeArgIndex > 0 {
 		return int(arg.SizeArgIndex)
 	}
@@ -102,21 +136,54 @@ func getTracepointMetaValue(arg *v1alpha1.KProbeArg) int {
 	return 0
 }
 
-func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
+func getArgStatus(r *tetragonapi.BPFReader) (*api.MsgGenericKprobeArgError, error) {
+	var arg api.MsgGenericKprobeArgError
+
+	status, err := tetragonapi.ReadIntegerLE[uint32](r)
+	if err != nil {
+		return nil, err
+	}
+
+	if status != 0 {
+		if status == ^uint32(0) {
+			arg.Message = "Bad address for basic type"
+		} else {
+			arg.Message = "Bad address encountered during resolve dereference at depth " + strconv.FormatUint(uint64(status-1), 10)
+		}
+		return &arg, nil
+	}
+	return nil, nil
+}
+
+type getArgLogger interface {
+	LogAttrs(level slog.Level, msg string, attrs ...slog.Attr)
+}
+
+func getArg(l getArgLogger, r *tetragonapi.BPFReader, a argPrinter) api.MsgGenericKprobeArg {
 	var err error
+
+	if errorArg, err := getArgStatus(r); err != nil {
+		l.LogAttrs(slog.LevelWarn, "arg status header error", slog.Any(logfields.Error, err))
+		return nil
+	} else if errorArg != nil {
+		errorArg.Index = uint64(a.index)
+		errorArg.Label = a.label
+		return *errorArg
+	}
 
 	switch a.ty {
 	case gt.GenericIntType, gt.GenericS32Type:
-		var output int32
 		var arg api.MsgGenericKprobeArgInt
 
 		if a.userType != gt.GenericInvalidType {
 			arg.UserSpaceType = int32(a.userType)
 		}
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[int32](r)
 		if err != nil {
-			logger.GetLogger().Warn("Int type error", "arg.usertype", gt.GenericUserTypeToString(a.userType), logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "int type error",
+				slog.String("arg.usertype", gt.GenericUserTypeToString(a.userType)),
+				slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -125,14 +192,6 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		return arg
 	case gt.GenericFileType, gt.GenericFdType, gt.GenericKiocb:
 		var arg api.MsgGenericKprobeArgFile
-		var flags uint32
-		var b int32
-		var mode uint16
-
-		/* Eat file descriptor its not used in userland */
-		if a.ty == gt.GenericFdType {
-			binary.Read(r, binary.LittleEndian, &b)
-		}
 
 		arg.Index = uint64(a.index)
 		arg.Value, err = parseString(r)
@@ -145,18 +204,18 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 				// though pid filtering will mostly catch this.
 				arg.Value = "/"
 			} else {
-				logger.GetLogger().Warn("error parsing arg type file", logfields.Error, err)
+				l.LogAttrs(slog.LevelWarn, "error parsing arg type file", slog.Any(logfields.Error, err))
 			}
 		}
 
 		// read the first byte that keeps the flags
-		err := binary.Read(r, binary.LittleEndian, &flags)
+		flags, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
 			flags = 0
 		}
 
-		if a.ty == gt.GenericFileType || a.ty == gt.GenericKiocb {
-			err := binary.Read(r, binary.LittleEndian, &mode)
+		if a.ty == gt.GenericFileType || a.ty == gt.GenericFdType || a.ty == gt.GenericKiocb {
+			mode, err := tetragonapi.ReadIntegerLE[uint16](r)
 			if err != nil {
 				mode = 0
 			}
@@ -168,8 +227,6 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		return arg
 	case gt.GenericPathType, gt.GenericDentryType:
 		var arg api.MsgGenericKprobeArgPath
-		var flags uint32
-		var mode uint16
 
 		arg.Index = uint64(a.index)
 		arg.Value, err = parseString(r)
@@ -177,17 +234,17 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 			if errors.Is(err, errParseStringSize) {
 				arg.Value = "/"
 			} else {
-				logger.GetLogger().Warn("error parsing arg type path", logfields.Error, err)
+				l.LogAttrs(slog.LevelWarn, "error paring arg type path", slog.Any(logfields.Error, err))
 			}
 		}
 
 		// read the first byte that keeps the flags
-		err := binary.Read(r, binary.LittleEndian, &flags)
+		flags, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
 			flags = 0
 		}
 
-		err = binary.Read(r, binary.LittleEndian, &mode)
+		mode, err := tetragonapi.ReadIntegerLE[uint16](r)
 		if err != nil {
 			mode = 0
 		}
@@ -202,7 +259,7 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Index = uint64(a.index)
 		arg.Value, err = parseString(r)
 		if err != nil {
-			logger.GetLogger().Warn("error parsing arg type string", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "error paring arg type string", slog.Any(logfields.Error, err))
 		}
 
 		arg.Label = a.label
@@ -211,9 +268,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var cred processapi.MsgGenericCred
 		var arg api.MsgGenericKprobeArgCred
 
-		err := binary.Read(r, binary.LittleEndian, &cred)
+		err := tetragonapi.ReadBPFStruct(r, &cred)
 		if err != nil {
-			logger.GetLogger().Warn("cred type err", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "error paring arg type cred", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -241,14 +298,14 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 			arg.Label = a.label
 			return *arg
 		}
-		logger.GetLogger().Warn("failed to read bytes argument", logfields.Error, err)
+		l.LogAttrs(slog.LevelWarn, "failed to read bytes argument", slog.Any(logfields.Error, err))
 	case gt.GenericSkbType:
 		var skb api.MsgGenericKprobeSkb
 		var arg api.MsgGenericKprobeArgSkb
 
-		err := binary.Read(r, binary.LittleEndian, &skb)
+		err := tetragonapi.ReadBPFStruct(r, &skb)
 		if err != nil {
-			logger.GetLogger().Warn("skb type err", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "skb type err", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -270,9 +327,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var sock api.MsgGenericKprobeSock
 		var arg api.MsgGenericKprobeArgSock
 
-		err := binary.Read(r, binary.LittleEndian, &sock)
+		err := tetragonapi.ReadBPFStruct(r, &sock)
 		if err != nil {
-			logger.GetLogger().Warn("sock type err", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "sock type err", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -293,9 +350,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var address api.MsgGenericKprobeSockaddr
 		var arg api.MsgGenericKprobeArgSockaddr
 
-		err := binary.Read(r, binary.LittleEndian, &address)
+		err := tetragonapi.ReadBPFStruct(r, &address)
 		if err != nil {
-			logger.GetLogger().Warn("sockaddr type err", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "sockaddr type err", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -303,13 +360,25 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.SinAddr = network.GetIP(address.SinAddr, address.SinFamily).String()
 		arg.SinPort = uint32(address.SinPort)
 		return arg
+	case gt.GenericSockaddrUnType:
+		var sockaddr api.MsgGenericKprobeSockaddrUn
+		var arg api.MsgGenericKprobeArgSockaddrUn
+
+		err := tetragonapi.ReadBPFStruct(r, &sockaddr)
+		if err != nil {
+			l.LogAttrs(slog.LevelWarn, "sockaddrun type err", slog.Any(logfields.Error, err))
+		}
+
+		arg.Index = uint64(a.index)
+		arg.Family = sockaddr.Family
+		arg.Path = decodeSockaddrUnPath(sockaddr.Path[:], sockaddr.PathLen, sockaddr.IsAbstract)
+		return arg
 	case gt.GenericS64Type:
-		var output int64
 		var arg api.MsgGenericKprobeArgLong
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[int64](r)
 		if err != nil {
-			logger.GetLogger().Warn("Size type err", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "s64 type err", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -317,12 +386,11 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericSizeType, gt.GenericU64Type:
-		var output uint64
 		var arg api.MsgGenericKprobeArgSize
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[uint64](r)
 		if err != nil {
-			logger.GetLogger().Warn("Size type err", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "size/u64 type err", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -335,9 +403,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericKprobeBpfAttr
 		var arg api.MsgGenericKprobeArgBpfAttr
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("bpf_attr type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "bpf_attr type err", slog.Any(logfields.Error, err))
 		}
 		arg.ProgType = output.ProgType
 		arg.InsnCnt = output.InsnCnt
@@ -349,9 +417,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericKprobeBpfProg
 		var arg api.MsgGenericKprobeArgBpfProg
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("bpf_attr type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "bpf_prog type err", slog.Any(logfields.Error, err))
 		}
 		arg.ProgType = output.ProgType
 		arg.InsnCnt = output.InsnCnt
@@ -363,9 +431,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericKprobePerfEvent
 		var arg api.MsgGenericKprobeArgPerfEvent
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("perf_event type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "perf_event type error", slog.Any(logfields.Error, err))
 		}
 		length := bytes.IndexByte(output.KprobeFunc[:], 0) // trim tailing null bytes
 		arg.KprobeFunc = string(output.KprobeFunc[:length])
@@ -378,9 +446,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericKprobeBpfMap
 		var arg api.MsgGenericKprobeArgBpfMap
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("bpf_map type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "bpf_map type error", slog.Any(logfields.Error, err))
 		}
 
 		arg.MapType = output.MapType
@@ -392,12 +460,11 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericU32Type:
-		var output uint32
 		var arg api.MsgGenericKprobeArgUInt
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
-			logger.GetLogger().Warn("UInt type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "u32 type error", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -408,9 +475,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericUserNamespace
 		var arg api.MsgGenericKprobeArgUserNamespace
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("user_namespace type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "user_namespace type error", slog.Any(logfields.Error, err))
 		}
 		arg.Level = output.Level
 		arg.Uid = output.Uid
@@ -422,9 +489,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericKprobeCapability
 		var arg api.MsgGenericKprobeArgCapability
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("capability type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "capability type error", slog.Any(logfields.Error, err))
 		}
 		arg.Value = output.Value
 		arg.Label = a.label
@@ -433,9 +500,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericLoadModule
 		var arg api.MsgGenericKprobeArgLoadModule
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("load_module type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "load_module type error", slog.Any(logfields.Error, err))
 		} else if output.Name[0] != 0x00 {
 			i := bytes.IndexByte(output.Name[:api.MODULE_NAME_LEN], 0)
 			if i == -1 {
@@ -451,9 +518,9 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		var output api.MsgGenericLoadModule
 		var arg api.MsgGenericKprobeArgKernelModule
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		err := tetragonapi.ReadBPFStruct(r, &output)
 		if err != nil {
-			logger.GetLogger().Warn("kernel module type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "kernel module type error", slog.Any(logfields.Error, err))
 		} else if output.Name[0] != 0x00 {
 			i := bytes.IndexByte(output.Name[:api.MODULE_NAME_LEN], 0)
 			if i == -1 {
@@ -465,12 +532,12 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericU16Type:
-		var output uint32
 		var arg api.MsgGenericKprobeArgUInt
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		// reads a uint16 + 16-bit padding (hence uint32)
+		output, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
-			logger.GetLogger().Warn("UInt type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "u16 type error", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -478,12 +545,12 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericU8Type:
-		var output uint32
 		var arg api.MsgGenericKprobeArgUInt
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		// reads a uint8 + 24-bit padding (hence uint32)
+		output, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
-			logger.GetLogger().Warn("UInt type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "u8 type error", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -491,12 +558,12 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericS16Type:
-		var output uint32
 		var arg api.MsgGenericKprobeArgInt
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		// reads an int16 + 16-bit padding (hence uint32)
+		output, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
-			logger.GetLogger().Warn("Int type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "s16 type error", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -504,12 +571,12 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericS8Type:
-		var output uint32
 		var arg api.MsgGenericKprobeArgInt
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		// reads an int8 + 24-bit padding (hence uint32)
+		output, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
-			logger.GetLogger().Warn("Int type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "s8 type error", slog.Any(logfields.Error, err))
 		}
 
 		arg.Index = uint64(a.index)
@@ -517,12 +584,11 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericKernelCap:
-		var output uint64
 		var arg api.MsgGenericKprobeArgKernelCapType
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[uint64](r)
 		if err != nil {
-			logger.GetLogger().Warn("kernel_cap_t type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "kernel_cap_t type error", slog.Any(logfields.Error, err))
 		} else {
 			arg.Caps = output
 		}
@@ -531,12 +597,11 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericCapInheritable:
-		var output uint64
 		var arg api.MsgGenericKprobeArgCapInheritable
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[uint64](r)
 		if err != nil {
-			logger.GetLogger().Warn("kernel_cap_t cap_inheritable type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "kernel_cap_t cap_inheritable type error", slog.Any(logfields.Error, err))
 		} else {
 			arg.Caps = output
 		}
@@ -545,12 +610,11 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericCapPermitted:
-		var output uint64
 		var arg api.MsgGenericKprobeArgCapPermitted
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[uint64](r)
 		if err != nil {
-			logger.GetLogger().Warn("kernel_cap_t cap_permitted type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "kernel_cap_t cap_permitted type error", slog.Any(logfields.Error, err))
 		} else {
 			arg.Caps = output
 		}
@@ -559,12 +623,11 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	case gt.GenericCapEffective:
-		var output uint64
 		var arg api.MsgGenericKprobeArgCapEffective
 
-		err := binary.Read(r, binary.LittleEndian, &output)
+		output, err := tetragonapi.ReadIntegerLE[uint64](r)
 		if err != nil {
-			logger.GetLogger().Warn("kernel_cap_t cap_effective type error", logfields.Error, err)
+			l.LogAttrs(slog.LevelWarn, "kernel_cap_t cap_effective type error", slog.Any(logfields.Error, err))
 		} else {
 			arg.Caps = output
 		}
@@ -574,8 +637,6 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		return arg
 	case gt.GenericLinuxBinprmType:
 		var arg api.MsgGenericKprobeArgLinuxBinprm
-		var flags uint32
-		var mode uint16
 
 		arg.Index = uint64(a.index)
 		arg.Value, err = parseString(r)
@@ -583,16 +644,16 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 			if errors.Is(err, errParseStringSize) {
 				arg.Value = "/"
 			} else {
-				logger.GetLogger().Warn("error parsing arg type linux_binprm", logfields.Error, err)
+				l.LogAttrs(slog.LevelWarn, "error parsing arg type linux_binprm", slog.Any(logfields.Error, err))
 			}
 		}
 
-		err := binary.Read(r, binary.LittleEndian, &flags)
+		flags, err := tetragonapi.ReadIntegerLE[uint32](r)
 		if err != nil {
 			flags = 0
 		}
 
-		err = binary.Read(r, binary.LittleEndian, &mode)
+		mode, err := tetragonapi.ReadIntegerLE[uint16](r)
 		if err != nil {
 			mode = 0
 		}
@@ -601,7 +662,7 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 		arg.Label = a.label
 		return arg
 	default:
-		logger.GetLogger().Warn("Unknown event type", "event-type", a.ty, logfields.Error, err)
+		l.LogAttrs(slog.LevelWarn, "unknown event type", slog.Any("event-type", a.ty))
 	}
 
 	return nil
@@ -612,9 +673,8 @@ func getArg(r *bytes.Reader, a argPrinter) api.MsgGenericKprobeArg {
 // | 4 bytes | N bytes |
 // |  size   | string  |
 // *---------*---------*
-func parseString(r io.Reader) (string, error) {
-	var size int32
-	err := binary.Read(r, binary.LittleEndian, &size)
+func parseString(r *tetragonapi.BPFReader) (string, error) {
+	size, err := tetragonapi.ReadIntegerLE[int32](r)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errParseStringSize, err)
 	}
@@ -628,7 +688,7 @@ func parseString(r io.Reader) (string, error) {
 		return "", fmt.Errorf("string size too large: %d, max size is %d", size, maxStringSize)
 	}
 	stringBuffer := make([]byte, size)
-	err = binary.Read(r, binary.LittleEndian, &stringBuffer)
+	err = r.ReadBytes(stringBuffer)
 	if err != nil {
 		return "", fmt.Errorf("error parsing string from binary with size %d: %w", size, err)
 	}
@@ -641,19 +701,19 @@ func parseString(r io.Reader) (string, error) {
 	return strutils.UTF8FromBPFBytes(stringBuffer), nil
 }
 
-func ReadArgBytes(r *bytes.Reader, index int, hasMaxData bool) (*api.MsgGenericKprobeArgBytes, error) {
-	var bytes, bytesRd, hasDataEvents int32
+func ReadArgBytes(r *tetragonapi.BPFReader, index int, hasMaxData bool) (*api.MsgGenericKprobeArgBytes, error) {
 	var arg api.MsgGenericKprobeArgBytes
 
 	if hasMaxData {
 		/* First int32 indicates if data events are used (1) or not (0). */
-		if err := binary.Read(r, binary.LittleEndian, &hasDataEvents); err != nil {
+		hasDataEvents, err := tetragonapi.ReadIntegerLE[int32](r)
+		if err != nil {
 			return nil, fmt.Errorf("failed to read original size for buffer argument: %w", err)
 		}
 		if hasDataEvents != 0 {
 			var desc dataapi.DataEventDesc
 
-			if err := binary.Read(r, binary.LittleEndian, &desc); err != nil {
+			if err := tetragonapi.ReadBPFStruct(r, &desc); err != nil {
 				return nil, err
 			}
 			data, err := observer.DataGet(desc)
@@ -667,7 +727,8 @@ func ReadArgBytes(r *bytes.Reader, index int, hasMaxData bool) (*api.MsgGenericK
 		}
 	}
 
-	if err := binary.Read(r, binary.LittleEndian, &bytes); err != nil {
+	bytes, err := tetragonapi.ReadIntegerLE[int32](r)
+	if err != nil {
 		return nil, fmt.Errorf("failed to read original size for buffer argument: %w", err)
 	}
 
@@ -683,13 +744,14 @@ func ReadArgBytes(r *bytes.Reader, index int, hasMaxData bool) (*api.MsgGenericK
 		return &arg, nil
 	}
 	arg.OrigSize = uint64(bytes)
-	if err := binary.Read(r, binary.LittleEndian, &bytesRd); err != nil {
+	bytesRd, err := tetragonapi.ReadIntegerLE[int32](r)
+	if err != nil {
 		return nil, fmt.Errorf("failed to read size for buffer argument: %w", err)
 	}
 
 	if bytesRd > 0 {
 		arg.Value = make([]byte, bytesRd)
-		if err := binary.Read(r, binary.LittleEndian, &arg.Value); err != nil {
+		if err := r.ReadBytes(arg.Value); err != nil {
 			return nil, fmt.Errorf("failed to read buffer (size: %d): %w", bytesRd, err)
 		}
 	}

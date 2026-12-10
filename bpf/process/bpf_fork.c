@@ -21,6 +21,58 @@ int _version __attribute__((section(("version")), used)) =
 	VMLINUX_KERNEL_VERSION;
 #endif
 
+FUNC_INLINE void
+event_clone_fill(struct msg_clone_event *event, struct execve_map_value *curr,
+		 struct task_struct *task)
+{
+	event->common.op = MSG_OP_CLONE;
+	event->common.flags = 0;
+	event->common.pad[0] = 0;
+	event->common.pad[1] = 0;
+	event->common.size = sizeof(*event);
+	event->common.ktime = curr->key.ktime;
+	event->parent = curr->pkey;
+	event->tgid = curr->key.pid;
+	/* Per thread tracking rules TID == PID :
+	 *  Since we generate one event per thread group, then when this task
+	 *  wakes up it will be the only one in the thread group, and it is
+	 *  the leader. Ensure to pass TID to user space.
+	 */
+	event->tid = BPF_CORE_READ(task, pid);
+	event->ktime = curr->key.ktime;
+	event->nspid = curr->nspid;
+	event->flags = curr->flags;
+}
+
+#ifndef __RHEL7_BPF_PROG
+FUNC_INLINE bool
+event_clone_rate_check(void *ctx, struct task_struct *task, __u64 ktime)
+{
+	struct msg_k8s kube;
+
+	if (__event_get_cgroup_info(task, &kube))
+		errmetrics(ENOENT);
+
+	return cgroup_rate(ctx, &kube, ktime);
+}
+#endif
+
+#ifdef __V511_BPF_PROG
+FUNC_INLINE int
+rb_clone_output(void *ctx, struct execve_map_value *curr, struct task_struct *task)
+{
+	struct msg_clone_event *event;
+
+	event = event_ringbuf_reserve(MSG_OP_CLONE, sizeof(struct msg_clone_event));
+	if (!event)
+		return 0;
+
+	event_clone_fill(event, curr, task);
+	ringbuf_submit(event, 0);
+	return 0;
+}
+#endif
+
 __attribute__((section("kprobe/wake_up_new_task"), used)) int
 BPF_KPROBE(event_wake_up_new_task, struct task_struct *task)
 {
@@ -28,6 +80,7 @@ BPF_KPROBE(event_wake_up_new_task, struct task_struct *task)
 	struct msg_clone_event msg;
 	u64 msg_size = sizeof(struct msg_clone_event);
 	u32 tgid = 0;
+	u64 ktime;
 
 	if (!task)
 		return 0;
@@ -52,12 +105,20 @@ BPF_KPROBE(event_wake_up_new_task, struct task_struct *task)
 	if (curr->key.ktime != 0)
 		return 0;
 
+	ktime = tg_get_ktime();
+
+#ifndef __RHEL7_BPF_PROG
+	if (!event_clone_rate_check(ctx, task, ktime))
+		return 0;
+#endif
+
 	/* Setup the execve_map entry. */
 	curr->flags = EVENT_COMMON_FLAG_CLONE;
 	curr->key.pid = tgid;
-	curr->key.ktime = tg_get_ktime();
+	curr->key.ktime = ktime;
 	curr->nspid = get_task_pid_vnr_by_task(task);
-	memcpy(&curr->bin, &parent->bin, sizeof(curr->bin));
+	__bpf_memcpy_builtin(&curr->bin, &parent->bin, sizeof(curr->bin));
+	__bpf_memcpy_builtin(&curr->args, &parent->args, sizeof(curr->args));
 	curr->pkey = parent->key;
 
 	/* Store the thread leader capabilities so we can check later
@@ -77,29 +138,12 @@ BPF_KPROBE(event_wake_up_new_task, struct task_struct *task)
 	set_in_init_tree(curr, parent);
 
 	/* Setup the msg_clone_event and sent to the user. */
-	msg.common.op = MSG_OP_CLONE;
-	msg.common.size = msg_size;
-	msg.common.ktime = curr->key.ktime;
-	msg.parent = curr->pkey;
-	msg.tgid = curr->key.pid;
-	/* Per thread tracking rules TID == PID :
-	 *  Since we generate one event per thread group, then when this task
-	 *  wakes up it will be the only one in the thread group, and it is
-	 *  the leader. Ensure to pass TID to user space.
-	 */
-	msg.tid = BPF_CORE_READ(task, pid);
-	msg.ktime = curr->key.ktime;
-	msg.nspid = curr->nspid;
-	msg.flags = curr->flags;
-
-#ifndef __RHEL7_BPF_PROG
-	struct msg_k8s kube;
-
-	__event_get_cgroup_info(task, &kube);
-
-	if (cgroup_rate(ctx, &kube, msg.ktime))
+#ifdef __V511_BPF_PROG
+	if (!CONFIG(USE_PERF_RING_BUF))
+		return rb_clone_output(ctx, curr, task);
 #endif
-		event_output_metric(ctx, MSG_OP_CLONE, &msg, msg_size);
 
+	event_clone_fill(&msg, curr, task);
+	event_output_metric(ctx, MSG_OP_CLONE, &msg, msg_size);
 	return 0;
 }

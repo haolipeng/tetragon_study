@@ -19,6 +19,7 @@
 
 int generic_tracepoint_process_event(void *ctx);
 int generic_tracepoint_filter(void *ctx);
+int generic_tracepoint_process_filter_2(void *ctx);
 int generic_tracepoint_arg(void *ctx);
 int generic_tracepoint_arg_2(void *ctx);
 int generic_tracepoint_actions(void *ctx);
@@ -34,6 +35,7 @@ struct {
 	.values = {
 		[TAIL_CALL_PROCESS] = (void *)&generic_tracepoint_process_event,
 		[TAIL_CALL_FILTER] = (void *)&generic_tracepoint_filter,
+		[TAIL_CALL_FILTER_2] = (void *)&generic_tracepoint_process_filter_2,
 		[TAIL_CALL_ARGS] = (void *)&generic_tracepoint_arg,
 		[TAIL_CALL_ACTIONS] = (void *)&generic_tracepoint_actions,
 		[TAIL_CALL_SEND] = (void *)&generic_tracepoint_output,
@@ -80,6 +82,7 @@ FUNC_INLINE unsigned long get_ctx_ul(void *src, int type)
 	}
 
 	case nop_s32_ty:
+	case int_type:
 	case s32_ty: {
 		s32 ret;
 
@@ -246,6 +249,7 @@ generic_tracepoint_event(struct generic_tracepoint_event_arg *ctx)
 	msg->sel.curr = 0;
 	msg->tailcall_index_process = 0;
 	msg->tailcall_index_selector = 0;
+	msg->actions_offset = 0;
 #pragma unroll
 	for (i = 0; i < MAX_CONFIGURED_SELECTORS; i++)
 		msg->sel.active[i] = 0;
@@ -289,17 +293,16 @@ generic_tracepoint_process_event_2(void *ctx)
 __attribute__((section("tracepoint"), used)) int
 generic_tracepoint_filter(void *ctx)
 {
-	int ret;
+	return generic_process_filter_stage(ctx, GENERIC_FILTER_STAGE_ALL, TAIL_CALL_PROCESS,
+					    (struct bpf_map_def *)&tp_calls);
+}
 
-	ret = generic_process_filter();
-	if (ret == PFILTER_CONTINUE)
-		tail_call(ctx, &tp_calls, TAIL_CALL_FILTER);
-	else if (ret == PFILTER_ACCEPT)
-		tail_call(ctx, &tp_calls, TAIL_CALL_PROCESS);
-	/* If filter does not accept drop it. Ideally we would
-	 * log error codes for later review, TBD.
-	 */
-	return PFILTER_REJECT;
+__attribute__((section("tracepoint"), used)) int
+generic_tracepoint_process_filter_2(void *ctx)
+{
+	/* reached only in split mode, see filter_run_stage_1/2() */
+	return generic_process_filter_stage(ctx, GENERIC_FILTER_STAGE_2, TAIL_CALL_PROCESS,
+					    (struct bpf_map_def *)&tp_calls);
 }
 
 #ifdef __LARGE_BPF_PROG

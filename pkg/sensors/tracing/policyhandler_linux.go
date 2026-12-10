@@ -24,10 +24,22 @@ import (
 type policyInfo struct {
 	name          string
 	namespace     string
+	domain        string
 	policyID      policyfilter.PolicyID
 	customHandler eventhandler.Handler
+
+	// These maps are used to store policy-scoped information and are shared
+	// between all hook types.
 	policyConf    *program.Map
 	policyStats   *program.Map
+	selectorStats *program.Map
+	stateMap      *program.Map
+
+	// stateIDs maps state names from the yaml to their corresponding IDs as
+	// used in eBPF.
+	stateIDs map[string]uint32
+
+	selectorCount int
 	specOpts      *specOptions
 }
 
@@ -35,13 +47,9 @@ func newPolicyInfo(
 	policy tracingpolicy.TracingPolicy,
 	policyID policyfilter.PolicyID,
 ) (*policyInfo, error) {
-	namespace := ""
-	if tpn, ok := policy.(tracingpolicy.TracingPolicyNamespaced); ok {
-		namespace = tpn.TpNamespace()
-	}
-
 	return newPolicyInfoFromSpec(
-		namespace,
+		policy.TpDomain(),
+		policy.TpNamespace(),
 		policy.TpName(),
 		policyID,
 		policy.TpSpec(),
@@ -84,8 +92,32 @@ func hasEnforcementActions(spec *v1alpha1.TracingPolicySpec) bool {
 	return false
 }
 
+// count the total number of selectors inside a single tracing policy
+func countSelectors(spec *v1alpha1.TracingPolicySpec) int {
+	count := 0
+	for _, kprobe := range spec.KProbes {
+		count += len(kprobe.Selectors)
+	}
+	for _, fentry := range spec.Fentries {
+		count += len(fentry.Selectors)
+	}
+	for _, uprobe := range spec.UProbes {
+		count += len(uprobe.Selectors)
+	}
+	for _, tp := range spec.Tracepoints {
+		count += len(tp.Selectors)
+	}
+	for _, lsm := range spec.LsmHooks {
+		count += len(lsm.Selectors)
+	}
+	for _, usdt := range spec.Usdts {
+		count += len(usdt.Selectors)
+	}
+	return count
+}
+
 func newPolicyInfoFromSpec(
-	namespace, name string,
+	domain, namespace, name string,
 	policyID policyfilter.PolicyID,
 	spec *v1alpha1.TracingPolicySpec,
 	customHandler eventhandler.Handler,
@@ -97,26 +129,60 @@ func newPolicyInfoFromSpec(
 
 	// If enforcement is not allowed, force monitor only
 	if !hasEnforcementActions(spec) {
+		if opts.policyMode == policyconf.EnforceMode {
+			logger.GetLogger().Warn("Policy options set mode=enforce but the policy has no enforcement actions, forcing monitor_only mode", "policy", name)
+		}
 		opts.policyMode = policyconf.MonitorOnlyMode
+	} else if opts.policyMode == policyconf.UnsetMode {
+		// if policy has enforcement actions, and there is no explicit mode set, set mode to
+		// enforce, so that the same behavior before modes were introduced is maintained.
+		opts.policyMode = policyconf.EnforceMode
 	}
 
 	return &policyInfo{
 		name:          name,
 		namespace:     namespace,
+		domain:        domain,
 		policyID:      policyID,
 		customHandler: customHandler,
 		policyConf:    nil,
 		policyStats:   nil,
+		selectorStats: nil,
+		stateMap:      nil,
+		stateIDs:      indexPolicyStates(spec.States),
+		selectorCount: countSelectors(spec),
 		specOpts:      opts,
 	}, nil
 }
 
-func (pi *policyInfo) policyStatsMap(prog *program.Program) *program.Map {
-	if pi.policyStats != nil {
-		return program.MapUserFrom(pi.policyStats)
+func indexPolicyStates(states []v1alpha1.State) map[string]uint32 {
+	stateIDs := make(map[string]uint32, len(states))
+	for stateID, state := range states {
+		stateIDs[state.Name] = uint32(stateID)
 	}
-	pi.policyStats = program.MapBuilderPolicy(policystats.PolicyStatsMapName, prog)
-	return pi.policyStats
+	return stateIDs
+}
+
+func (pi *policyInfo) policyStateMap(prog *program.Program) *program.Map {
+	if pi.stateMap != nil {
+		return program.MapUserFrom(pi.stateMap)
+	}
+	pi.stateMap = program.MapBuilderPolicy("tg_state_map", prog)
+	pi.stateMap.SetMaxEntries(len(pi.stateIDs))
+	return pi.stateMap
+}
+
+func (pi *policyInfo) selectorStatsMap(prog *program.Program) *program.Map {
+	if pi.selectorStats != nil {
+		return program.MapUserFrom(pi.selectorStats)
+	}
+	pi.selectorStats = program.MapBuilderPolicy(policystats.PolicySelectorStatsMapName, prog)
+	entries := pi.selectorCount
+	if entries == 0 {
+		entries = 1
+	}
+	pi.selectorStats.SetMaxEntries(entries)
+	return pi.selectorStats
 }
 
 func (pi *policyInfo) policyConfMap(prog *program.Program) *program.Map {
@@ -145,7 +211,6 @@ func (h policyHandler) PolicyHandler(
 	policy tracingpolicy.TracingPolicy,
 	policyID policyfilter.PolicyID,
 ) (sensors.SensorIface, error) {
-
 	spec := policy.TpSpec()
 	sections := 0
 	if len(spec.KProbes) > 0 {
@@ -163,6 +228,9 @@ func (h policyHandler) PolicyHandler(
 	if len(spec.Usdts) > 0 {
 		sections++
 	}
+	if len(spec.Fentries) > 0 {
+		sections++
+	}
 	if sections > 1 {
 		return nil, errors.New("tracing policies with multiple sections of kprobes, tracepoints, lsm hooks, uprobes or usdts are currently not supported")
 	}
@@ -172,27 +240,44 @@ func (h policyHandler) PolicyHandler(
 		return nil, fmt.Errorf("failed to parse options: %w", err)
 	}
 
-	if len(spec.KProbes) > 0 {
-		name := "generic_kprobe"
+	if len(spec.KProbes) > 0 || len(spec.Fentries) > 0 {
+		var kprobes []v1alpha1.KProbeSpec
+		var name string
+
+		fentry := len(spec.Fentries) > 0
+
+		if fentry {
+			name = "generic_fentry"
+			kprobes = spec.Fentries
+		} else {
+			name = "generic_kprobe"
+			kprobes = spec.KProbes
+		}
+
 		log := logger.GetLogger().With(
 			"policy", tracingpolicy.TpLongname(policy),
 			"sensor", name,
 		)
-		validateInfo, err := preValidateKprobes(log, spec.KProbes, spec.Lists, spec.Enforcers)
+		validateInfo, err := preValidateKprobes(log, kprobes, spec.Lists, spec.Enforcers)
 		if err != nil {
 			return nil, fmt.Errorf("validation failed: %w", err)
 		}
-		// if all kprobes where ignored, do not load anything. This is equivalent with
-		// having a policy with an empty kprobe: section
-		if allKprobesIgnored(validateInfo) {
-			return nil, nil
+		if fentry {
+			return createGenericFentrySensor(spec, name, polInfo, validateInfo)
 		}
-		return createGenericKprobeSensor(spec, name, polInfo, validateInfo)
+		return createGenericKprobeSensor(spec, name, polInfo, validateInfo, kprobe)
 	}
 	if len(spec.Tracepoints) > 0 {
-		return createGenericTracepointSensor(spec, "generic_tracepoint", polInfo)
+		validateInfo, err := preValidateTracepoints(spec.Tracepoints, spec.Enforcers)
+		if err != nil {
+			return nil, fmt.Errorf("tracepoint validation failed: %w", err)
+		}
+		return createGenericTracepointSensor(spec, "generic_tracepoint", polInfo, validateInfo)
 	}
 	if len(spec.LsmHooks) > 0 {
+		if err := preValidateLsmHooks(spec.LsmHooks); err != nil {
+			return nil, fmt.Errorf("lsm validation failed: %w", err)
+		}
 		return createGenericLsmSensor(spec, "generic_lsm", polInfo)
 	}
 	if len(spec.UProbes) > 0 {

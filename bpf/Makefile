@@ -44,7 +44,8 @@ PROCESS += bpf_execve_event_v310.o bpf_exit_v310.o bpf_fork_v310.o
 PROCESS += bpf_execve_event.o bpf_fork.o bpf_exit.o bpf_execve_bprm_commit_creds.o
 # generic probes
 PROCESS += bpf_generic_kprobe.o bpf_generic_retkprobe.o bpf_generic_tracepoint.o \
-	   bpf_generic_uprobe.o bpf_generic_retuprobe.o bpf_generic_rawtp.o bpf_generic_usdt.o
+	   bpf_generic_uprobe.o bpf_generic_retuprobe.o bpf_generic_rawtp.o bpf_generic_usdt.o \
+	   bpf_generic_fentry.o bpf_generic_fexit.o
 
 # lsm
 PROCESS += bpf_generic_lsm_core.o bpf_generic_lsm_output.o
@@ -58,7 +59,9 @@ PROCESS += bpf_generic_kprobe_v53.o bpf_generic_retkprobe_v53.o \
 	   bpf_generic_tracepoint_v53.o \
 	   bpf_generic_uprobe_v53.o bpf_generic_retuprobe_v53.o \
 	   bpf_generic_rawtp_v53.o \
-	   bpf_generic_usdt_v53.o
+	   bpf_generic_usdt_v53.o \
+	   bpf_generic_fentry_v53.o \
+	   bpf_generic_fexit_v53.o
 
 # v5.11
 # base sensor
@@ -73,7 +76,9 @@ PROCESS += bpf_generic_kprobe_v511.o bpf_generic_retkprobe_v511.o \
 	   bpf_multi_uprobe_v511.o bpf_multi_retuprobe_v511.o \
 	   bpf_generic_rawtp_v511.o \
 	   bpf_generic_usdt_v511.o \
-	   bpf_multi_usdt_v511.o
+	   bpf_multi_usdt_v511.o \
+	   bpf_generic_fentry_v511.o \
+	   bpf_generic_fexit_v511.o
 
 # lsm
 PROCESS += bpf_generic_lsm_core_v511.o bpf_generic_lsm_output_v511.o \
@@ -81,7 +86,9 @@ PROCESS += bpf_generic_lsm_core_v511.o bpf_generic_lsm_output_v511.o \
 
 # v6.1
 # base sensor
-PROCESS += bpf_execve_event_v61.o
+PROCESS += bpf_execve_event_v61.o bpf_exit_v61.o bpf_execve_bprm_commit_creds_v61.o
+# startup process scan
+PROCESS += bpf_proc_scan_v61.o
 # generic probes
 PROCESS += bpf_generic_kprobe_v61.o bpf_generic_retkprobe_v61.o \
 	   bpf_multi_kprobe_v61.o bpf_multi_retkprobe_v61.o \
@@ -90,7 +97,9 @@ PROCESS += bpf_generic_kprobe_v61.o bpf_generic_retkprobe_v61.o \
 	   bpf_multi_uprobe_v61.o bpf_multi_retuprobe_v61.o \
 	   bpf_generic_rawtp_v61.o \
 	   bpf_generic_usdt_v61.o \
-	   bpf_multi_usdt_v61.o
+	   bpf_multi_usdt_v61.o \
+	   bpf_generic_fentry_v61.o \
+	   bpf_generic_fexit_v61.o
 
 # lsm
 PROCESS += bpf_generic_lsm_core_v61.o bpf_generic_lsm_output_v61.o \
@@ -106,6 +115,7 @@ CGROUP = bpf_cgroup_mkdir.o bpf_cgroup_rmdir.o bpf_cgroup_release.o bpf_cgtracke
 CGROUP += bpf_cgroup_mkdir_v511.o bpf_cgroup_rmdir_v511.o bpf_cgroup_release_v511.o
 BPFTEST = bpf_lseek.o
 BPFTEST += bpf_lseek_v511.o
+GLOB = raw_tp_test_glob.o
 
 OBJSDIR         := objs/
 DEPSDIR         := deps/
@@ -120,7 +130,8 @@ PROCESSOBJ    := $(addprefix $(OBJSDIR),$(PROCESS))
 CGROUPOBJ     := $(addprefix $(OBJSDIR),$(CGROUP))
 TESTOBJ       := $(addprefix $(OBJSDIR),$(BPFTEST))
 ALIGNCHECKEROBJ := $(addprefix $(OBJSDIR),$(ALIGNCHECKER))
-OBJS          := $(PROCESSOBJ) $(CGROUPOBJ) $(TESTOBJ) $(NOPOBJ) $(ALIGNCHECKEROBJ)
+GLOBOBJ       := $(addprefix $(OBJSDIR),$(GLOB))
+OBJS          := $(PROCESSOBJ) $(CGROUPOBJ) $(TESTOBJ) $(NOPOBJ) $(ALIGNCHECKEROBJ) $(GLOBOBJ)
 DEPS          := $(patsubst $(OBJSDIR)%.o,$(DEPSDIR)%.d,$(OBJS))
 
 all: $(OBJS) $(DEPS)
@@ -139,7 +150,7 @@ $(DEPSDIR):
 CFLAGS_v310 = -D__RHEL7_BPF_PROG
 CFLAGS_v53  = -D__LARGE_BPF_PROG
 CFLAGS_v511 = -D__LARGE_BPF_PROG -D__V511_BPF_PROG
-CFLAGS_v61  = -D__LARGE_BPF_PROG -D__V511_BPF_PROG -D__V61_BPF_PROG
+CFLAGS_v61  = -D__LARGE_BPF_PROG -D__V511_BPF_PROG -D__V61_BPF_PROG -D__TASK_STORAGE
 
 # Define extra CFLAGS for objects
 CFLAGS_bpf_enforcer.o           = -D__BPF_OVERRIDE_RETURN
@@ -177,6 +188,11 @@ $(DEPSDIR)bpf_multi_uprobe_$$(VAR).d: $(PROCESSDIR)bpf_generic_uprobe.c
 $(DEPSDIR)bpf_multi_retuprobe_$$(VAR).d: $(PROCESSDIR)bpf_generic_retuprobe.c
 $(DEPSDIR)bpf_multi_usdt_$$(VAR).d: $(PROCESSDIR)bpf_generic_usdt.c
 
+ifneq (,$(filter $1,v61))
+$(DEPSDIR)bpf_execve_event_$1.d: $(PROCESSDIR)bpf_execve_event_notc.c
+	$$(call rule_d,$$(CFLAGS_$1))
+endif
+
 # Object build rule for VARIANT objects
 $(OBJSDIR)%_$$(VAR).o:
 	$$(call rule_o,$(VARIANT_CFLAGS))
@@ -200,14 +216,13 @@ $(DEPSDIR)%_$$(VAR).d: $(BPFTESTDIR)%.c
 # Define extra CFLAGS for variant objects
 CFLAGS_bpf_multi_kprobe_$$(VAR).o    = -D__MULTI_KPROBE
 CFLAGS_bpf_multi_retkprobe_$$(VAR).o = -D__MULTI_KPROBE
-ifeq (v61,$$(VAR))
 CFLAGS_bpf_multi_uprobe_$$(VAR).o    = -D__MULTI_KPROBE
 CFLAGS_bpf_multi_retuprobe_$$(VAR).o = -D__MULTI_KPROBE
 CFLAGS_bpf_multi_usdt_$$(VAR).o      = -D__MULTI_KPROBE
-endif
 endef # DEFINE_VARIANT
 
 $(eval $(call DEFINE_VARIANT,v310))
+
 $(eval $(call DEFINE_VARIANT,v53))
 $(eval $(call DEFINE_VARIANT,v511))
 $(eval $(call DEFINE_VARIANT,v61))
@@ -231,6 +246,8 @@ $(DEPSDIR)%.d: $(ALIGNCHECKERDIR)%.c
 $(DEPSDIR)%.d: $(PROCESSDIR)%.c
 	$(rule_d)
 $(DEPSDIR)%.d: $(BPFTESTDIR)%.c
+	$(rule_d)
+$(DEPSDIR)%.d: $(GLOBDIR)%.c
 	$(rule_d)
 $(DEPSDIR)%.d: $(CGROUPDIR)%.c
 	$(rule_d)

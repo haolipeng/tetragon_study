@@ -18,6 +18,8 @@ type Mode uint8
 
 const (
 	InvalidMode Mode = Mode(^uint8(0))
+	// UnsetMode: no mode was explicitly requested (the default value).
+	UnsetMode Mode = Mode(^uint8(0) - 1)
 	// NB: values below should match the ones in bpf/lib/policy_conf.h
 	EnforceMode     Mode = 0
 	MonitorMode     Mode = 1
@@ -51,15 +53,14 @@ func ModeFromBPFMap(fname string) (Mode, error) {
 	defer m.Close()
 
 	var ret PolicyConf
-	zero := uint32(0)
-	if err = m.Lookup(&zero, &ret); err != nil {
+	if err = m.Lookup(new(uint32(0)), &ret); err != nil {
 		return InvalidMode, err
 	}
 	return ret.Mode, nil
 }
 
 func PolicyMode(tp tracingpolicy.TracingPolicy) (Mode, error) {
-	fname := filepath.Join(bpf.MapPrefixPath(), tracingpolicy.PolicyDir(tracingpolicy.Namespace(tp), tp.TpName()), PolicyConfMapName)
+	fname := filepath.Join(bpf.MapPrefixPath(), tracingpolicy.PolicyDir(tp.TpDomain(), tp.TpNamespace(), tp.TpName()), PolicyConfMapName)
 	return ModeFromBPFMap(fname)
 }
 
@@ -73,8 +74,7 @@ func SetModeInBPFMap(fname string, mode Mode) error {
 	conf := PolicyConf{
 		Mode: mode,
 	}
-	zero := uint32(0)
-	if err = m.Update(&zero, &conf, ebpf.UpdateExist); err != nil {
+	if err = m.Update(new(uint32(0)), &conf, ebpf.UpdateExist); err != nil {
 		return fmt.Errorf("failed to update map %q with val %v: %w", fname, conf, err)
 	}
 	return nil
@@ -97,6 +97,6 @@ func SetPolicyMode(tp tracingpolicy.TracingPolicy, m Mode) error {
 		return errors.New("cannot set policy mode on a policy that is monitor only")
 	}
 
-	fname := filepath.Join(bpf.MapPrefixPath(), tracingpolicy.PolicyDir(tracingpolicy.Namespace(tp), tp.TpName()), PolicyConfMapName)
+	fname := filepath.Join(bpf.MapPrefixPath(), tracingpolicy.PolicyDir(tp.TpDomain(), tp.TpNamespace(), tp.TpName()), PolicyConfMapName)
 	return SetModeInBPFMap(fname, m)
 }

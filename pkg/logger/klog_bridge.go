@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package logger
 
 import (
@@ -131,7 +133,6 @@ func writerScanner(
 	reader *io.PipeReader,
 	defaultPrintFunc func(msg string, args ...any),
 	overrides []logLevelOverride) {
-
 	defer reader.Close()
 
 	scanner := bufio.NewScanner(reader)

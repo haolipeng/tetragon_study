@@ -4,10 +4,20 @@ weight: 2
 description: "Hook points for Tracing Policies and arguments description"
 ---
 
-Tetragon can hook into the kernel using `kprobes` and `tracepoints`, as well as in user-space
-programs using `uprobes`. Users can configure these hook points using the correspodning sections of
-the `TracingPolicy` specification (`.spec`). These hook points include arguments and return values
-that can be specified using the `args` and `returnArg` fields as detailed in the following sections.
+Tetragon can hook into the kernel using `kprobes`, `fentry/fexit`, and `tracepoints`, as well as in
+user-space programs using `uprobes`. Users can configure these hook points using the corresponding
+sections of the `TracingPolicy` specification (`.spec`). These hook points include arguments and
+return values that can be specified using the `args` and `returnArg` fields as detailed in the
+following sections.
+
+{{< warning >}}
+Hooking a system call can introduce time-of-check to time-of-use (TOCTOU)
+races when the relevant argument is a pointer to user-space memory.
+In that case, user space can modify the underlying data after the hook executes
+but before the kernel consumes it. Hooking a later kernel function, such as an
+LSM `security_` hook, avoids this issue because it operates on kernel-resident
+state after the data has been copied from user space.
+{{< /warning >}}
 
 ## Kprobes
 
@@ -79,6 +89,74 @@ spec:
     syscall: true
     # [...]
 ```
+
+## Fentry/Fexit
+
+Fentry/fexit programs attach to kernel functions using BTF (BPF Type Format).
+They rely on the ftrace kernel infrastructure, which calls the BPF program
+directly from a trampoline, making them a faster alternative to kprobes.
+
+Fentry in Tetragon requires a kernel >= 6.1 built with BTF enabled
+(`CONFIG_DEBUG_INFO_BTF=y`), which you can verify with:
+
+```shell
+grep CONFIG_DEBUG_INFO_BTF /boot/config-$(uname -r)
+```
+
+Compared to kprobes, fentry currently comes with the following limitations:
+
+- Enforcement actions such as `Override` or `Signal` are not supported.
+- Each fentry spec attaches to a single kernel function, there is no
+  multi-attach equivalent to multi kprobes.
+
+Here is an example of a `TracingPolicy` using the `fentries` section to trace
+the `tcp_connect` kernel function:
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "fentry-example"
+spec:
+  fentries:
+  - call: "tcp_connect"
+    syscall: false
+    return: true
+    args:
+    - index: 0
+      type: "sock"
+    returnArg:
+      index: 0
+      type: "int"
+```
+
+The `fentry` program attaches at function entry, while its `fexit` counterpart
+attaches at function exit, where the return value is available. Setting
+`return: true` is what attaches the `fexit` program, see
+[Return values](#return-values) for more details on `return` and `returnArg`.
+
+System calls can be traced with fentry as well. As with kprobes, set the
+`syscall` field to `true` in that case, so that Tetragon knows the traced
+function uses the system call ABI and reads its arguments accordingly. The
+symbol naming rules described in the kprobes section above apply here too.
+
+Similar to kprobes, you can define multiple fentry specs in the same policy:
+
+```yaml
+spec:
+  fentries:
+  - call: "tcp_connect"
+    syscall: false
+    # [...]
+  - call: "tcp_close"
+    syscall: false
+    # [...]
+```
+
+Fentry specs support the same `args`, `returnArg`, and `selectors` fields as
+kprobes, so you can use argument filtering and in-kernel selectors in the same
+way. For details on selectors, see the
+[Selectors]({{< ref "/docs/concepts/tracing-policy/selectors" >}}) documentation.
 
 ## Tracepoints
 
@@ -294,7 +372,7 @@ You can define multiple uprobes in the same policy, or in different policies.
 You can also combine uprobes with kprobes and tracepoints to get a
 comprehensive view of the system behavior.
 
-Here is an example of a policy that defines an uprobe for the readline
+Here is an example of a policy that defines a uprobe for the readline
 function in the bash executable, and applies it to all processes that use the
 bash binary:
 
@@ -312,6 +390,122 @@ spec:
 
 This example shows how to use uprobes to hook into the readline function
 running in all the bash shells.
+
+### Selectors
+
+Uprobes support the full range of selectors available for filtering events,
+including `matchArgs`, `matchReturnArgs`, `matchBinaries`, `matchNamespaces`,
+`matchCapabilities`, and more. This allows you to precisely filter uprobe
+events based on function arguments, return values, or process context.
+
+Here is an example that only generates events when the `readline` function
+is called from a specific binary and returns a string starting with "sudo":
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "uprobe-with-selectors"
+spec:
+  uprobes:
+  - path: "/bin/bash"
+    symbols:
+    - "readline"
+    return: true
+    returnArg:
+      index: 0
+      type: "string"
+    selectors:
+    - matchBinaries:
+      - operator: "In"
+        values:
+        - "/bin/bash"
+        - "/usr/bin/bash"
+      matchReturnArgs:
+      - index: 0
+        operator: "Prefix"
+        values:
+        - "sudo"
+```
+
+This policy will only generate events when `readline` is called from `/bin/bash`
+and returns a string starting with "sudo", which can be useful for monitoring potentially
+sensitive command input.
+
+For more details on available selectors and their usage, see the
+[Selectors]({{< ref "/docs/concepts/tracing-policy/selectors" >}}) documentation.
+
+### Target Binary Digest Verification
+
+In some cases, a uprobe policy is only intended to apply to a specific
+version of a binary, and could have adverse effect if attached to a
+different version of the binary.
+
+For users that want to only apply the policy for a specific build, they
+can specify a digest type and value to validate the target binary. The
+following example policy demonstrates this functionality.
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+    name: "uprobe-digest-example"
+spec:
+    uprobes:
+    - path: "/bin/example-target-binary"
+      symbols:
+      - "main"
+      ignore:
+        digestVerificationFailure: true
+      binaryDigests:
+        - "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        - "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+```
+When the above policy is added, Tetragon calculates the sha256 hash of
+`/bin/example-target-binary` and compares it against all configured binary
+digests. If none of the configured digests match the binary's calculated
+digest, digest verification fails, and Tetragon will not attach to the
+binary.
+
+The `ignore.digestVerificationFailure` field controls how verification
+failure is handled. If set to `true`, a hook that fails digest verification
+is skipped and the policy is partially loaded. If not set, the policy is
+rejected in its entirety (no hooks are attached).
+
+If the policy is not rejected, Tetragon's tracing policy status API
+(`TracingPolicyStatus`) exposes each hook's status. This way, users can
+determine which uprobes/hooks were actually attached. In addition to
+this hook status, the policy's `TracingPolicyState` will be set to
+`TP_STATE_PARTIALLY_ENABLED` when the policy is partially loaded.
+
+As you can see from the above example, the format of the entries in the
+`binaryDigests` list is `<digest type>:<digest>`.
+
+The following digest types are supported:
+- sha1
+- sha256
+- sha384
+- sha512
+- build-id (found in the ELF note section named `.note.gnu.build-id`)
+
+{{< caution >}}
+When a uprobe is attached, the kernel keeps track of the target by its
+inode. It's best practice for installation software (such as rpm, deb,
+install, tar) to unlink a pre-existing target before installing a new
+version. This ensures that the new version of the binary will have a new
+inode, so the uprobe will not fire for it.
+
+But, if the target binary is updated without an unlink, which would happen
+if `cp` is used or if the target is opened and updated in-place, the inode
+will be retained. In this case, the uprobe will continue firing for the
+updated binary, potentially causing unintended effect. As such, it's
+critical that users of this feature ensure their installation method will
+not retain the inode of the target binary that they want to update.
+
+If the user wants the policy to apply to a new version of the binary
+post-installation, they need to reload the policy after installation in
+order to attach to the new version of the binary.
+{{< /caution >}}
 
 ## USDTs
 
@@ -362,21 +556,18 @@ spec:
       maxData: false
       resolve: ""
       returnCopy: false
-      sizeArgIndex: 0
       type: int32
     - index: 1
       label: -8@-8(%rbp)
       maxData: false
       resolve: ""
       returnCopy: false
-      sizeArgIndex: 0
       type: int64
     - index: 2
       label: 8@%rax
       maxData: false
       resolve: ""
       returnCopy: false
-      sizeArgIndex: 0
       type: uint64
 ```
 
@@ -501,24 +692,17 @@ argument of the function, `index: 1` means this is going to be the second
 argument of the function, etc.
 
 Note that for some args types, `char_buf` and `char_iovec`, there are
-additional fields named `returnCopy` and `sizeArgIndex` available:
+additional fields named `returnCopy` and `sizeFromArgIndex` available:
 - `returnCopy` indicates that the corresponding argument should be read later (when
   the kretprobe for the symbol is triggered) because it might not be populated
   when the kprobe is triggered at the entrance of the function. For example, a
   buffer supplied to `read(2)` won't have content until kretprobe is triggered.
-- `sizeArgIndex` indicates the (1-based, see warning below) index of the arguments
-  that represents the size of the `char_buf` or `iovec`. For example, for
-  `write(2)`, the third argument, `size_t count` is the number of `char`
-  element that we can read from the `const void *buf` pointer from the second
-  argument. Similarly, if we would like to capture the `__x64_sys_writev(long,
-  iovec *, vlen)` syscall, then `iovec` has a size of `vlen`, which is going to
-  be the third argument.
-
-{{< caution >}}
-`sizeArgIndex` is inconsistent at the moment and does not take the index, but
-the number of the index (or index + 1). So if the size is the third argument,
-index 2, the value should be 3.
-{{< /caution >}}
+- `sizeFromArgIndex` indicates the index of the arguments that represents the
+  size of the `char_buf` or `iovec`. For example, for `write(2)`, the third
+  argument, `size_t count` is the number of `char` element that we can read from
+  the `const void *buf` pointer from the second argument. Similarly, if we would
+  like to capture the `__x64_sys_writev(long, iovec *, vlen)` syscall, then
+  `iovec` has a size of `vlen`, which is going to be the third argument.
 
 These flags can be combined, see the example below.
 
@@ -531,7 +715,7 @@ These flags can be combined, see the example below.
   - index: 1
     type: "char_buf"
     returnCopy: true
-    sizeArgIndex: 3
+    sizeFromArgIndex: 2
   - index: 2
     type: "size_t"
 ```
@@ -546,7 +730,7 @@ args:
 - index: 1
   type: "char_buf"
   returnCopy: true
-  sizeArgIndex: 3
+  sizeFromArgIndex: 2
 - index: 2
   type: "size_t"
 ```
@@ -563,7 +747,7 @@ args:
 - index: 1
   type: "char_buf"
   maxData: true
-  sizeArgIndex: 3
+  sizeFromArgIndex: 2
 - index: 2
   type: "size_t"
 ```
@@ -688,6 +872,102 @@ It is also possible to resolve arrays (`int arr[100]`) and dynamic arrays
   type: uint32
 ```
 
+#### Initial BTF type
+
+By default, Tetragon starts `resolve` from the BTF type of the hook argument.
+For kprobes, tracepoints, and LSM hooks, this type comes from the kernel BTF
+prototype. For uprobes and USDT probes, it comes from the BTF file configured
+with `btfPath`.
+
+Use `btfType` when the hook argument type is too generic, or when you need to
+cast the argument to a more specific structure before resolving fields. The
+`btfType` value is the BTF struct name without the `struct` prefix.
+
+The following example resolves fields from the `struct sockaddr_in` view of the
+second `security_socket_connect` argument:
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "socket-connect-address"
+spec:
+  kprobes:
+  - call: "security_socket_connect"
+    syscall: false
+    args:
+    - index: 1
+      type: "uint16"
+      label: "sockaddr_in.sin_port"
+      btfType: "sockaddr_in"
+      resolve: "sin_port"
+    - index: 1
+      type: "uint32"
+      label: "sockaddr_in.sin_addr.s_addr"
+      btfType: "sockaddr_in"
+      resolve: "sin_addr.s_addr"
+```
+
+#### Kernel module BTF types
+
+For kprobe arguments, use `btfTypeModule` with `btfType` when the structure is
+defined by a kernel module instead of the main kernel BTF. The module name
+should be the kernel module name, without a `.ko` suffix.
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "af-alg-bind"
+spec:
+  kprobes:
+  - call: "security_socket_bind"
+    syscall: false
+    args:
+    - index: 1
+      type: "uint16"
+      label: "sockaddr_alg.salg_family"
+      btfType: "sockaddr_alg_new"
+      btfTypeModule: "af_alg"
+      resolve: "salg_family"
+    - index: 1
+      type: "string"
+      label: "sockaddr_alg.salg_name"
+      btfType: "sockaddr_alg_new"
+      btfTypeModule: "af_alg"
+      resolve: "salg_name"
+```
+
+{{< caution >}}
+When `btfTypeModule` is set, Tetragon first tries to read module BTF exposed by
+the kernel in `/sys/kernel/btf/<module>`. If that is not available, Tetragon
+fails to load the policy.
+{{< /caution >}}
+
+If `btfTypeModule` is omitted, Tetragon searches the main kernel BTF first. For
+hooks that belong to a loaded module, Tetragon also tries that hook's module BTF.
+
+#### Path syntax
+
+This section defines `resolve` paths. The grammar uses EBNF:
+`{ x }` repeats `x` zero or more times, and `|` separates alternatives.
+
+```text
+path       = first-step { "." step } ;
+first-step = step | index { index } ;
+step       = field { index } ;
+field      = identifier ;
+index      = "[" uint32 "]" ;
+```
+
+A `field` is a member name as written in the C definition of the struct or
+union reached so far. A `.` also follows pointers, like `->` in C, so
+`mm.owner.comm` reads through the pointers `mm` and `owner`. A path can start
+with an index when the argument itself points to an array, e.g. `[1]` on the
+`int *fildes` argument of `do_pipe2`.
+
+A path can have at most 10 fields and indexes.
+
 ## Data
 
 Kprobes allow definition of `data` fields and following `matchData` selector
@@ -699,7 +979,8 @@ kernel `current_task` object.
 
 ```yaml
 data:
-- type: "string"
+- index: 0
+  type: "string"
   source: "current_task"
   resolve: "comm"
 selectors:
@@ -752,7 +1033,9 @@ Specifying socket tracking tells Tetragon to store a mapping between the socket
 and the process' PID and TGID; and to use that mapping when it sees the socket in a
 `sock` argument in another hook to replace the PID and TGID of the context with the
 process that actually owns the socket. This can be done by adding a `returnArgAction`
-to the call. Available actions are `TrackSock` and `UntrackSock`.
+to the call. Use `returnArg` to include the return value in the event output;
+`returnArgAction` is only for the socket-tracking actions `TrackSock` and
+`UntrackSock`.
 See [`TrackSock`](/docs/concepts/tracing-policy/selectors/#tracksock-action) and [`UntrackSock`](/docs/concepts/tracing-policy/selectors/#untracksock-action).
 
 ```yaml
@@ -1016,4 +1299,165 @@ spec:
         operator: "InMap"
         values:
         - "list:dups"
+```
+
+## Selectors macros
+
+It's possible to define selectors macros in `TracingPolicy` specification that
+contain selectors definitions, which can be used in `kprobes`, `tracepoints`,
+`uprobes`, `usdts`, and `lsmhooks` as a part of their selectors by macro name.
+The content of the macro will be  substituted in target selectors.
+
+{{< caution >}}
+The same field cannot be present in a macro definition and in a policy selector
+that uses the macro. See more info in [macros
+limitations](/docs/concepts/tracing-policy/hooks/#macros-limitations).
+{{< /caution >}}
+
+Consider we have tracing policy, where we want to intercept kernel functions
+`call_1`, `call_2`, `call_3`, but target binary must not be located in
+directory `dir`. For that we define the following policy:
+    
+ ```yaml
+ spec:
+   kprobes:
+   - call: <call_1>
+     selectors:
+     - matchBinaries:
+       - operator: "NotPrefix"
+         values:
+         - "dir"
+   - call: <call_2>
+     selectors:
+     - matchBinaries:
+       - operator: "NotPrefix"
+         values:
+         - "dir"
+   - call: <call_3>
+     selectors:
+     - matchBinaries:
+       - operator: "NotPrefix"
+         values:
+         - "dir"
+ ```
+
+With macros, we can rewrite this policy in more convenient way:
+
+```yaml
+spec:
+  selectorsMacros:
+    dir:
+      matchBinaries:
+      - operator: "NotPrefix"
+        values:
+        - "dir"
+  kprobes:
+  - call: <call_1>
+    selectors:
+    - macros: [ dir ]
+  - call: <call_2>
+    selectors:
+    - macros: [ dir ]
+  - call: <call_3>
+    selectors:
+    - macros: [ dir ]
+```
+
+For a more realistic example, consider we want to intercept system calls `open`
+and `openat`, which have different signatures: `open` system call has
+`pathname` as a first argument, and `openat` has `pathname` as a second
+argument. We want to catch event when `pathname` ends with `passwd`, but we
+want to filter out events where binary has prefix `/opt/myapp`, because we
+consider that our application can read `passwd` file safely. Because these
+system calls signatures are different, we cannot create a list and have same
+`matchArgs` selector, because indices of `pathname` are different.
+
+With macros, the policy would look like this:
+
+```yaml
+spec:
+  selectorsMacros:
+    myappExclusion:
+      matchBinaries:
+      - operator: "NotPrefix"
+        values: "/opt/myapp"
+  kprobes:
+  - call: "sys_open"
+    args:
+    - index: 0
+      type: "string"
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: "Postfix"
+        values:
+        - "passwd"
+      macros: ["myappExclusion"]
+  - call: "sys_openat"
+    args:
+    - index: 1
+      type: "string"
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: "Postfix"
+        values:
+        - "passwd"
+      macros: ["myappExclusion"]
+```
+
+### Limitations {#macros-limitations}
+
+Having a same field in a hook selector and in a macro definition, or using
+different macros with same fields defined will result in an error.
+
+The following policy will be considered as **incorrect**, because there is
+`matchArgs` field in both macro and policy selector:
+```yaml
+spec:
+  selectorsMacros:
+    argMacro:
+      matchArgs:
+        - index: 0
+          operator: "NotEqual"
+          values:
+            - <value-1>
+  kprobes:
+  - call: <call>
+    args:
+      - index: 0
+        type: int
+    selectors:
+    - macros: [ argMacro ]
+      matchArgs:
+        - index: 0
+          operator: "NotEqual"
+          values:
+            - <value-1>
+```
+
+The following policy will be considered as **incorrect**, because different
+macros contain `matchArgs` field and used in same selector:
+```yaml
+spec:
+  selectorsMacros:
+    argMacro1:
+      matchArgs:
+        - index: 0
+          operator: "NotEqual"
+          values:
+            - <value-1>
+    argMacro2:
+      matchArgs:
+        - index: 0
+          operator: "NotEqual"
+          values:
+            - <value-2>
+  kprobes:
+  - call: <call>
+    args:
+      - index: 0
+        type: int
+    selectors:
+    - macros: [ argMacro1, argMacro2 ]
 ```

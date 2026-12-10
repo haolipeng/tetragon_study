@@ -14,12 +14,11 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc"
 
-	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/cmd/tetra/common"
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/defaults"
+	"github.com/cilium/tetragon/pkg/dump"
 	"github.com/cilium/tetragon/pkg/errmetrics"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
@@ -46,7 +45,7 @@ func NewDumpCommand() *cobra.Command {
 	ret.AddCommand(
 		execveMapCmd(),
 		policyfilterCmd(),
-		dumpProcessCache(),
+		processCacheCmd(),
 		bpfErrMetricsCmd(),
 	)
 
@@ -59,8 +58,8 @@ func execveMapCmd() *cobra.Command {
 		Use:   "execve",
 		Short: "dump execve map",
 		Args:  cobra.ExactArgs(0),
-		Run: func(_ *cobra.Command, _ []string) {
-			dumpExecveMap(mapFname)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return dumpExecveMap(cmd, mapFname)
 		},
 	}
 
@@ -71,15 +70,14 @@ func execveMapCmd() *cobra.Command {
 }
 
 func policyfilterCmd() *cobra.Command {
-
 	mapFname := filepath.Join(defaults.DefaultMapRoot, defaults.DefaultMapPrefix, policyfilter.MapName)
 
 	ret := &cobra.Command{
 		Use:   "policyfilter",
 		Short: "dump policyfilter state",
 		Args:  cobra.ExactArgs(0),
-		Run: func(_ *cobra.Command, _ []string) {
-			PolicyfilterState(mapFname)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return PolicyfilterState(cmd, mapFname)
 		},
 	}
 
@@ -89,13 +87,14 @@ func policyfilterCmd() *cobra.Command {
 	return ret
 }
 
-func dumpExecveMap(fname string) {
+func dumpExecveMap(cmd *cobra.Command, fname string) error {
 	m, err := ebpf.LoadPinnedMap(fname, &ebpf.LoadPinOptions{
 		ReadOnly: true,
 	})
 	if err != nil {
-		logger.Fatal(logger.GetLogger(), "failed to open execve map", logfields.Error, err)
+		return fmt.Errorf("failed to open execve map: %w", err)
 	}
+	defer m.Close()
 
 	data := make(map[execvemap.ExecveKey]execvemap.ExecveValue)
 	iter := m.Iterate()
@@ -107,23 +106,23 @@ func dumpExecveMap(fname string) {
 	}
 
 	if err := iter.Err(); err != nil {
-		logger.Fatal(logger.GetLogger(), "error iterating execve map", logfields.Error, err)
+		return fmt.Errorf("error iterating execve map: %w", err)
 	}
 
 	if len(data) == 0 {
-		fmt.Printf("(empty)")
-		return
+		cmd.Print("(empty)")
+		return nil
 	}
 
 	for k, v := range data {
-		fmt.Printf("%d %+v\n", k, v)
+		cmd.Printf("%d %+v\n", k, v)
 	}
+	return nil
 }
 
-func dumpProcessCache() *cobra.Command {
+func processCacheCmd() *cobra.Command {
 	skipZeroRefcnt := false
 	excludeExecveMapProcesses := false
-	var maxCallRecvMsgSize int
 
 	ret := &cobra.Command{
 		Use: "processcache",
@@ -137,25 +136,12 @@ func dumpProcessCache() *cobra.Command {
 				return fmt.Errorf("failed to create a gRPC client: %w", err)
 			}
 
-			req := tetragon.GetDebugRequest{
-				Flag: tetragon.ConfigFlag_CONFIG_FLAG_DUMP_PROCESS_CACHE,
-				Arg: &tetragon.GetDebugRequest_Dump{
-					Dump: &tetragon.DumpProcessCacheReqArgs{
-						SkipZeroRefcnt:            skipZeroRefcnt,
-						ExcludeExecveMapProcesses: excludeExecveMapProcesses,
-					},
-				},
-			}
-			res, err := c.Client.GetDebug(c.Ctx, &req, grpc.MaxCallRecvMsgSize(maxCallRecvMsgSize))
+			processes, err := dump.GetProcessCacheForDump(c.Ctx, c.Client, common.MaxRecvMsgSize, skipZeroRefcnt, excludeExecveMapProcesses)
 			if err != nil {
-				return fmt.Errorf("failed to get process dump debug info: %w", err)
+				return fmt.Errorf("process cache dump failed: %w", err)
 			}
 
-			if res.Flag != tetragon.ConfigFlag_CONFIG_FLAG_DUMP_PROCESS_CACHE {
-				return fmt.Errorf("unexpected response flag: %s", res.Flag)
-			}
-
-			for _, p := range res.GetProcesses().Processes {
+			for _, p := range processes {
 				if s, err := p.MarshalJSON(); err == nil {
 					cmd.Println(string(s))
 				} else {
@@ -170,29 +156,26 @@ func dumpProcessCache() *cobra.Command {
 	flags := ret.Flags()
 	flags.BoolVar(&skipZeroRefcnt, "skip-zero-refcnt", skipZeroRefcnt, "skip entries with zero refcnt")
 	flags.BoolVar(&excludeExecveMapProcesses, "exclude-execve-map-processes", excludeExecveMapProcesses, "exclude processes that also exist in the execve_map")
-	flags.IntVar(&maxCallRecvMsgSize, "max-recv-size", 4194304, "The maximum message size in bytes the client can receive. Default is gRPC 4MB default.")
 
 	return ret
 }
 
-func PolicyfilterState(fname string) {
+func PolicyfilterState(cmd *cobra.Command, fname string) error {
 	m, err := policyfilter.OpenMap(fname)
 	if err != nil {
-		logger.Fatal(logger.GetLogger(), "failed to open policyfilter map", logfields.Error, err)
-		return
+		return fmt.Errorf("failed to open policyfilter map: %w", err)
 	}
 	defer m.Close()
 
 	data, err := m.Dump()
 	if err != nil {
-		logger.Fatal(logger.GetLogger(), "failed to dump policyfilter map", logfields.Error, err)
-		return
+		return fmt.Errorf("failed to dump policyfilter map: %w", err)
 	}
 
-	fmt.Println("--- PolicyID to CgroupIDs mapping ---")
+	cmd.Println("--- PolicyID to CgroupIDs mapping ---")
 
 	if len(data.Policy) == 0 {
-		fmt.Printf("(empty)\n")
+		cmd.Println("(empty)")
 	}
 
 	for polId, cgIDs := range data.Policy {
@@ -200,14 +183,14 @@ func PolicyfilterState(fname string) {
 		for id := range cgIDs {
 			ids = append(ids, strconv.FormatUint(uint64(id), 10))
 		}
-		fmt.Printf("%d: %s\n", polId, strings.Join(ids, ","))
+		cmd.Printf("%d: %s\n", polId, strings.Join(ids, ","))
 	}
 
 	if data.Cgroup != nil {
-		fmt.Println("--- CgroupID to PolicyIDs mapping ---")
+		cmd.Println("--- CgroupID to PolicyIDs mapping ---")
 
 		if len(data.Cgroup) == 0 {
-			fmt.Printf("(empty)\n")
+			cmd.Println("(empty)")
 		}
 
 		for cgIDs, polIds := range data.Cgroup {
@@ -215,33 +198,9 @@ func PolicyfilterState(fname string) {
 			for id := range polIds {
 				ids = append(ids, strconv.FormatUint(uint64(id), 10))
 			}
-			fmt.Printf("%d: %s\n", cgIDs, strings.Join(ids, ","))
+			cmd.Printf("%d: %s\n", cgIDs, strings.Join(ids, ","))
 		}
 	}
-}
-
-func NamespaceState(fname string) error {
-	m, err := ebpf.LoadPinnedMap(fname, &ebpf.LoadPinOptions{
-		ReadOnly: true,
-	})
-	if err != nil {
-		logger.GetLogger().Warn("Could not open process tree map", "file", fname, logfields.Error, err)
-		return err
-	}
-
-	defer m.Close()
-
-	var (
-		key uint64
-		val uint64
-	)
-
-	fmt.Printf("cgroupId: stableId\n")
-	iter := m.Iterate()
-	for iter.Next(&key, &val) {
-		fmt.Printf("%d: %d\n", key, val)
-	}
-
 	return nil
 }
 

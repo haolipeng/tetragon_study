@@ -10,6 +10,9 @@
 #include "skb.h"
 #include "sock.h"
 #include "sockaddr.h"
+#if defined(__V511_BPF_PROG)
+#include "sockaddr_un.h"
+#endif
 #include "socket.h"
 #include "net_device.h"
 #include "../bpf_process_event.h"
@@ -29,6 +32,9 @@
 #include "process/heap.h"
 #include "../bpf_mbset.h"
 #include "bpf_ktime.h"
+#include "config.h"
+#include "../cel_expr.h"
+#include "process/event_config.h"
 
 /* Type IDs form API with user space generickprobe.go */
 enum {
@@ -94,6 +100,8 @@ enum {
 
 	bpf_prog_type = 43,
 
+	sockaddr_un_type = 44,
+
 	nop_s64_ty = -10,
 	nop_u64_ty = -11,
 	nop_u32_ty = -12,
@@ -109,12 +117,12 @@ enum {
 
 enum {
 	ACTION_POST = 0,
-	ACTION_FOLLOWFD = 1,
+	// ACTION_FOLLOWFD = 1, deprecated
 	/* Actual SIGKILL value, but we dont want to pull headers in */
 	ACTION_SIGKILL = 2,
-	ACTION_UNFOLLOWFD = 3,
+	// ACTION_UNFOLLOWFD = 3, deprecated
 	ACTION_OVERRIDE = 4,
-	ACTION_COPYFD = 5,
+	// ACTION_COPYFD = 5, deprecated
 	ACTION_GETURL = 6,
 	ACTION_DNSLOOKUP = 7,
 	ACTION_NOPOST = 8,
@@ -124,6 +132,13 @@ enum {
 	ACTION_NOTIFY_ENFORCER = 12,
 	ACTION_CLEANUP_ENFORCER_NOTIFICATION = 13,
 	ACTION_SET = 14,
+	ACTION_UPDATE_STATE = 15,
+};
+
+// Mirrored by StateOp* in pkg/selectors/kernel.go
+enum {
+	STATE_OP_SET = 0,
+	STATE_OP_DELETE = 1,
 };
 
 enum {
@@ -140,7 +155,13 @@ enum {
 	TAIL_CALL_PATH = 6,
 	TAIL_CALL_PROCESS_2 = 7,
 	TAIL_CALL_ARGS_2 = 8,
+	TAIL_CALL_FILTER_2 = 9,
 };
+
+/* Process filter stages, see filter_run_stage_1/2(). */
+#define GENERIC_FILTER_STAGE_1	 (1 << 0) /* workloads, binaries, parent binaries, cmd args */
+#define GENERIC_FILTER_STAGE_2	 (1 << 1) /* pids, namespaces, capabilities, namespace changes */
+#define GENERIC_FILTER_STAGE_ALL (GENERIC_FILTER_STAGE_1 | GENERIC_FILTER_STAGE_2)
 
 struct selector_action {
 	__u32 actionlen;
@@ -160,73 +181,20 @@ struct selector_arg_filters {
 	__u32 argoff[5];
 } __attribute__((packed));
 
-struct config_btf_arg {
-	__u32 offset;
-	__u16 is_pointer;
-	__u16 is_initialized;
+#ifdef __LARGE_BPF_PROG
+struct selector_state_filter {
+	// state_id is a number representing the user-defined state name
+	__u32 state_id;
+	__u32 op;
+	__u64 value;
 } __attribute__((packed));
+#endif
 
-#define USDT_ARG_TYPE_NONE	0
-#define USDT_ARG_TYPE_CONST	1
-#define USDT_ARG_TYPE_REG	2
-#define USDT_ARG_TYPE_REG_DEREF 3
-#define USDT_ARG_TYPE_SIB	4
+#define MAX_ARGS_SIZE	     80
+#define MAX_ARGS_ENTRIES     8
+#define MAX_MATCH_VALUES     4
+#define MAX_SUBSTRING_VALUES 100
 
-struct config_usdt_arg {
-	__u64 val_off;
-	__u32 reg_off;
-	__u32 reg_idx_off;
-	__u8 shift;
-	__u8 type;
-	__u8 sig;
-	__u8 scale;
-	__u32 pad1;
-} __attribute__((packed));
-
-struct config_reg_arg {
-	__u16 offset;
-	__u8 size;
-	__u8 pad;
-} __attribute__((packed));
-
-struct extract_arg_data {
-	struct config_btf_arg *btf_config;
-	unsigned long *arg;
-};
-
-#define MAX_BTF_ARG_DEPTH	  10
-#define EVENT_CONFIG_MAX_ARG	  5
-#define EVENT_CONFIG_MAX_USDT_ARG 8
-#define EVENT_CONFIG_MAX_REG_ARG  8
-
-struct event_config {
-	__u32 func_id;
-	__s32 arg[EVENT_CONFIG_MAX_ARG];
-	__u32 arm[EVENT_CONFIG_MAX_ARG];
-	__u32 off[EVENT_CONFIG_MAX_ARG];
-	__s32 idx[EVENT_CONFIG_MAX_ARG];
-	__u32 syscall;
-	__s32 argreturncopy;
-	__s32 argreturn;
-	/* arg return action specifies to act on the return value; currently
-	 * supported actions include: TrackSock and UntrackSock.
-	 */
-	__u32 argreturnaction;
-	/* policy id identifies the policy of this generic hook and is used to
-	 * apply policies only on certain processes. A value of 0 indicates
-	 * that the hook always applies and no check will be performed.
-	 */
-	__u32 policy_id;
-	__u32 flags;
-	__u32 pad;
-	struct config_btf_arg btf_arg[EVENT_CONFIG_MAX_ARG][MAX_BTF_ARG_DEPTH];
-	struct config_usdt_arg usdt_arg[EVENT_CONFIG_MAX_USDT_ARG];
-	struct config_reg_arg reg_arg[EVENT_CONFIG_MAX_REG_ARG];
-} __attribute__((packed));
-
-#define MAX_ARGS_SIZE	 80
-#define MAX_ARGS_ENTRIES 8
-#define MAX_MATCH_VALUES 4
 /* String parsing consumes instructions so this adds an additional
  * knob to tune how many instructions we should spend parsing
  * strings.
@@ -272,10 +240,6 @@ FUNC_INLINE __u32 get_index(void *ctx)
 #define get_index(ctx) 0
 #endif
 
-// We do one tail-call per selector, we can have up to 5 selectors.
-#define MAX_SELECTORS	   5
-#define MAX_SELECTORS_MASK 7
-
 FUNC_INLINE long
 filter_32ty_map(struct selector_arg_filter *filter, char *args);
 
@@ -288,9 +252,12 @@ FUNC_INLINE int return_error(int *s, int err)
 FUNC_INLINE char *
 args_off(struct msg_generic_kprobe *e, unsigned long off)
 {
+	char *args = e->args;
+
 	asm volatile("%[off] &= 0x3fff;\n"
-		     : [off] "+r"(off));
-	return e->args + off;
+		     "%[args] += %[off];\n"
+		     : [args] "+r"(args), [off] "+r"(off));
+	return args;
 }
 
 /* Error writer for use when pointer *s is lost to stack and can not
@@ -428,8 +395,8 @@ FUNC_INLINE long copy_strings(char *args, char *arg, int max_size)
 	// So add one to the length to allow for it. This should
 	// result in us honouring our max_size correctly.
 	size = probe_read_str(&args[4], max_size + 1, arg);
-	if (size <= 1)
-		return invalid_ty;
+	if (size < 0)
+		return size;
 	// Remove the nul character from end.
 	size--;
 	*s = size;
@@ -473,6 +440,18 @@ FUNC_INLINE long copy_sockaddr(char *args, unsigned long arg)
 
 	return sizeof(struct sockaddr_in_type);
 }
+
+#if defined(__V511_BPF_PROG)
+FUNC_INLINE long copy_sockaddr_un(char *args, unsigned long arg)
+{
+	struct sockaddr_un_type *sockaddr_un_event = (struct sockaddr_un_type *)args;
+	struct sockaddr *address = (struct sockaddr *)arg;
+
+	set_event_from_sockaddr_un(sockaddr_un_event, address);
+
+	return sizeof(struct sockaddr_un_type);
+}
+#endif
 
 FUNC_INLINE long copy_socket(char *args, unsigned long arg)
 {
@@ -543,6 +522,14 @@ FUNC_INLINE long copy_load_module(char *args, unsigned long arg)
 	const struct load_info *mod = (struct load_info *)arg;
 	struct tg_kernel_module *info = (struct tg_kernel_module *)args;
 
+	/*
+	 * Make sure we don't crash on kernel without module support,
+	 * 'struct load_info' is internal modules struct available only
+	 * if there's module support compiled in.
+	 */
+	if (!bpf_core_type_exists(struct load_info))
+		return 0;
+
 	memset(info, 0, sizeof(struct tg_kernel_module));
 
 	if (BPF_CORE_READ_INTO(&name, mod, name) != 0)
@@ -580,12 +567,12 @@ FUNC_INLINE long copy_kernel_module(char *args, unsigned long arg)
 	return sizeof(struct tg_kernel_module);
 }
 
-#define ARGM_INDEX_MASK	     0xf
-#define ARGM_RETURN_COPY     BIT(4)
-#define ARGM_MAX_DATA	     BIT(5)
-#define ARGM_CURRENT_TASK    BIT(6)
-#define ARGM_PT_REGS	     BIT(7)
-#define ARGM_PT_REGS_PRELOAD BIT(8)
+#define ARGM_INDEX_MASK	  0xf
+#define ARGM_RETURN_COPY  BIT(4)
+#define ARGM_MAX_DATA	  BIT(5)
+#define ARGM_CURRENT_TASK BIT(6)
+#define ARGM_PT_REGS	  BIT(7)
+#define ARGM_PRELOAD	  BIT(8)
 
 FUNC_INLINE bool has_return_copy(unsigned long argm)
 {
@@ -599,19 +586,21 @@ FUNC_INLINE bool has_max_data(unsigned long argm)
 
 FUNC_INLINE unsigned long get_arg_meta(int meta, struct msg_generic_kprobe *e)
 {
-	switch (meta & ARGM_INDEX_MASK) {
-	case 1:
-		return e->a0;
-	case 2:
-		return e->a1;
-	case 3:
-		return e->a2;
-	case 4:
-		return e->a3;
-	case 5:
-		return e->a4;
-	}
-	return 0;
+	int idx = meta & ARGM_INDEX_MASK;
+
+	if (idx < 1 || idx > MAX_POSSIBLE_ARGS)
+		return 0;
+
+	/* Mask after the decrement so the bound holds unconditionally:
+	 * clang > 20 copies the index before its own range check, and
+	 * pre-5.7 verifiers do not propagate the narrowed range to the
+	 * copy.
+	 */
+	idx -= 1;
+	asm volatile("%[idx] &= %[mask];\n"
+		     : [idx] "+r"(idx)
+		     : [mask] "i"(MAX_POSSIBLE_ARGS_MASK));
+	return (&e->a0)[idx];
 }
 
 FUNC_INLINE u16 string_padded_len(u16 len)
@@ -619,7 +608,7 @@ FUNC_INLINE u16 string_padded_len(u16 len)
 	u16 padded_len = len;
 
 	if (len < STRING_MAPS_SIZE_5) {
-		if (len % STRING_MAPS_KEY_INC_SIZE != 0)
+		if (!len || len % STRING_MAPS_KEY_INC_SIZE != 0)
 			padded_len = ((len / STRING_MAPS_KEY_INC_SIZE) + 1) * STRING_MAPS_KEY_INC_SIZE;
 		return padded_len;
 	}
@@ -717,14 +706,14 @@ filter_char_buf_equal(struct selector_arg_filter *filter, char *arg_str, uint or
 
 #ifdef __LARGE_BPF_PROG
 #ifdef __V511_BPF_PROG
-	if (orig_len > STRING_MAPS_SIZE_10 - 2 || !orig_len)
+	if (orig_len > STRING_MAPS_SIZE_10 - 2)
 		return 0;
 #else
-	if (orig_len > STRING_MAPS_SIZE_7 - 2 || !orig_len)
+	if (orig_len > STRING_MAPS_SIZE_7 - 2)
 		return 0;
 #endif
 #else
-	if (orig_len > STRING_MAPS_SIZE_5 - 1 || !orig_len)
+	if (orig_len > STRING_MAPS_SIZE_5 - 1)
 		return 0;
 #endif
 
@@ -739,13 +728,13 @@ filter_char_buf_equal(struct selector_arg_filter *filter, char *arg_str, uint or
 	if (map_idx == 0xffffffff)
 		return 0;
 
-	heap = (char *)map_lookup_elem(&string_maps_heap, &zero);
+	heap = (char *)string_maps_heap_get();
 	zero_heap = (char *)map_lookup_elem(&heap_ro_zero, &zero);
 	if (!heap || !zero_heap)
 		return 0;
 
-		// Copy string to heap, preceded by length -
-		// u8 for first 6 maps; u16 for latter maps
+	// Copy string to heap, preceded by length -
+	// u8 for first 6 maps; u16 for latter maps
 #ifdef __LARGE_BPF_PROG
 	if (index <= 5)
 		heap[0] = len;
@@ -760,9 +749,9 @@ filter_char_buf_equal(struct selector_arg_filter *filter, char *arg_str, uint or
 		     : "i"(STRING_MAPS_HEAP_MASK));
 #ifdef __LARGE_BPF_PROG
 	if (index <= 5)
-		probe_read(&heap[1], len, arg_str);
+		with_errmetrics(probe_read, &heap[1], len, arg_str);
 	else
-		probe_read(&heap[2], len, arg_str);
+		with_errmetrics(probe_read, &heap[2], len, arg_str);
 #else
 	probe_read(&heap[1], len, arg_str);
 #endif
@@ -774,9 +763,9 @@ filter_char_buf_equal(struct selector_arg_filter *filter, char *arg_str, uint or
 			     : "i"(STRING_MAPS_HEAP_MASK));
 #ifdef __LARGE_BPF_PROG
 		if (index <= 5)
-			probe_read(heap + len + 1, (padded_len - len) & STRING_MAPS_COPY_MASK, zero_heap);
+			with_errmetrics(probe_read, heap + len + 1, (padded_len - len) & STRING_MAPS_COPY_MASK, zero_heap);
 		else
-			probe_read(heap + len + 2, (padded_len - len) & STRING_MAPS_COPY_MASK, zero_heap);
+			with_errmetrics(probe_read, heap + len + 2, (padded_len - len) & STRING_MAPS_COPY_MASK, zero_heap);
 #else
 		probe_read(heap + len + 1, (padded_len - len) & STRING_MAPS_COPY_MASK, zero_heap);
 #endif
@@ -798,7 +787,6 @@ filter_char_buf_prefix(struct selector_arg_filter *filter, char *arg_str, uint a
 	void *addrmap;
 	__u32 map_idx = *(__u32 *)&filter->value;
 	struct string_prefix_lpm_trie *arg;
-	int zero = 0;
 
 	addrmap = map_lookup_elem(&string_prefix_maps, &map_idx);
 	if (!addrmap || !arg_len)
@@ -809,7 +797,7 @@ filter_char_buf_prefix(struct selector_arg_filter *filter, char *arg_str, uint a
 	if (arg_len >= STRING_PREFIX_MAX_LENGTH)
 		arg_len = STRING_PREFIX_MAX_LENGTH - 1;
 
-	arg = (struct string_prefix_lpm_trie *)map_lookup_elem(&string_prefix_maps_heap, &zero);
+	arg = (struct string_prefix_lpm_trie *)string_prefix_maps_heap_get();
 	if (!arg)
 		return 0;
 
@@ -820,21 +808,26 @@ filter_char_buf_prefix(struct selector_arg_filter *filter, char *arg_str, uint a
 		     : [arg_len] "+r"(arg_len)
 		     : [mask] "i"(STRING_PREFIX_MAX_LENGTH - 1));
 
-	probe_read(arg->data, arg_len & (STRING_PREFIX_MAX_LENGTH - 1), arg_str);
+	with_errmetrics(probe_read, arg->data, arg_len & (STRING_PREFIX_MAX_LENGTH - 1), arg_str);
 
 	__u8 *pass = map_lookup_elem(addrmap, arg);
 
 	return !!pass;
 }
 
-FUNC_INLINE void __copy_reverse(__u8 *dest, uint len, __u8 *src, uint offset, uint mask)
+struct copy_reverse_data {
+	__u8 *dest;
+	__u8 *src;
+	uint len;
+	uint offset;
+	uint mask;
+};
+
+FUNC_INLINE int do_copy_reverse(uint i, struct copy_reverse_data *data)
 {
-	uint i;
+	uint len = data->len, offset = data->offset, mask = data->mask;
 
 	len &= STRING_POSTFIX_MAX_MASK;
-#ifndef __LARGE_BPF_PROG
-#pragma unroll
-#endif
 	// Maximum we can go to is one less than the absolute maximum.
 	// This is to allow the masking and indexing to work correctly.
 	// (Appreciate this is a bit ugly.)
@@ -845,10 +838,35 @@ FUNC_INLINE void __copy_reverse(__u8 *dest, uint len, __u8 *src, uint offset, ui
 	// reverse copy the string as if it was 127 chars long.
 	// Alternative (prettier) fixes resulted in a confused verifier
 	// unfortunately.
-	for (i = 0; i < (STRING_POSTFIX_MAX_MATCH_LENGTH - 1); i++) {
-		dest[i & STRING_POSTFIX_MAX_MASK] = src[(len + offset - 1 - i) & mask];
-		if (len + offset == (i + 1))
-			return;
+	data->dest[i & STRING_POSTFIX_MAX_MASK] = data->src[(len + offset - 1 - i) & mask];
+	return len + offset == (i + 1) ? 1 : 0;
+}
+
+FUNC_INLINE void __copy_reverse(__u8 *dest, uint len, __u8 *src, uint offset, uint mask)
+{
+	struct copy_reverse_data data = {
+		.dest = dest,
+		.src = src,
+		.len = len,
+		.offset = offset,
+		.mask = mask,
+	};
+	uint i;
+
+	if (CONFIG(ITER_NUM)) {
+		bpf_for(i, 0, STRING_POSTFIX_MAX_MATCH_LENGTH - 1)
+		{
+			if (do_copy_reverse(i, &data))
+				return;
+		}
+	} else {
+#ifndef __LARGE_BPF_PROG
+#pragma unroll
+#endif
+		for (i = 0; i < (STRING_POSTFIX_MAX_MATCH_LENGTH - 1); i++) {
+			if (do_copy_reverse(i, &data))
+				return;
+		}
 	}
 }
 
@@ -872,7 +890,6 @@ filter_char_buf_postfix(struct selector_arg_filter *filter, char *arg_str, uint 
 	__u32 map_idx = *(__u32 *)&filter->value;
 	struct string_postfix_lpm_trie *arg;
 	uint orig_len = arg_len;
-	int zero = 0;
 
 	addrmap = map_lookup_elem(&string_postfix_maps, &map_idx);
 	if (!addrmap || !arg_len)
@@ -881,7 +898,7 @@ filter_char_buf_postfix(struct selector_arg_filter *filter, char *arg_str, uint 
 	if (arg_len >= STRING_POSTFIX_MAX_MATCH_LENGTH)
 		arg_len = STRING_POSTFIX_MAX_MATCH_LENGTH - 1;
 
-	arg = (struct string_postfix_lpm_trie *)map_lookup_elem(&string_postfix_maps_heap, &zero);
+	arg = (struct string_postfix_lpm_trie *)string_postfix_maps_heap_get();
 	if (!arg)
 		return 0;
 
@@ -893,20 +910,124 @@ filter_char_buf_postfix(struct selector_arg_filter *filter, char *arg_str, uint 
 	return !!pass;
 }
 
+#ifdef __LARGE_BPF_PROG
+struct filter_char_substring_data {
+	struct selector_arg_filter *filter;
+	char *arg_str;
+	uint arg_len;
+	bool igncase;
+	bool match;
+};
+
+FUNC_INLINE long
+do_filter_char_substring(__u32 i, struct filter_char_substring_data *data, bool igncase)
+{
+	__u32 id = ((__u32 *)&data->filter->value)[i];
+	char *sub_str;
+	int idx;
+
+	sub_str = map_lookup_elem(&substring_map, &id);
+	if (!sub_str)
+		return 0;
+
+	if (igncase) {
+		if (!bpf_ksym_exists(bpf_strncasestr))
+			return 0;
+		idx = bpf_strncasestr(data->arg_str, sub_str, data->arg_len);
+	} else {
+		if (!bpf_ksym_exists(bpf_strnstr))
+			return 0;
+		idx = bpf_strnstr(data->arg_str, sub_str, data->arg_len);
+	}
+
+	return idx >= 0 ? 1 : 0;
+}
+
+#ifdef __V61_BPF_PROG
+FUNC_LOCAL long
+do_filter_char_substring_loop(__u32 i, struct filter_char_substring_data *data)
+{
+	/*
+	 * The verifier does not preserve the bpf_loop callback index bound when
+	 * it is used for pointer arithmetic. Force a verifier-visible upper bound
+	 * before indexing filter->value. bpf_loop itself only supplies 0..99.
+	 */
+	asm volatile("%[i] &= 0x7f;\n" : [i] "+r"(i));
+	if (i >= MAX_SUBSTRING_VALUES)
+		return 1;
+
+	/* Match the original loop's post-iteration vallen check. */
+	if (i && i * sizeof(__u32) + 8 >= data->filter->vallen)
+		return 1;
+
+	if (do_filter_char_substring(i, data, data->igncase)) {
+		data->match = true;
+		return 1;
+	}
+	return 0;
+}
+#endif
+
+FUNC_LOCAL long
+filter_char_substring(struct selector_arg_filter *filter, char *arg_str, uint arg_len, bool igncase)
+{
+	struct filter_char_substring_data data = {
+		.filter = filter,
+		.arg_str = arg_str,
+		.arg_len = arg_len,
+		.igncase = igncase,
+	};
+
+#ifdef __V61_BPF_PROG
+	loop(MAX_SUBSTRING_VALUES, do_filter_char_substring_loop, &data, 0);
+	return data.match;
+#else
+	int i, j = 0;
+
+	if (CONFIG(ITER_NUM)) {
+		bpf_for(i, 0, MAX_SUBSTRING_VALUES)
+		{
+			if (do_filter_char_substring(i, &data, igncase))
+				return 1;
+			j += 4;
+			if (j + 8 >= data.filter->vallen)
+				break;
+		}
+	} else {
+		for (i = 0; i < MAX_SUBSTRING_VALUES; i++) {
+			if (do_filter_char_substring(i, &data, igncase))
+				return 1;
+			j += 4;
+			if (j + 8 >= data.filter->vallen)
+				break;
+		}
+	}
+	return 0;
+#endif
+}
+#endif /* __LARGE_BPF_PROG */
+
 FUNC_INLINE bool is_not_operator(__u32 op)
 {
-	return (op == op_filter_neq || op == op_filter_str_notprefix || op == op_filter_str_notpostfix || op == op_filter_notin);
+	return (op == op_filter_neq || op == op_filter_str_notprefix || op == op_filter_str_notpostfix || op == op_filter_notin || op == op_filter_not_file_type);
 }
 
 FUNC_LOCAL long
-filter_char_buf(struct selector_arg_filter *filter, char *args, int value_off)
+filter_char_buf_value(struct selector_arg_filter *filter, char *arg_str, uint len)
 {
 	long match = 0;
-	// Arg length is 4 bytes before the value data
-	uint len = *(uint *)&args[value_off - 4];
-	char *arg_str = &args[value_off];
 
 	switch (filter->op) {
+#ifdef __LARGE_BPF_PROG
+	case op_substring_igncase:
+		if (bpf_ksym_exists(bpf_strncasestr))
+			match = filter_char_substring(filter, arg_str, len, true);
+		break;
+	case op_substring:
+		if (bpf_ksym_exists(bpf_strnstr))
+			match = filter_char_substring(filter, arg_str, len, false);
+		break;
+#endif
 	case op_filter_eq:
 	case op_filter_neq:
 		match = filter_char_buf_equal(filter, arg_str, len);
@@ -924,10 +1045,74 @@ filter_char_buf(struct selector_arg_filter *filter, char *args, int value_off)
 	return is_not_operator(filter->op) ? !match : match;
 }
 
+FUNC_LOCAL long
+filter_char_buf(struct selector_arg_filter *filter, char *args, int value_off)
+{
+	// Arg length is 4 bytes before the value data.
+	uint len = *(uint *)&args[value_off - 4];
+
+	return filter_char_buf_value(filter, &args[value_off], len);
+}
+
+// This struct captures the layout documented in store_path().
 struct string_buf {
 	__u32 len;
 	char buf[];
 };
+
+FUNC_LOCAL long
+filter_file_type(struct selector_arg_filter *filter, struct string_buf *args)
+{
+	// see store_path() for memory layout
+	// mode is at the end, so we can access it using the length of the string
+	// plus the size of the flags.
+	__u16 mode = 0;
+	int j = 0;
+
+	if (args->len > MAX_STRING)
+		return 0;
+
+	__u32 mode_off = args->len;
+	char *mode_ptr = (char *)args;
+
+	/* Mask and add in one asm block so nothing can be scheduled between
+	 * them: clang > 20 otherwise spills the masked value and reloads it,
+	 * and pre-5.7 verifiers lose the range across the spill. The constant
+	 * part of the offset stays out of the mask so it cannot wrap it.
+	 */
+	asm volatile("%[mode_off] &= 0xfff;\n"
+		     "%[mode_ptr] += %[mode_off];\n"
+		     : [mode_off] "+r"(mode_off),
+		       [mode_ptr] "+r"(mode_ptr));
+
+	// Offset from args: args->len (path) + 4 (len field) + 4 (flags)
+	memcpy(&mode, mode_ptr + sizeof(args->len) + sizeof(__u32), sizeof(mode));
+
+	/* filter->value contains the target file type constants (e.g. S_IFREG,
+	 * S_IFIFO) written by the userspace agent from the fileTypeTable.
+	 * We compare each against the file type extracted from the inode mode.
+	 */
+	__u32 *v = (__u32 *)&filter->value;
+#pragma unroll
+	for (int i = 0; i < MAX_MATCH_VALUES; i++) {
+		if (v[i] == 0)
+			break;
+
+		/* 0170000 is S_IFMT (from POSIX stat.h): the bitmask for the
+		 * file type field in the inode st_mode. Masking with S_IFMT
+		 * extracts just the file type bits (e.g. regular, directory,
+		 * pipe, socket) and compares against the filter value.
+		 */
+		if ((mode & 0170000) == v[i])
+			return 1;
+
+		j += sizeof(*v);
+		if (j + 8 /* vallen+type */ >= filter->vallen)
+			break;
+	}
+
+	return 0;
+}
 
 /* filter_file_buf: runs a comparison between the file path in args against the
  * filter file path. For 'equal' and 'prefix' operators we compare the file path
@@ -939,13 +1124,25 @@ filter_file_buf(struct selector_arg_filter *filter, struct string_buf *args)
 {
 	long match = 0;
 
-	/* There are cases where file pointer may not contain a path.
-	 * An example is using an unnamed pipe. This is not a match.
+	/* There are cases where file pointer may not contain a path (e.g., unnamed
+	 * pipes or sockets). If we are doing a path-based comparison (equal,
+	 * prefix, postfix), these cases are not a match. For FileType/NotFileType
+	 * operators, we proceed as the mode bits are still available.
 	 */
-	if (args->len == 0)
+	if (args->len == 0 && filter->op != op_filter_file_type && filter->op != op_filter_not_file_type)
 		return 0;
 
 	switch (filter->op) {
+#ifdef __LARGE_BPF_PROG
+	case op_substring_igncase:
+		if (bpf_ksym_exists(bpf_strncasestr))
+			match = filter_char_substring(filter, args->buf, args->len, true);
+		break;
+	case op_substring:
+		if (bpf_ksym_exists(bpf_strnstr))
+			match = filter_char_substring(filter, args->buf, args->len, false);
+		break;
+#endif
 	case op_filter_eq:
 	case op_filter_neq:
 		match = filter_char_buf_equal(filter, args->buf, args->len);
@@ -957,6 +1154,10 @@ filter_file_buf(struct selector_arg_filter *filter, struct string_buf *args)
 	case op_filter_str_postfix:
 	case op_filter_str_notpostfix:
 		match = filter_char_buf_postfix(filter, args->buf, args->len);
+		break;
+	case op_filter_file_type:
+	case op_filter_not_file_type:
+		match = filter_file_type(filter, args);
 		break;
 	}
 
@@ -1122,6 +1323,54 @@ filter_inet(struct selector_arg_filter *filter, char *args)
 	return 0;
 }
 
+#if defined(__V511_BPF_PROG)
+FUNC_LOCAL long
+filter_sockaddr_un(struct selector_arg_filter *filter, char *args)
+{
+	struct sockaddr_un_type *address = (struct sockaddr_un_type *)args;
+	char *path = (char *)&address->sun_path[0];
+	__u8 path_len = address->path_len;
+
+	switch (filter->op) {
+#ifdef __LARGE_BPF_PROG
+	case op_substring_igncase:
+		if (bpf_ksym_exists(bpf_strncasestr))
+			return filter_char_substring(filter, path, path_len, true);
+		break;
+	case op_substring:
+		if (bpf_ksym_exists(bpf_strnstr))
+			return filter_char_substring(filter, path, path_len, false);
+		break;
+#endif
+	case op_filter_str_prefix:
+	case op_filter_str_notprefix: {
+		long match = filter_char_buf_prefix(filter, path, path_len);
+
+		if (is_not_operator(filter->op))
+			return !match;
+		return match;
+	}
+	case op_filter_eq:
+	case op_filter_neq: {
+		long match = filter_char_buf_equal(filter, path, path_len);
+
+		if (is_not_operator(filter->op))
+			return !match;
+		return match;
+	}
+	case op_filter_family: {
+		__u32 value = address->family;
+
+		return filter_32ty_map(filter, (char *)&value);
+	}
+	default:
+		break;
+	}
+
+	return 0;
+}
+#endif
+
 FUNC_INLINE long
 __copy_char_iovec(long off, unsigned long arg, unsigned long cnt,
 		  unsigned long max, struct msg_generic_kprobe *e)
@@ -1152,10 +1401,11 @@ copy_char_iovec(void *ctx, long off, unsigned long arg, int argm,
 	meta = get_arg_meta(argm, e);
 
 	if (has_return_copy(argm)) {
+		int ret = return_error(s, char_buf_saved_for_retprobe);
 		u64 retid = retprobe_map_get_key(ctx);
 
 		retprobe_map_set_iovec(e->func_id, retid, e->common.ktime, arg, meta);
-		return return_error(s, char_buf_saved_for_retprobe);
+		return ret;
 	}
 	return __copy_char_iovec(off, arg, meta, 0, e);
 }
@@ -1259,7 +1509,7 @@ filter_64ty_selector_val(struct selector_arg_filter *filter, char *args)
 				if (*(s64 *)args > (s64)w)
 					return 1;
 			} else {
-				if (*(u64 *)args < w)
+				if (*(u64 *)args > w)
 					return 1;
 			}
 			break;
@@ -1267,10 +1517,8 @@ filter_64ty_selector_val(struct selector_arg_filter *filter, char *args)
 		case op_filter_eq:
 		case op_filter_neq:
 			res = (*(u64 *)args == w);
-			if (filter->op == op_filter_eq && res)
-				return 1;
-			if (filter->op == op_filter_neq && !res)
-				return 1;
+			if (res)
+				return filter->op == op_filter_eq ? 1 : 0;
 			break;
 		case op_filter_mask:
 			if (*(u64 *)args & w)
@@ -1283,7 +1531,7 @@ filter_64ty_selector_val(struct selector_arg_filter *filter, char *args)
 		if (j + 8 >= filter->vallen)
 			break;
 	}
-	return 0;
+	return is_not_operator(filter->op);
 }
 
 // filter on values provided in the selector itself
@@ -1313,17 +1561,15 @@ filter_8ty_selector_val(struct selector_arg_filter *filter, char *args)
 				if (*(s8 *)args > (s32)w)
 					return 1;
 			} else {
-				if (*(u8 *)args < w)
+				if (*(u8 *)args > w)
 					return 1;
 			}
 			break;
 		case op_filter_eq:
 		case op_filter_neq:
 			res = (*(u8 *)args == w);
-			if (filter->op == op_filter_eq && res)
-				return 1;
-			if (filter->op == op_filter_neq && !res)
-				return 1;
+			if (res)
+				return filter->op == op_filter_eq ? 1 : 0;
 			break;
 		case op_filter_mask:
 			if (*(u8 *)args & w)
@@ -1339,7 +1585,7 @@ filter_8ty_selector_val(struct selector_arg_filter *filter, char *args)
 		if (j + 8 >= filter->vallen)
 			break;
 	}
-	return 0;
+	return is_not_operator(filter->op);
 }
 
 // use the selector value to determine a hash map, and do a lookup to determine whether the argument
@@ -1400,17 +1646,15 @@ filter_16ty_selector_val(struct selector_arg_filter *filter, char *args)
 				if (*(s16 *)args > (s32)w)
 					return 1;
 			} else {
-				if (*(u16 *)args < w)
+				if (*(u16 *)args > w)
 					return 1;
 			}
 			break;
 		case op_filter_eq:
 		case op_filter_neq:
 			res = (*(u16 *)args == w);
-			if (filter->op == op_filter_eq && res)
-				return 1;
-			if (filter->op == op_filter_neq && !res)
-				return 1;
+			if (res)
+				return filter->op == op_filter_eq ? 1 : 0;
 			break;
 		case op_filter_mask:
 			if (*(u16 *)args & w)
@@ -1426,7 +1670,7 @@ filter_16ty_selector_val(struct selector_arg_filter *filter, char *args)
 		if (j + 8 >= filter->vallen)
 			break;
 	}
-	return 0;
+	return is_not_operator(filter->op);
 }
 
 // use the selector value to determine a hash map, and do a lookup to determine whether the argument
@@ -1659,10 +1903,8 @@ filter_32ty_selector_val(struct selector_arg_filter *filter, char *args)
 		case op_filter_neq:
 			res = (*(u32 *)args == w);
 
-			if (filter->op == op_filter_eq && res)
-				return 1;
-			if (filter->op == op_filter_neq && !res)
-				return 1;
+			if (res)
+				return filter->op == op_filter_eq ? 1 : 0;
 			break;
 		case op_filter_mask:
 			if (*(u32 *)args & w)
@@ -1676,7 +1918,7 @@ filter_32ty_selector_val(struct selector_arg_filter *filter, char *args)
 		if (j + 8 >= filter->vallen)
 			break;
 	}
-	return 0;
+	return is_not_operator(filter->op);
 }
 
 // use the selector value to determine a hash map, and do a lookup to determine whether the argument
@@ -1803,6 +2045,10 @@ FUNC_INLINE size_t type_to_min_size(int type, int argm)
 		return sizeof(struct sk_type);
 	case sockaddr_type:
 		return sizeof(struct sockaddr_in_type);
+#if defined(__V511_BPF_PROG)
+	case sockaddr_un_type:
+		return sizeof(struct sockaddr_un_type);
+#endif
 	case cred_type:
 		return sizeof(struct msg_cred);
 	case size_type:
@@ -1852,21 +2098,30 @@ struct match_binaries_sel_opts {
 };
 
 // We need data for:
-// - matchBinaries, keys [0, MAX_SELECTORS)
-// - matchParentBinaries, keys [MAX_SELECTORS, MAX_SELECTORS * 2)
-#define MB_MAX_ENTRIES (MAX_SELECTORS * 2)
+// - matchBinaries, selector index [0, MAX_SELECTORS)
+// - matchParentBinaries, selector index [MAX_SELECTORS, MAX_SELECTORS * 2)
+// Keys are built from the func ID and the selector index (see func_selector_id()),
+// so that probes sharing these maps (i.e. multi kprobes) do not override each other.
+// The maps are resized by the agent to fit the entries of all the probes using them
+// (see matchBinariesMaxEntries() in pkg/sensors/tracing/selectors.go).
+
+// Must match tracing.funcSelectorID() in pkg/sensors/tracing/selectors.go
+FUNC_INLINE __u32 func_selector_id(__u32 func_id, __u32 sel_idx)
+{
+	return (func_id << 16) + sel_idx;
+}
 
 struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, MB_MAX_ENTRIES);
-	__type(key, __u32); /* selector id */
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1); // will be resized by agent
+	__type(key, __u32); // based upon funcID and selector idx (see func_selector_id())
 	__type(value, struct match_binaries_sel_opts);
 } tg_mb_sel_opts SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
-	__uint(max_entries, MB_MAX_ENTRIES);
-	__type(key, __u32);
+	__uint(type, BPF_MAP_TYPE_HASH_OF_MAPS);
+	__uint(max_entries, 1); // will be resized by agent
+	__type(key, __u32); // based upon funcID and selector idx (see func_selector_id())
 	__array(
 		values, struct {
 			__uint(type, BPF_MAP_TYPE_HASH);
@@ -1885,7 +2140,6 @@ FUNC_INLINE int match_binaries(__u32 key, struct execve_map_value *current, stru
 	struct string_prefix_lpm_trie *prefix_key;
 	struct string_postfix_lpm_trie *postfix_key;
 	__u64 postfix_len = STRING_POSTFIX_MAX_MATCH_LENGTH - 1;
-	int zero = 0;
 #endif /* __LARGE_BPF_PROG */
 
 	struct match_binaries_sel_opts *selector_options;
@@ -1937,10 +2191,10 @@ FUNC_INLINE int match_binaries(__u32 key, struct execve_map_value *current, stru
 			if (!path_map)
 				return 0;
 			// prepare the key to perform lookup in the LPM_TRIE
-			prefix_key = (struct string_prefix_lpm_trie *)map_lookup_elem(&string_maps_heap, &zero);
+			prefix_key = (struct string_prefix_lpm_trie *)string_maps_heap_get();
 			if (!prefix_key)
 				return 0;
-			memset(prefix_key, 0, sizeof(*prefix_key));
+			__bpf_memset_builtin(prefix_key, 0, sizeof(*prefix_key));
 			prefix_key->prefixlen = bin->path_length * 8; // prefixlen is in bits
 			if (probe_read(prefix_key->data, bin->path_length & (STRING_PREFIX_MAX_LENGTH - 1), bin->path) < 0)
 				return 0;
@@ -1953,7 +2207,7 @@ FUNC_INLINE int match_binaries(__u32 key, struct execve_map_value *current, stru
 				return 0;
 			if (bin->path_length < STRING_POSTFIX_MAX_MATCH_LENGTH)
 				postfix_len = bin->path_length;
-			postfix_key = (struct string_postfix_lpm_trie *)map_lookup_elem(&string_postfix_maps_heap, &zero);
+			postfix_key = (struct string_postfix_lpm_trie *)string_postfix_maps_heap_get();
 			if (!postfix_key)
 				return 0;
 			postfix_key->prefixlen = postfix_len * 8; // prefixlen is in bits
@@ -1961,9 +2215,15 @@ FUNC_INLINE int match_binaries(__u32 key, struct execve_map_value *current, stru
 				file_copy_reverse((__u8 *)bin->end_r, postfix_len, (__u8 *)bin->end, bin->path_length - postfix_len);
 				bin->reversed = true;
 			}
-			if (postfix_len < STRING_POSTFIX_MAX_MATCH_LENGTH)
+			if (postfix_len < STRING_POSTFIX_MAX_MATCH_LENGTH) {
+				/* Older verifiers (< 6.9) lose the bounds of
+				 * postfix_len if it gets spilled to the stack.
+				 */
+				asm volatile("%[len] &= 0x7f;\n"
+					     : [len] "+r"(postfix_len));
 				if (probe_read(postfix_key->data, postfix_len, bin->end_r) < 0)
 					return 0;
+			}
 			found_key = map_lookup_elem(path_map, postfix_key);
 			break;
 #endif /* __LARGE_BPF_PROG */
@@ -1985,7 +2245,9 @@ get_arg(struct msg_generic_kprobe *e, __u32 index)
 {
 	long argoff;
 
-	asm volatile("%[index] &= 0x7;\n" : [index] "+r"(index));
+	asm volatile("%[index] &= %[mask];\n"
+		     : [index] "+r"(index)
+		     : [mask] "i"(MAX_POSSIBLE_ARGS_MASK));
 	argoff = e->argsoff[index];
 	asm volatile("%[argoff] &= 0x7ff;\n" : [argoff] "+r"(argoff));
 	return &e->args[argoff];
@@ -2005,6 +2267,10 @@ FUNC_INLINE bool is_filter_arg_1(long type)
 	case int_type:
 	case s32_ty:
 	case u32_ty:
+	case skb_type:
+	case sock_type:
+	case socket_type:
+	case sockaddr_type:
 #ifdef __LARGE_BPF_PROG
 	case s16_ty:
 	case u16_ty:
@@ -2029,6 +2295,9 @@ filter_arg_1(struct msg_generic_kprobe *e, struct selector_arg_filter *filter, c
 		if (filter->op == op_capabilities_gained) {
 			__u64 cap_old = *(__u64 *)args;
 			__u32 index2 = *((__u32 *)&filter->value);
+
+			if (!is_arg_ok(e, index2))
+				return 0;
 			__u64 cap_new = *(__u64 *)get_arg(e, index2);
 
 			return !!((cap_old ^ cap_new) & cap_new);
@@ -2044,6 +2313,11 @@ filter_arg_1(struct msg_generic_kprobe *e, struct selector_arg_filter *filter, c
 	case s32_ty:
 	case u32_ty:
 		return filter_32ty(filter, args);
+	case skb_type:
+	case sock_type:
+	case socket_type:
+	case sockaddr_type:
+		return filter_inet(filter, args);
 #ifdef __LARGE_BPF_PROG
 	case s16_ty:
 	case u16_ty:
@@ -2062,9 +2336,6 @@ filter_arg_2(struct msg_generic_kprobe *e, struct selector_arg_filter *filter, c
 {
 	switch (filter->type) {
 	case fd_ty:
-		/* Advance args past fd */
-		args += 4;
-		fallthrough;
 	case file_ty:
 	case path_ty:
 	case dentry_type:
@@ -2082,11 +2353,10 @@ filter_arg_2(struct msg_generic_kprobe *e, struct selector_arg_filter *filter, c
 		 * length that was actually read (see: __copy_char_buf)
 		 */
 		return filter_char_buf(filter, args, 8);
-	case skb_type:
-	case sock_type:
-	case socket_type:
-	case sockaddr_type:
-		return filter_inet(filter, args);
+#if defined(__V511_BPF_PROG)
+	case sockaddr_un_type:
+		return filter_sockaddr_un(filter, args);
+#endif
 	default:
 		return 1;
 	}
@@ -2111,6 +2381,10 @@ filter_arg(struct msg_generic_kprobe *e, struct selector_arg_filter *filter, cha
 		return filter_arg_2(e, filter, args);
 }
 
+/* selector_arg_offset returns
+ * - the offset immediately after the argument filters, or
+ * - 0 if an argument does not match.
+ */
 FUNC_INLINE int
 selector_arg_offset(void *ctx, struct bpf_map_def *tailcalls,
 		    __u8 *f, struct msg_generic_kprobe *e, __u32 selidx,
@@ -2125,8 +2399,15 @@ selector_arg_offset(void *ctx, struct bpf_map_def *tailcalls,
 	seloff = 4; /* start of the relative offsets */
 	seloff += (selidx * 4); /* relative offset for this selector */
 
+	/* The compiler can prove a C mask redundant here and drop it, but older
+	 * verifiers (4.19, 5.4) lose the bounds of selidx if it was spilled to
+	 * the stack. Mask right before the access.
+	 */
+	asm volatile("%[seloff] &= %[mask];\n"
+		     : [seloff] "+r"(seloff)
+		     : [mask] "i"(INDEX_MASK));
 	/* selector section offset by reading the relative offset in the array */
-	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	seloff += *(__u32 *)((__u64)f + seloff);
 
 	/* skip the selector size field */
 	seloff += 4;
@@ -2145,14 +2426,30 @@ selector_arg_offset(void *ctx, struct bpf_map_def *tailcalls,
 		seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
 	}
 
+#ifdef __LARGE_BPF_PROG
+	/* skip the matchState section */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+
+	/* skip the matchCmdArgs section */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+#endif
+
+	if (is_entry) {
+		/* skip the matchCaller section by reading its length */
+		seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	}
+
 	/* Making binary selectors fixes size helps on some kernels */
 	seloff &= INDEX_MASK;
 	filters = (struct selector_arg_filters *)&f[seloff];
 
 	if (filters->arglen <= sizeof(struct selector_arg_filters)) // no filters
-		return seloff;
+		return seloff + filters->arglen;
 
 #ifdef __LARGE_BPF_PROG
+#ifdef __V61_BPF_PROG
+#pragma unroll
+#endif
 	for (i = 0; i < 5; i++)
 #endif
 	{
@@ -2161,7 +2458,7 @@ selector_arg_offset(void *ctx, struct bpf_map_def *tailcalls,
 			     : [argsoff] "+r"(argsoff));
 
 		if (argsoff <= 0)
-			return seloff;
+			return seloff + filters->arglen;
 
 		margsoff = (seloff + argsoff) & INDEX_MASK;
 		filter = (struct selector_arg_filter *)&f[margsoff];
@@ -2174,15 +2471,48 @@ selector_arg_offset(void *ctx, struct bpf_map_def *tailcalls,
 			tail_call(ctx, tailcalls, TAIL_CALL_ARGS_2);
 #endif
 
-		index = filter->index;
-		if (index >= 5)
-			return 0;
+#ifdef __LARGE_BPF_PROG
+		/* CEL expressions do not depend on the argument types (as the other operators) so
+		 * check for them before checking for the argument type. Also filter->index points
+		 * to a cel expression identifier (rather than an argument)
+		 */
+		if (HAS_MATCH_CEL && filter->op == op_cel_expr) {
+			/* if the cel expression references an arg that could not be read,
+			 * the selector does not match
+			 */
+			__u32 *v = (__u32 *)&filter->value;
 
-		args = get_arg(e, index);
-		if (!filter_arg(e, filter, args, arg))
-			return 0;
+			for (int k = 0, j = 0; k < MAX_POSSIBLE_ARGS; k++) {
+				__u32 w = v[k];
+
+				if (!is_arg_ok(e, w))
+					return 0;
+				// placed here to allow llvm unroll this loop
+				j += 4;
+				if (j + 8 >= filter->vallen)
+					break;
+			}
+
+			if (!cel_expr(filter->index, e->argsoff, e->args))
+				return 0;
+			continue;
+		}
+#endif
+
+		if (HAS_MATCH_ARG_FILTERS) {
+			index = filter->index;
+			if (index >= MAX_POSSIBLE_ARGS)
+				return 0;
+
+			if (!is_arg_ok(e, index))
+				return 0;
+
+			args = get_arg(e, index);
+			if (!filter_arg(e, filter, args, arg))
+				return 0;
+		}
 	}
-	return seloff;
+	return seloff + filters->arglen;
 }
 
 FUNC_INLINE int filter_args_reject(u64 id)
@@ -2192,134 +2522,22 @@ FUNC_INLINE int filter_args_reject(u64 id)
 	return 0;
 }
 
-struct fdinstall_key {
-	__u64 tid;
-	__u32 fd;
-	__u32 pad;
-};
-
-struct fdinstall_value {
-	char file[4104]; // 4096B paths + 4B length + 4B flags
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 1); // will be resized by agent when needed
-	__type(key, struct fdinstall_key);
-	__type(value, struct fdinstall_value);
-} fdinstall_map SEC(".maps");
-
-FUNC_INLINE int
-installfd(struct msg_generic_kprobe *e, int fd, int name, bool follow)
-{
-	struct fdinstall_key key = { 0 };
-	struct fdinstall_value *val;
-	int err = 0, zero = 0;
-	long fdoff, nameoff;
-
-	val = map_lookup_elem(&heap, &zero);
-	if (!val)
-		return 0;
-
-	/* Satisfies verifier but is a bit ugly, ideally we
-	 * can just '&' and drop the '>' case.
-	 */
-	asm volatile("%[fd] &= 0xf;\n"
-		     : [fd] "+r"(fd)
-		     :);
-	if (fd > 5) {
-		return 0;
-	}
-	fdoff = e->argsoff[fd];
-	asm volatile("%[fdoff] &= 0x7ff;\n"
-		     : [fdoff] "+r"(fdoff)
-		     :);
-	key.pad = 0;
-	key.fd = *(__u32 *)&e->args[fdoff];
-	key.tid = get_current_pid_tgid() >> 32;
-
-	if (follow) {
-		__u32 size;
-
-		asm volatile("%[name] &= 0xf;\n"
-			     : [name] "+r"(name)
-			     :);
-		if (name > 5)
-			return 0;
-		nameoff = e->argsoff[name];
-		asm volatile("%[nameoff] &= 0x7ff;\n"
-			     : [nameoff] "+r"(nameoff)
-			     :);
-
-		size = *(__u32 *)&e->args[nameoff];
-		asm volatile("%[size] &= 0xfff;\n"
-			     : [size] "+r"(size)
-			     :);
-
-		probe_read(&val->file[0], size + 4 /* size */ + 4 /* flags */,
-			   &e->args[nameoff]);
-
-		map_update_elem(&fdinstall_map, &key, val, BPF_ANY);
-	} else {
-		err = map_delete_elem(&fdinstall_map, &key);
-	}
-	return err;
-}
-
 FUNC_INLINE __u64
 msg_generic_arg_value_u64(struct msg_generic_kprobe *e, unsigned int arg_id, __u64 err_val)
 {
 	__u32 argoff;
 	__u64 *ret;
 
-	if (arg_id > MAX_POSSIBLE_ARGS)
+	if (arg_id >= MAX_POSSIBLE_ARGS)
 		return err_val;
+
+	if (!is_arg_ok(e, arg_id))
+		return err_val;
+
 	argoff = e->argsoff[arg_id];
 	argoff &= GENERIC_MSG_ARGS_MASK;
 	ret = (__u64 *)&e->args[argoff];
 	return *ret;
-}
-
-FUNC_INLINE int
-copyfd(struct msg_generic_kprobe *e, int oldfd, int newfd)
-{
-	struct fdinstall_key key = { 0 };
-	struct fdinstall_value *val;
-	int oldfdoff, newfdoff;
-	int err = 0;
-
-	asm volatile("%[oldfd] &= 0xf;\n"
-		     : [oldfd] "+r"(oldfd)
-		     :);
-	if (oldfd > 5)
-		return 0;
-	oldfdoff = e->argsoff[oldfd];
-	asm volatile("%[oldfdoff] &= 0x7ff;\n"
-		     : [oldfdoff] "+r"(oldfdoff)
-		     :);
-	key.pad = 0;
-	key.fd = *(__u32 *)&e->args[oldfdoff];
-	key.tid = get_current_pid_tgid() >> 32;
-
-	val = map_lookup_elem(&fdinstall_map, &key);
-	if (val) {
-		asm volatile("%[newfd] &= 0xf;\n"
-			     : [newfd] "+r"(newfd)
-			     :);
-		if (newfd > 5)
-			return 0;
-		newfdoff = e->argsoff[newfd];
-		asm volatile("%[newfdoff] &= 0x7ff;\n"
-			     : [newfdoff] "+r"(newfdoff)
-			     :);
-		key.pad = 0;
-		key.fd = *(__u32 *)&e->args[newfdoff];
-		key.tid = get_current_pid_tgid() >> 32;
-
-		map_update_elem(&fdinstall_map, &key, val, BPF_ANY);
-	}
-
-	return err;
 }
 
 #ifdef __LARGE_BPF_PROG
@@ -2349,7 +2567,7 @@ rate_limit(__u64 ratelimit_interval, __u64 ratelimit_scope, struct msg_generic_k
 	if (!ratelimit_interval)
 		return false;
 
-	key = map_lookup_elem(&ratelimit_heap, &zero);
+	key = ratelimit_heap_get();
 	if (!key)
 		return false;
 	ro_heap = map_lookup_elem(&heap_ro_zero, &zero);
@@ -2375,14 +2593,16 @@ rate_limit(__u64 ratelimit_interval, __u64 ratelimit_scope, struct msg_generic_k
 	dst = key->data;
 
 	for (i = 0; i < MAX_POSSIBLE_ARGS; i++) {
+		if (arg_idx(i) == -1)
+			break;
 		if (e->argsoff[i] >= e->common.size)
 			break;
-		if (i < MAX_POSSIBLE_ARGS - 1)
+		if (i < MAX_POSSIBLE_ARGS - 1 && arg_idx(i + 1) != -1)
 			arg_size = e->argsoff[i + 1] - e->argsoff[i];
 		else
-			arg_size = e->common.size - e->argsoff[i];
+			arg_size = e->common.size - e->argsoff[i] + sizeof(arg_status_t);
 		if (arg_size > 0) {
-			key_index = e->argsoff[i] & 16383;
+			key_index = (e->argsoff[i] - sizeof(arg_status_t)) & 16383;
 			if (arg_size > KEY_BYTES_PER_ARG)
 				arg_size = KEY_BYTES_PER_ARG;
 			asm volatile("%[arg_size] &= 0x3f;\n" // ensure this mask is greater than KEY_BYTES_PER_ARG
@@ -2398,8 +2618,11 @@ rate_limit(__u64 ratelimit_interval, __u64 ratelimit_scope, struct msg_generic_k
 
 	last_repeat_entry = map_lookup_elem(&ratelimit_map, key);
 	if (last_repeat_entry) {
-		/* ratelimit_interval is in milliseconds. */
-		if (*last_repeat_entry > curr_time - (ratelimit_interval * 1000000)) {
+		/* The interval is in milliseconds. Compare with the last timestamp's
+		 * expiry: subtracting from the boot-relative clock wraps before uptime
+		 * reaches the interval. A concurrent newer timestamp counts as a repeat.
+		 */
+		if (curr_time < *last_repeat_entry + ratelimit_interval * 1000000) {
 			/* This event is too soon after the last matching event. */
 			return true;
 		}
@@ -2439,10 +2662,13 @@ tracksock(struct msg_generic_kprobe *e, int socki, bool track)
 	/* Satisfies verifier but is a bit ugly, ideally we
 	 * can just '&' and drop the '>' case.
 	 */
-	asm volatile("%[socki] &= 0xf;\n"
+	asm volatile("%[socki] &= %[mask];\n"
 		     : [socki] "+r"(socki)
-		     :);
-	if (socki > 5)
+		     : [mask] "i"(MAX_POSSIBLE_ARGS_MASK));
+	if (socki >= MAX_POSSIBLE_ARGS)
+		return 0;
+
+	if (!is_arg_ok(e, socki))
 		return 0;
 
 	sockoff = e->argsoff[socki];
@@ -2532,6 +2758,38 @@ FUNC_INLINE void path_from_dentry(struct dentry *dentry, struct path *path_buf)
 	path_buf->dentry = dentry;
 }
 
+FUNC_INLINE const struct path *path_from_fd(unsigned long fd)
+{
+	struct task_struct *task = (struct task_struct *)get_current_task();
+	struct files_struct *files = NULL;
+	struct fdtable *fdt = NULL;
+	struct file **fd_array = NULL;
+	struct file *file = NULL;
+	__u32 fd_idx;
+	__u32 max_fds;
+
+	if (fd > 0xffffffff)
+		return NULL;
+	fd_idx = (__u32)fd;
+
+	if (BPF_CORE_READ_INTO(&files, task, files) != 0 || !files)
+		return NULL;
+	if (BPF_CORE_READ_INTO(&fdt, files, fdt) != 0 || !fdt)
+		return NULL;
+	if (BPF_CORE_READ_INTO(&max_fds, fdt, max_fds) != 0)
+		return NULL;
+	if (fd_idx >= max_fds)
+		return NULL;
+	if (BPF_CORE_READ_INTO(&fd_array, fdt, fd) != 0 || !fd_array)
+		return NULL;
+
+	probe_read(&file, sizeof(file), &fd_array[fd_idx]);
+	if (!file)
+		return NULL;
+
+	return _(&file->f_path);
+}
+
 FUNC_INLINE const struct path *get_path(long type, unsigned long arg, struct path *path_buf)
 {
 	const struct path *path_arg = 0;
@@ -2556,12 +2814,15 @@ FUNC_INLINE const struct path *get_path(long type, unsigned long arg, struct pat
 		path_from_dentry((struct dentry *)arg, path_buf);
 		path_arg = path_buf;
 		break;
+	case fd_ty:
+		path_arg = path_from_fd(arg);
+		break;
 #ifdef __LARGE_BPF_PROG
 	case linux_binprm_type: {
 		struct linux_binprm *bprm = (struct linux_binprm *)arg;
 
 		arg = (unsigned long)_(&bprm->file);
-		probe_read(&file, sizeof(file), (const void *)arg);
+		with_errmetrics(probe_read, &file, sizeof(file), (const void *)arg);
 		path_arg = _(&file->f_path);
 		break;
 	};
@@ -2583,16 +2844,22 @@ FUNC_INLINE const struct path *get_path(long type, unsigned long arg, struct pat
 FUNC_INLINE int try_override(void *ctx, struct bpf_map_def *override_tasks)
 {
 	__u64 id = get_current_pid_tgid();
-	__s32 *error, ret;
+	__s32 *error;
+	__s64 ret;
 
 	error = map_lookup_elem(override_tasks, &id);
 	if (!error)
 		return 0;
 
-	map_delete_elem(override_tasks, &id);
+	/* The following inline asm uses 64-bit bpf instructions since we compile
+	 * with -mcpu=v2. Therefore, we need to extend the s32 value to s64.
+	 * error points into the map entry, so read it before deleting it.
+	 */
 	ret = *error;
-	/* Let's make verifier happy and 'force' proper bounds. */
+	map_delete_elem(override_tasks, &id);
+
 	set_if_not_errno_or_zero(ret, -1);
+	// Implicitly cast the s64 back to s32
 	return ret;
 }
 

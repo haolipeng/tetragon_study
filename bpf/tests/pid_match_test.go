@@ -34,8 +34,7 @@ func setupTest(t *testing.T) (*testContext, error) {
 	// load test program
 	coll, err := ebpf.LoadCollection("objs/pid_match_test.o")
 	if err != nil {
-		var ve *ebpf.VerifierError
-		if errors.As(err, &ve) {
+		if ve, ok := errors.AsType[*ebpf.VerifierError](err); ok {
 			return nil, fmt.Errorf("verifier error: %+w", ve)
 		}
 		return nil, err
@@ -91,7 +90,7 @@ func (ctx *testContext) initKernelStateData(pids []uint32) error {
 		return errors.New("test_filter_map not found")
 	}
 
-	return filterMap.Update(uint32(0), k.Buffer(), 0)
+	return filterMap.Update(uint32(0), k.CopyToFixedBuffer(), 0)
 }
 
 func Test_PidMatch(t *testing.T) {

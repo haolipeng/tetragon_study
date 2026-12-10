@@ -4,13 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/cilium/ebpf/internal/efw"
 	"github.com/cilium/ebpf/internal/sys"
 )
 
-type ringbufEventRing struct {
+var _ eventRing = (*windowsEventRing)(nil)
+
+type windowsEventRing struct {
 	mapFd            *sys.FD
 	cons, prod, data *uint8
 	*ringReader
@@ -18,7 +21,7 @@ type ringbufEventRing struct {
 	cleanup runtime.Cleanup
 }
 
-func newRingBufEventRing(mapFD, size int) (*ringbufEventRing, error) {
+func newRingBufEventRing(mapFD, size int) (*windowsEventRing, error) {
 	dupFd, err := efw.EbpfDuplicateFd(mapFD)
 	if err != nil {
 		return nil, fmt.Errorf("duplicate map fd: %w", err)
@@ -42,11 +45,11 @@ func newRingBufEventRing(mapFD, size int) (*ringbufEventRing, error) {
 	}
 
 	// consPtr and prodPtr are guaranteed to be page size aligned.
-	consPos := (*uintptr)(unsafe.Pointer(consPtr))
-	prodPos := (*uintptr)(unsafe.Pointer(prodPtr))
+	consPos := (*atomic.Uintptr)(unsafe.Pointer(consPtr))
+	prodPos := (*atomic.Uintptr)(unsafe.Pointer(prodPtr))
 	data := unsafe.Slice(dataPtr, dataLen*2)
 
-	ring := &ringbufEventRing{
+	ring := &windowsEventRing{
 		mapFd:      fd,
 		cons:       consPtr,
 		prod:       prodPtr,
@@ -60,7 +63,7 @@ func newRingBufEventRing(mapFD, size int) (*ringbufEventRing, error) {
 	return ring, nil
 }
 
-func (ring *ringbufEventRing) Close() error {
+func (ring *windowsEventRing) close() error {
 	ring.cleanup.Stop()
 
 	return errors.Join(

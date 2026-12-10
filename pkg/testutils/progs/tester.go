@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +37,15 @@ type Tester struct {
 
 // This is what tester (the binary) will execute.
 func TestHelperMain() {
-	scanner := bufio.NewScanner(os.Stdin)
+	var scanner *bufio.Scanner
+	switch len(os.Args[1:]) {
+	case 0:
+		scanner = bufio.NewScanner(os.Stdin)
+	default:
+		s := strings.Join(os.Args[1:], " ")
+		scanner = bufio.NewScanner(strings.NewReader(s))
+	}
+
 	for scanner.Scan() {
 		execMayFail := false
 		cmd := scanner.Text()
@@ -91,6 +100,28 @@ func TestHelperMain() {
 			o, err := unix.Seek(int(fd), off, int(whence))
 			fmt.Fprintf(os.Stdout, "cmd=%q returned o=%d err=%v\n", cmd, o, err)
 
+		case cmd == "lseek_42":
+			// We want to test a policy that checks for the following expression:
+			// fd == -1 && uid == 42 + whence
+			whence := os.Getuid() - 42
+			o, err := unix.Seek(int(-1), 0, int(whence))
+			fmt.Fprintf(os.Stdout, "cmd=%q returned o=%d err=%v\n", cmd, o, err)
+
+		case strings.HasPrefix(cmd, "connect "):
+			fields := strings.Fields(cmd)
+			if len(fields) < 2 {
+				fmt.Fprintf(os.Stderr, "invalid cmd='%s'\n", cmd)
+				os.Exit(1)
+			}
+			// NB: it does not matter whether the connection succeeds. The
+			// security_socket_connect hook is called before the connection is
+			// attempted, so connecting to a closed port is enough to trigger it.
+			conn, err := net.Dial("tcp", fields[1])
+			if err == nil {
+				conn.Close()
+			}
+			fmt.Fprintf(os.Stdout, "cmd=%q returned err=%v\n", cmd, err)
+
 		case cmd == "getcpu":
 			var cpu, node int
 			_, _, err := unix.Syscall(
@@ -118,7 +149,6 @@ func TestHelperMain() {
 
 //revive:disable:context-as-argument
 func StartTester(t *testing.T, ctx context.Context) *Tester {
-
 	prog := testutils.RepoRootPath("contrib/tester-progs/test-helper")
 	cmd := exec.CommandContext(ctx, prog)
 

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	PolicyStatsMapName = "policy_stats"
+	PolicySelectorStatsMapName = "selector_stats"
 )
 
 type PolicyAction uint8
@@ -29,29 +29,61 @@ const (
 	PolicyMonitorOverride       PolicyAction = 5
 	PolicyNotifyEnforcer        PolicyAction = 6
 	PolicyMonitorNotifyEnforcer PolicyAction = 7
-	PolicyActionsNr                          = 8
+	PolicySet                   PolicyAction = 8
+	PolicyMonitorSet            PolicyAction = 9
+	PolicyNoPost                PolicyAction = 10
+	PolicyActionsNr                          = 11
 )
 
 type PolicyStats struct {
 	ActionsCount [PolicyActionsNr]uint64
 }
 
-func StatsFromBPFMap(fname string) (*PolicyStats, error) {
+func StatsFromBPFMapRange(fname string) ([]*PolicyStats, error) {
 	m, err := ebpf.LoadPinnedMap(fname, &ebpf.LoadPinOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open bpf map %s: %w", fname, err)
 	}
 	defer m.Close()
 
-	var ret PolicyStats
-	zero := uint32(0)
-	if err = m.Lookup(&zero, &ret); err != nil {
-		return nil, fmt.Errorf("lookup failed: %w", err)
+	count := m.MaxEntries()
+	ret := make([]*PolicyStats, 0, count)
+	for key := range count {
+		var stats PolicyStats
+		if err = m.Lookup(&key, &stats); err != nil {
+			return nil, fmt.Errorf("lookup failed: %w", err)
+		}
+		ret = append(ret, &stats)
 	}
-	return &ret, nil
+	return ret, nil
+}
+
+func (s *PolicyStats) Empty() bool {
+	for _, cnt := range s.ActionsCount {
+		if cnt != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func GetPolicyStats(tp tracingpolicy.TracingPolicy) (*PolicyStats, error) {
-	fname := filepath.Join(bpf.MapPrefixPath(), tracingpolicy.PolicyDir(tracingpolicy.Namespace(tp), tp.TpName()), PolicyStatsMapName)
-	return StatsFromBPFMap(fname)
+	stats, err := GetPolicySelectorStats(tp)
+	if err != nil {
+		return nil, err
+	}
+
+	ret := &PolicyStats{}
+	for _, s := range stats {
+		for i := range PolicyActionsNr {
+			ret.ActionsCount[i] += s.ActionsCount[i]
+		}
+	}
+
+	return ret, nil
+}
+
+func GetPolicySelectorStats(tp tracingpolicy.TracingPolicy) ([]*PolicyStats, error) {
+	fname := filepath.Join(bpf.MapPrefixPath(), tracingpolicy.PolicyDir(tp.TpDomain(), tp.TpNamespace(), tp.TpName()), PolicySelectorStatsMapName)
+	return StatsFromBPFMapRange(fname)
 }

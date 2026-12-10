@@ -4,17 +4,22 @@
 package bugtool
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSaveAndLoad(t *testing.T) {
-
 	tmpFile, err := os.CreateTemp(t.TempDir(), "tetragon-bugtool-test-")
 	if err != nil {
 		t.Error("failed to create temporary file")
@@ -43,6 +48,30 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 
 	t.Log("Success")
+}
+
+func TestSaveAndLoadExtraFiles(t *testing.T) {
+	fname := filepath.Join(t.TempDir(), "extra-files.json")
+
+	want := map[string]string{
+		"extra1.json": "/var/run/tetragon/extra1.json",
+		"extra2.json": "/var/run/tetragon/extra2.json",
+	}
+
+	f, err := os.OpenFile(fname, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	require.NoError(t, err)
+	require.NoError(t, json.NewEncoder(f).Encode(want))
+	require.NoError(t, f.Close())
+
+	got, err := doLoadExtraFiles(fname)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestLoadExtraFilesMissing(t *testing.T) {
+	got, err := doLoadExtraFiles(filepath.Join(t.TempDir(), "does-not-exist.json"))
+	require.NoError(t, err)
+	require.Nil(t, got)
 }
 
 func Test_findCgroupMountPath(t *testing.T) {
@@ -244,4 +273,67 @@ func Test_findMemoryCgroupPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFindMemoryCgroupPath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc")
+	}
+
+	self, err := os.Open("/proc/self/cgroup")
+	require.NoError(t, err)
+	defer self.Close()
+	wantUnified, wantPath, err := findMemoryCgroupPath(self)
+	require.NoError(t, err)
+
+	// The cgroup is read for the given pid, here our own.
+	unified, path, err := FindMemoryCgroupPath(os.Getpid())
+	require.NoError(t, err)
+	assert.Equal(t, wantUnified, unified)
+	assert.Equal(t, wantPath, path)
+
+	// A pid that does not exist is an error, not a silent fallback to
+	// bugtool's own cgroup.
+	_, _, err = FindMemoryCgroupPath(-1)
+	require.Error(t, err)
+}
+
+func Test_listProcFds(t *testing.T) {
+	dir := t.TempDir()
+	// no path targets: windows rewrites them with backslashes on readlink
+	require.NoError(t, os.Symlink("pipe:[42]", filepath.Join(dir, "0")))
+	require.NoError(t, os.Symlink("socket:[12345]", filepath.Join(dir, "10")))
+	require.NoError(t, os.Symlink("anon_inode:bpf-map", filepath.Join(dir, "3")))
+	// /proc only has symlinks here, but a readlink failure (e.g. the fd was
+	// closed meanwhile) must not abort the listing.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "7"), nil, 0644))
+
+	var buf bytes.Buffer
+	require.NoError(t, listProcFds(dir, &buf))
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.Len(t, lines, 4)
+	// sorted numerically, not lexically: 10 comes after 3 and 7
+	assert.Equal(t, "0 -> pipe:[42]", lines[0])
+	assert.Equal(t, "3 -> anon_inode:bpf-map", lines[1])
+	assert.True(t, strings.HasPrefix(lines[2], "7 -> ("), lines[2])
+	assert.Equal(t, "10 -> socket:[12345]", lines[3])
+
+	require.Error(t, listProcFds(filepath.Join(dir, "missing"), &buf))
+}
+
+func TestListProcFdsSelf(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc")
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "fd-")
+	require.NoError(t, err)
+	defer f.Close()
+	path, err := filepath.EvalSymlinks(f.Name())
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, listProcFds("/proc/self/fd", &buf))
+	assert.Contains(t, buf.String(), fmt.Sprintf("%d -> %s\n", f.Fd(), path))
 }

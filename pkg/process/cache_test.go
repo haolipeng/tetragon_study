@@ -4,20 +4,34 @@
 package process
 
 import (
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/defaults"
 )
 
+var (
+	refTest      = NewRefReason("test")
+	refRace      = NewRefReason("race")
+	refLateEvent = NewRefReason("late-event")
+)
+
 func TestProcessCache(t *testing.T) {
 	// add a process to the cache.
-	cache, err := NewCache(10, defaults.DefaultProcessCacheGCInterval)
+	cache, err := NewCache(t.Context(), 10, defaults.DefaultProcessCacheGCInterval)
 	require.NoError(t, err)
+	defer cache.purge()
 	pid := wrapperspb.UInt32Value{Value: 1234}
 	execID := "process1"
 	proc := ProcessInternal{
@@ -45,4 +59,217 @@ func TestProcessCache(t *testing.T) {
 	assert.Equal(t, 0, cache.len())
 	_, err = cache.get(proc.process.ExecId)
 	require.Error(t, err)
+}
+
+func TestProcessCacheGCEarlyDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := NewCache(t.Context(), 10, 10*time.Millisecond)
+		require.NoError(t, err)
+		defer cache.purge()
+
+		pid := wrapperspb.UInt32Value{Value: 1234}
+		proc := ProcessInternal{
+			process: &tetragon.Process{
+				ExecId: "process1",
+				Pid:    &pid,
+			},
+		}
+		cache.add(&proc)
+
+		proc.setColor(deleted)
+		cache.deletePending(&proc)
+
+		// Wait for the GC goroutine to drain deleteChan and return to its
+		// select; under synctest this is deterministic and instant.
+		synctest.Wait()
+
+		expected := strings.NewReader(`# HELP tetragon_process_cache_early_deletions_total Number of times the GC attempted to delete a process already marked as deleted. May indicate the GC is deleting processes too early.
+# TYPE tetragon_process_cache_early_deletions_total counter
+tetragon_process_cache_early_deletions_total 1
+`)
+		require.NoError(t, testutil.CollectAndCompare(processCacheEarlyDeletions, expected))
+	})
+}
+
+func TestProcessCacheGCLeak(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 10 * time.Millisecond
+		cache, err := NewCache(t.Context(), 10, interval)
+		require.NoError(t, err)
+		defer cache.purge()
+
+		pid := wrapperspb.UInt32Value{Value: 1234}
+		proc := ProcessInternal{
+			process: &tetragon.Process{
+				ExecId: "process1",
+				Pid:    &pid,
+			},
+		}
+		proc.refcnt.Store(1)
+		cache.add(&proc)
+
+		// Trigger GC to see it, then increment refcnt while it's in the deleteQueue.
+		// The GC should drop it from the queue and reset its color to inUse.
+		cache.refDec(&proc, refTest)
+		synctest.Wait()
+		assert.Equal(t, deletePending, proc.getColor())
+
+		cache.refInc(&proc, refTest)
+		synctest.Sleep(interval + 1*time.Millisecond)
+		assert.Equal(t, inUse, proc.getColor())
+
+		// Trigger refDec to 0 again and wait for GC cycles to remove it.
+		// Two GC cycles are needed because the GC moves processes from:
+		// deletePending -> deleteReady in the first tick, and
+		// deleteReady -> deleted in the second tick.
+		cache.refDec(&proc, refTest)
+		synctest.Wait()
+
+		synctest.Sleep(interval + 1*time.Millisecond)
+
+		synctest.Sleep(interval + 1*time.Millisecond)
+
+		assert.Equal(t, deleted, proc.getColor())
+		assert.Equal(t, 0, cache.len())
+	})
+}
+
+// TestProcessCacheColorDataRace exercises the GC goroutine writing the color
+// field concurrently with another goroutine reading it via getEntries (the same
+// read path used by dump). Before color was made atomic this test reports a data
+// race under -race. It must stay clean now that color uses atomic access.
+func TestProcessCacheColorDataRace(t *testing.T) {
+	interval := 1 * time.Millisecond
+	cache, err := NewCache(t.Context(), 100, interval)
+	require.NoError(t, err)
+	defer cache.purge()
+
+	procs := make([]*ProcessInternal, 0, 50)
+	for i := range 50 {
+		p := &ProcessInternal{
+			process: &tetragon.Process{
+				ExecId: "proc" + strconv.Itoa(i),
+				Pid:    &wrapperspb.UInt32Value{Value: uint32(1000 + i)},
+			},
+		}
+		p.refcnt.Store(1)
+		cache.add(p)
+		procs = append(procs, p)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Reader goroutine: reads color via the getEntries path repeatedly.
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				cache.getEntries()
+			}
+		}
+	})
+
+	// Writer goroutine: churns refcnt so the GC goroutine keeps writing color
+	// (inUse -> deletePending -> deleteReady -> inUse ...).
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				for _, p := range procs {
+					cache.refDec(p, refRace)
+					cache.refInc(p, refRace)
+				}
+			}
+		}
+	})
+
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+func TestProcessCacheDoubleParentDecrease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 10 * time.Millisecond
+		cache, err := NewCache(t.Context(), 2, interval)
+		require.NoError(t, err)
+		defer cache.purge()
+
+		parent := &ProcessInternal{
+			process: &tetragon.Process{ExecId: "parent", Pid: &wrapperspb.UInt32Value{Value: 100}},
+		}
+		parent.refcnt.Store(1)
+		cache.add(parent)
+
+		child := &ProcessInternal{
+			process: &tetragon.Process{ExecId: "child", Pid: &wrapperspb.UInt32Value{Value: 101}, ParentExecId: "parent"},
+		}
+		child.refcnt.Store(1)
+		cache.add(child)
+
+		cache.refInc(parent, RefParent)
+		assert.Equal(t, uint32(2), parent.refcnt.Load())
+
+		// simulate exit handler path
+		if child.ClaimParentRefcntDecrease() {
+			parent.RefDec(RefParent)
+		}
+		assert.Equal(t, uint32(1), parent.refcnt.Load())
+
+		cache.refDec(child, RefProcess)
+		synctest.Wait()
+		assert.Equal(t, deletePending, child.getColor())
+
+		// simulate resurrection: refInc after deletePending
+		cache.refInc(child, refLateEvent)
+		synctest.Sleep(interval + 1*time.Millisecond)
+		assert.Equal(t, inUse, child.getColor())
+
+		// trigger LRU eviction of child
+		cache.get("parent")
+		other := &ProcessInternal{
+			process: &tetragon.Process{ExecId: "other", Pid: &wrapperspb.UInt32Value{Value: 102}},
+		}
+		other.refcnt.Store(1)
+		cache.add(other)
+
+		assert.Equal(t, uint32(1), parent.refcnt.Load())
+	})
+}
+
+func TestProcessClaimParentRefcntDecreaseConcurrent(t *testing.T) {
+	cache, err := NewCache(t.Context(), 10, defaults.DefaultProcessCacheGCInterval)
+	require.NoError(t, err)
+	defer cache.purge()
+
+	parent := &ProcessInternal{
+		process: &tetragon.Process{ExecId: "parent", Pid: &wrapperspb.UInt32Value{Value: 100}},
+	}
+	parent.refcnt.Store(1)
+	cache.add(parent)
+	cache.refInc(parent, RefParent)
+
+	child := &ProcessInternal{
+		process: &tetragon.Process{ExecId: "child", Pid: &wrapperspb.UInt32Value{Value: 101}, ParentExecId: "parent"},
+	}
+
+	// Several paths (exit handler, LRU eviction, event cache retries) may try
+	// to release the child's reference on its parent at the same time.
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Go(func() {
+			if child.ClaimParentRefcntDecrease() {
+				cache.refDec(parent, RefParent)
+			}
+		})
+	}
+	wg.Wait()
+
+	assert.Equal(t, uint32(1), parent.refcnt.Load())
+	assert.False(t, child.ClaimParentRefcntDecrease())
 }

@@ -1,14 +1,17 @@
 /bin
 lib/*
 /tetragon
+/tetragon-nok8s
 /tetragon.exe
 /alignchecker
 /tetragon-bench
 /tetragon-operator
 /tetra
+/tetra-nok8s
 /tetragon-oci-hook
 /tetragon-oci-hook-setup
 /tetragon-metrics-docs
+/tetragon-vmtests-run
 /parsertest
 /checkerpc
 observer.test
@@ -20,6 +23,7 @@ latest.json
 strange.txt
 compile_commands.json
 /release
+/results/
 
 # project tool artifacts
 .vagrant/
@@ -30,6 +34,8 @@ cscope.po.out
 cscope.out
 cscope.in.out
 .hugo_build.lock
+.devcontainer
+contrib/devcontainer/devcontainer-lock.json
 
 # macOS artifacts
 .DS_Store

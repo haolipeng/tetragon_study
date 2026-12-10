@@ -32,6 +32,8 @@ const (
 
 	// TPKindDefinition is the kind name of Cilium Tracing Policy
 	TPNamespacedKindDefinition = "TracingPolicyNamespaced"
+
+	K8sDomain = "k8s"
 )
 
 // +genclient
@@ -50,6 +52,7 @@ type TracingPolicy struct {
 // +genclient:noStatus
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:resource:categories={tetragon},singular="tracingpolicynamespaced",path="tracingpoliciesnamespaced",scope="Namespaced",shortName={tgtpn}
+// +kubebuilder:validation:XValidation:rule="!has(self.spec.hostSelector)",message="TracingPolicyNamespaced should have a null spec.hostSelector."
 type TracingPolicyNamespaced struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
@@ -65,6 +68,10 @@ func (tp *TracingPolicyNamespaced) TpInfo() string {
 	return fmt.Sprintf("%s (object:%d/%s) (type:%s/%s)", tp.ObjectMeta.Name, tp.ObjectMeta.Generation, tp.ObjectMeta.UID, tp.TypeMeta.Kind, tp.TypeMeta.APIVersion)
 }
 
+func (tp *TracingPolicyNamespaced) TpDomain() string {
+	return K8sDomain
+}
+
 func (tp *TracingPolicyNamespaced) TpName() string {
 	return tp.ObjectMeta.Name
 }
@@ -75,23 +82,32 @@ func (tp *TracingPolicyNamespaced) TpNamespace() string {
 
 type TracingPolicySpec struct {
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
 	// A list of kprobe specs.
 	KProbes []KProbeSpec `json:"kprobes,omitempty"`
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
 	// A list of tracepoint specs.
 	Tracepoints []TracepointSpec `json:"tracepoints,omitempty"`
 	// +kubebuilder:validation:Optional
 	// Enable loader events
 	Loader bool `json:"loader,omitempty"`
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
 	// A list of uprobe specs.
 	UProbes []UProbeSpec `json:"uprobes,omitempty"`
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
 	// A list of uprobe specs.
 	LsmHooks []LsmHookSpec `json:"lsmhooks,omitempty"`
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
 	// A list of usdt specs.
 	Usdts []UsdtSpec `json:"usdts,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
+	// A list of fentry specs.
+	Fentries []KProbeSpec `json:"fentries,omitempty"`
 
 	// +kubebuilder:validation:Optional
 	// PodSelector selects pods that this policy applies to
@@ -105,6 +121,25 @@ type TracingPolicySpec struct {
 	ContainerSelector *slimv1.LabelSelector `json:"containerSelector,omitempty"`
 
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchLabels) && !has(self.matchExpressions)",message="The hostSelector should be either null or {}."
+	// HostSelector selects hosts that this policy applies to.
+	// For now only ~ (none) and {} (all) is supported.
+	HostSelector *slimv1.LabelSelector `json:"hostSelector,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// NodeSelector selects the nodes, by label, on which Tetragon agents load
+	// this policy. If empty or unset, the policy is loaded on all nodes. This differs in
+	// purpose from hostSelector: nodeSelector controls where a policy is loaded
+	// (on which nodes), whereas hostSelector controls which workloads a loaded
+	// policy applies to (host vs pod workloads) and does not affect whether the
+	// policy is loaded on a node. Use nodeSelector to target a node group such
+	// as GPU nodes, a specific architecture or OS, or a canary pool; use
+	// hostSelector to scope a loaded policy to host workloads. Unlike
+	// hostSelector, nodeSelector supports arbitrary matchLabels and
+	// matchExpressions.
+	NodeSelector *slimv1.LabelSelector `json:"nodeSelector,omitempty"`
+
+	// +kubebuilder:validation:Optional
 	// A list of list specs.
 	Lists []ListSpec `json:"lists,omitempty"`
 
@@ -115,6 +150,19 @@ type TracingPolicySpec struct {
 	// +kubebuilder:validation:Optional
 	// A list of overloaded options
 	Options []OptionSpec `json:"options,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxProperties=128
+	// SelectorsMacros is used to define selectors macros, which can be used
+	// in probes/hooks selectors by their names.
+	SelectorsMacros map[string]KProbeSelector `json:"selectorsMacros,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// A list of state objects shared by all probes in the policy. The entries
+	// must be unique and there can be at most 10 entries.
+	// +kubebuilder:validation:MaxItems=10
+	// +kubebuilder:validation:XValidation:rule="self.all(x, self.exists_one(y, x.name == y.name))",message="state names must be unique"
+	States []State `json:"state,omitempty"`
 }
 
 func (tp *TracingPolicy) TpName() string {
@@ -127,6 +175,14 @@ func (tp *TracingPolicy) TpSpec() *TracingPolicySpec {
 
 func (tp *TracingPolicy) TpInfo() string {
 	return fmt.Sprintf("%s (object:%d/%s) (type:%s/%s)", tp.ObjectMeta.Name, tp.ObjectMeta.Generation, tp.ObjectMeta.UID, tp.TypeMeta.Kind, tp.TypeMeta.APIVersion)
+}
+
+func (tp *TracingPolicy) TpNamespace() string {
+	return ""
+}
+
+func (tp *TracingPolicy) TpDomain() string {
+	return K8sDomain
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

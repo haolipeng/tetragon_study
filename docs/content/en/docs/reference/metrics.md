@@ -28,7 +28,8 @@ Number of Tetragon perf events that are failed to be sent from the kernel.
 | label | values |
 | ----- | ------ |
 | `error` | `E2BIG, EAGAIN, EBUSY, EINVAL, ENOENT, ENOSPC, unknown` |
-| `msg_op` | `13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opcode` | `13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opstr` | `Cgroup, Clone, Data, Execve, Exit, GenericKprobe, GenericLSM, GenericTracepoint, GenericUSDT, GenericUprobe, Loader, Throttle` |
 
 ### `tetragon_build_info`
 
@@ -37,7 +38,7 @@ Build information about tetragon
 | label | values |
 | ----- | ------ |
 | `commit` | `931b70f2c9878ba985ba6b589827bea17da6ec33` |
-| `go_version` | `go1.25.6` |
+| `go_version` | `go1.27.5` |
 | `modified` | `false` |
 | `time ` | `2022-05-13T15:54:45Z` |
 | `version` | `v1.2.0` |
@@ -84,7 +85,7 @@ The size of received data events.
 
 | label | values |
 | ----- | ------ |
-| `op   ` | `bad, ok` |
+| `status` | `bad, ok` |
 
 ### `tetragon_data_events_total`
 
@@ -118,7 +119,7 @@ The total number of Tetragon errors. For internal use only.
 
 | label | values |
 | ----- | ------ |
-| `type ` | `event_finalize_process_info_failed, process_metadata_username_failed, process_pid_tid_mismatch_clone, process_pid_tid_mismatch_exec, process_pid_tid_mismatch_exit` |
+| `error` | `event_finalize_process_info_failed, process_metadata_username_failed, process_pid_tid_mismatch_clone, process_pid_tid_mismatch_exec, process_pid_tid_mismatch_exit` |
 
 ### `tetragon_event_cache_entries`
 
@@ -154,6 +155,10 @@ Number of retries when fetching info from the event cache.
 
 Number of inserts to the event cache.
 
+### `tetragon_events_export_failed_total`
+
+Total number of events that failed to export
+
 ### `tetragon_events_exported_bytes_total`
 
 Number of bytes exported for events
@@ -174,6 +179,10 @@ Number of events missing process info.
 
 Number of events dropped on export due to rate limiting
 
+### `tetragon_field_filter_failed_total`
+
+Number of events dropped due to field filter failure.
+
 ### `tetragon_flags_total`
 
 The total number of Tetragon flags. For internal use only.
@@ -182,9 +191,13 @@ The total number of Tetragon flags. For internal use only.
 | ----- | ------ |
 | `type ` | `clone, dataArgs, dataFilename, errorArgs, errorCWD, errorCgroupID, errorCgroupName, errorCgroupSubsys, errorCgroupSubsysCgrp, errorCgroups, errorEnvs, errorFilename, errorPathResolutionCwd, execve, inInitTree, miss, nocwd, procFS, rootcwd, truncArgs, unknown` |
 
-### `tetragon_generic_kprobe_merge_errors_total`
+### `tetragon_generic_kprobe_merge_pushed_total`
 
-The total number of failed attempts to merge a kprobe and kretprobe event.
+The total number of pushed events for later merge.
+
+### `tetragon_generic_kprobe_merge_total`
+
+The total number of attempts to merge a kprobe and kretprobe event.
 
 | label | values |
 | ----- | ------ |
@@ -192,14 +205,7 @@ The total number of failed attempts to merge a kprobe and kretprobe event.
 | `curr_type` | `enter, exit` |
 | `prev_fn` | `example_kprobe` |
 | `prev_type` | `enter, exit` |
-
-### `tetragon_generic_kprobe_merge_ok_total`
-
-The total number of successful attempts to merge a kprobe and kretprobe event.
-
-### `tetragon_generic_kprobe_merge_pushed_total`
-
-The total number of pushed events for later merge.
+| `status` | `error, ok` |
 
 ### `tetragon_handler_errors_total`
 
@@ -207,8 +213,9 @@ The total number of event handler errors. For internal use only.
 
 | label | values |
 | ----- | ------ |
-| `error_type` | `event_handler_failed, unknown_opcode` |
+| `error` | `event_handler_failed, perf_empty_data, unknown_opcode` |
 | `opcode` | `0, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opstr` | `Cgroup, Clone, Data, Execve, Exit, GenericKprobe, GenericLSM, GenericTracepoint, GenericUSDT, GenericUprobe, Loader, Throttle, Undef` |
 
 ### `tetragon_handling_latency`
 
@@ -216,7 +223,8 @@ The latency of handling messages in us.
 
 | label | values |
 | ----- | ------ |
-| `op   ` | `13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opcode` | `13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opstr` | `Cgroup, Clone, Data, Execve, Exit, GenericKprobe, GenericLSM, GenericTracepoint, GenericUSDT, GenericUprobe, Loader, Throttle` |
 
 ### `tetragon_map_capacity`
 
@@ -274,7 +282,8 @@ The total number of times we encounter a given message opcode. For internal use 
 
 | label | values |
 | ----- | ------ |
-| `msg_op` | `13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opcode` | `13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 5, 7` |
+| `opstr` | `Cgroup, Clone, Data, Execve, Exit, GenericKprobe, GenericLSM, GenericTracepoint, GenericUSDT, GenericUprobe, Loader, Throttle` |
 
 ### `tetragon_notify_overflowed_events_total`
 
@@ -346,6 +355,10 @@ Number of policy filter operations.
 
 The capacity of the process cache. Expected to be constant.
 
+### `tetragon_process_cache_early_deletions_total`
+
+Number of times the GC attempted to delete a process already marked as deleted. May indicate the GC is deleting processes too early.
+
 ### `tetragon_process_cache_evictions_total`
 
 Number of process cache LRU evictions. This includes all evictions: both explicit and capacity (implicit).
@@ -385,7 +398,25 @@ The number of loaded tracing policy by state.
 
 | label | values |
 | ----- | ------ |
-| `state` | `disabled, enabled, error, load_error` |
+| `state` | `disabled, enabled, error, load_error, partially_enabled, skipped` |
+
+### `tetragon_tracingpolicy_selector_actions_total`
+
+The total number of tracing policy actions observed per selector.
+
+| label | values |
+| ----- | ------ |
+| `action` | `monitor_notify_enforcer, monitor_override, monitor_set, monitor_signal, nopost, notify_enforcer, override, post, set, signal` |
+| `hook ` | `example_kprobe` |
+| `hook_index` | `    0` |
+| `policy` | `example-tracingpolicy` |
+| `policy_namespace` | `example-namespace` |
+| `selector_index` | `    0` |
+| `selector_label` | `example-selector` |
+
+### `tetragon_watcher_delete_pod_cache_evictions`
+
+The total evictions from the deleted pod cache.
 
 ### `tetragon_watcher_delete_pod_cache_hits`
 
@@ -432,7 +463,7 @@ Information about the Go environment.
 
 | label | values |
 | ----- | ------ |
-| `version` | `go1.25.6` |
+| `version` | `go1.27.5` |
 
 ### `go_memstats_alloc_bytes`
 
@@ -579,10 +610,10 @@ The total number of Tetragon events
 | label | values |
 | ----- | ------ |
 | `binary` | `example-binary` |
+| `event_type` | `PROCESS_EXEC, PROCESS_EXIT, PROCESS_KPROBE, PROCESS_LOADER, PROCESS_LSM, PROCESS_THROTTLE, PROCESS_TRACEPOINT, PROCESS_UPROBE, PROCESS_USDT, RATE_LIMIT_INFO` |
 | `namespace` | `example-namespace` |
 | `node_name` | `example-node-name` |
 | `pod  ` | `example-pod` |
-| `type ` | `PROCESS_EXEC, PROCESS_EXIT, PROCESS_KPROBE, PROCESS_LOADER, PROCESS_LSM, PROCESS_THROTTLE, PROCESS_TRACEPOINT, PROCESS_UPROBE, PROCESS_USDT, RATE_LIMIT_INFO` |
 | `workload` | `example-workload` |
 
 ### `tetragon_policy_events_total`

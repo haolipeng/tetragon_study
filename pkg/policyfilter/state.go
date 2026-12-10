@@ -1,28 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package policyfilter
 
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
+	"uuid"
 
-	"github.com/cilium/ebpf"
-
-	"github.com/cilium/tetragon/pkg/cgroups/fsscan"
 	slimv1 "github.com/cilium/tetragon/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/tetragon/pkg/labels"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
+	"github.com/cilium/tetragon/pkg/manager/events"
 	"github.com/cilium/tetragon/pkg/metrics/policyfiltermetrics"
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/podhelpers"
-	"github.com/cilium/tetragon/pkg/podhooks"
 
-	"github.com/google/uuid"
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/tools/cache"
 )
 
 // Policy filter is a mechanism for restricting  tracing policies on a subset
@@ -40,7 +39,7 @@ import (
 //   policy_id -> [ cgroup_id -> u8 ]
 //
 // If entry policy_id -> cgroup_id exists, then policy is to be applied. (u8 value is ignored for
-// now.)
+// now.) The reserved policy id 1 always contains all pod container cgroup ids.
 //
 // This package provides functions that can be used to update the bpf map. The map
 // needs to be updated in the following conditions:
@@ -59,40 +58,6 @@ import (
 //  (https://github.com/kubernetes/client-go/blob/master/examples/workqueue/main.go) instead locks
 //  for serialization
 
-func init() {
-	podhooks.RegisterCallbacksAtInit(podhooks.Callbacks{
-		PodCallbacks: func(podInformer cache.SharedIndexInformer) {
-			// register pod handlers for policyfilters
-			if pfState, err := GetState(); err == nil {
-				logger.GetLogger().Info("registering policyfilter pod handlers")
-				pfState.RegisterPodHandlers(podInformer)
-			}
-		},
-	})
-}
-
-const (
-	// polMapSize is the number of entries for the (inner) policy map. It
-	// should be large enough to accommodate the number of containers
-	// running in a system.
-	polMapSize = 32768
-
-	// same as POLICY_FILTER_MAX_POLICIES in policy_filter.h
-	polMaxPolicies = 128
-)
-
-type PolicyID uint32
-type PodID uuid.UUID
-type CgroupID uint64
-type StateID uint64
-
-const (
-	// we reserve 0 as a special value to indicate no filtering
-	NoFilterPolicyID         = 0
-	NoFilterID               = PolicyID(NoFilterPolicyID)
-	FirstValidFilterPolicyID = NoFilterPolicyID + 1
-)
-
 func (i PodID) String() string {
 	var x = uuid.UUID(i)
 	return x.String()
@@ -110,8 +75,6 @@ type podInfo struct {
 	id         PodID
 	namespace  string
 	labels     labels.Labels
-	workload   string
-	kind       string
 	containers []containerInfo
 
 	// cache of matched policies
@@ -219,6 +182,8 @@ func (pol *policy) podMatches(podNs string, podLabels labels.Labels) bool {
 	}
 
 	if _, ok := podLabels1[labels.K8sPodNamespace]; !ok {
+		// Writing to the labels is safe since the Pod's labels have
+		// been copied at the handler level, later calling this function.
 		podLabels1[labels.K8sPodNamespace] = podNs
 	}
 
@@ -249,6 +214,10 @@ func (pol *policy) matchingContainersCgroupIDs(containers []containerInfo) []Cgr
 	return cgroupIDs
 }
 
+type cgidFinder interface {
+	findCgroupID(podID PodID, containerID string) (CgroupID, error)
+}
+
 // State holds the necessary state for policyfilter
 type state struct {
 	log *slog.Logger
@@ -262,9 +231,6 @@ type state struct {
 	// polify filters (outer) map handle
 	pfMap PfMap
 
-	// global policy map handle
-	nsMap *NamespaceMap
-
 	cgidFinder cgidFinder
 }
 
@@ -276,7 +242,7 @@ func New(enableCgroupMap bool) (*state, error) {
 	log := logger.GetLogger().With("subsystem", "policy-filter")
 	return newState(
 		log,
-		&cgfsFinder{fsscan.New(), log},
+		newCgfsFinder(log),
 		enableCgroupMap,
 	)
 }
@@ -298,11 +264,6 @@ func newState(
 		return nil, err
 	}
 
-	ret.nsMap, err = newNamespaceMap()
-	if err != nil {
-		return nil, err
-	}
-
 	return ret, nil
 }
 
@@ -318,73 +279,64 @@ func (m *state) updatePodHandler(pod *v1.Pod) error {
 	}
 
 	namespace := pod.Namespace
-	workloadMeta, kindMeta := podhelpers.GetWorkloadMetaFromPod(pod)
-	workload := workloadMeta.Name
-	kind := kindMeta.Kind
-
-	err = m.UpdatePod(PodID(podID), namespace, workload, kind, pod.Labels, containerIDs, containerInfo)
+	err = m.UpdatePod(PodID(podID), namespace, maps.Clone(pod.Labels), containerIDs, containerInfo)
 	if err != nil {
 		m.log.Warn("policyfilter, UpdatePod failed",
 			logfields.Error, err,
 			"pod-id", podID,
 			"container-ids", containerIDs,
-			"namespace", namespace,
-			"workload", workload,
-			"kind", kind)
+			"namespace", namespace)
 		return err
 	}
 
 	return nil
 }
 
-func (m *state) getPodEventHandlers() cache.ResourceEventHandlerFuncs {
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			pod, ok := obj.(*v1.Pod)
-			if !ok {
-				logger.GetLogger().Warn(fmt.Sprintf("policyfilter, add-pod handler: unexpected object type: %T", pod))
-				return
-			}
-			err := m.updatePodHandler(pod)
-			policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.AddPodOperation, ErrorLabel(err))
-		},
-		UpdateFunc: func(_, newObj any) {
-			pod, ok := newObj.(*v1.Pod)
-			if !ok {
-				logger.GetLogger().Warn(fmt.Sprintf("policyfilter, update-pod handler: unexpected object type(s): new:%T", pod))
-				return
-			}
-			err := m.updatePodHandler(pod)
-			policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.UpdatePodOperation, ErrorLabel(err))
-		},
-		DeleteFunc: func(obj any) {
-			// Remove all containers for this pod
-			pod, ok := obj.(*v1.Pod)
-			if !ok {
-				logger.GetLogger().Warn(fmt.Sprintf("policyfilter, delete-pod handler: unexpected object type: %T", pod))
-				return
-			}
-			podID, err := uuid.Parse(string(pod.UID))
-			if err != nil {
-				logger.GetLogger().Warn("policyfilter, delete-pod: failed to parse id", "pod-id", pod.UID, logfields.Error, err)
-				return
-			}
-
-			namespace := pod.Namespace
-			err = m.DelPod(PodID(podID))
-			if err != nil {
-				logger.GetLogger().Warn("policyfilter, delete-pod handler: DelPod failed",
-					logfields.Error, err,
-					"pod-id", podID,
-					"namespace", namespace)
-			}
-			policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.DeletePodOperation, ErrorLabel(err))
-		},
-	}
+// onPodAdd handles a new pod observed by the cluster. The handler refreshes
+// pod -> policy mappings from the pod's current labels and containers.
+func (m *state) onPodAdd(pod *v1.Pod) {
+	err := m.updatePodHandler(pod)
+	policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.AddPodOperation, ErrorLabel(err))
 }
 
-func (m *state) RegisterPodHandlers(podInformer cache.SharedIndexInformer) {
-	podInformer.AddEventHandler(m.getPodEventHandlers())
+// onPodUpdate handles a pod update. The two-arg shape is preserved so future
+// label-diff optimisations can use `oldPod` without changing the
+// PodEventSource contract.
+func (m *state) onPodUpdate(_ /* oldPod */, newPod *v1.Pod) {
+	err := m.updatePodHandler(newPod)
+	policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.UpdatePodOperation, ErrorLabel(err))
+}
+
+func (m *state) onPodDelete(pod *v1.Pod) {
+	podID, err := uuid.Parse(string(pod.UID))
+	if err != nil {
+		m.log.Warn("policyfilter, delete-pod: failed to parse id", "pod-id", pod.UID, logfields.Error, err)
+		policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.DeletePodOperation, ErrorLabel(err))
+		return
+	}
+
+	err = m.DelPod(PodID(podID))
+	if err != nil {
+		m.log.Warn("policyfilter, delete-pod handler: DelPod failed",
+			logfields.Error, err,
+			"pod-id", podID,
+			"namespace", pod.Namespace)
+	}
+	policyfiltermetrics.OpInc(policyfiltermetrics.PodHandlersSubsys, policyfiltermetrics.DeletePodOperation, ErrorLabel(err))
+}
+
+// RegisterPodHandlers wires the policyfilter's pod-event handlers into the
+// supplied events.PodEventSource. The DeletedFinalStateUnknown unwrap and the
+// `obj.(*v1.Pod)` type assertion happen inside the adapter (see pkg/manager),
+// so this code only deals with concrete `*v1.Pod` values.
+func (m *state) RegisterPodHandlers(src events.PodEventSource) error {
+	if err := src.OnPodAdd(m.onPodAdd); err != nil {
+		return err
+	}
+	if err := src.OnPodUpdate(m.onPodUpdate); err != nil {
+		return err
+	}
+	return src.OnPodDelete(m.onPodDelete)
 }
 
 // Close releases resources allocated by the Manager. Specifically, we close and unpin the policy filter map.
@@ -434,7 +386,7 @@ func (m *state) delPod(id PodID) *podInfo {
 
 // AddPolicy adds a policy
 func (m *state) AddPolicy(polID PolicyID, namespace string, podLabelSelector *slimv1.LabelSelector,
-	containerLabelSelector *slimv1.LabelSelector) error {
+	containerLabelSelector *slimv1.LabelSelector, hostLabelSelector *slimv1.LabelSelector) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -484,6 +436,16 @@ func (m *state) AddPolicy(polID PolicyID, namespace string, podLabelSelector *sl
 		return fmt.Errorf("adding policy data to map failed: %w", err)
 	}
 
+	// based on the hostSelector we should add one entry in the inner map of the policy
+	// if hostSelector: nil -> No entry should be added
+	// if hostSelector: {} -> We should add an entry with key HostSelectorMode (UINT64_MAX)
+	if hostLabelSelector != nil && (len(hostLabelSelector.MatchLabels)+len(hostLabelSelector.MatchExpressions) == 0) {
+		if err := policy.polMap.addCgroupIDs([]CgroupID{CgroupID(HostSelectorMode)}); err != nil {
+			m.DelPolicy(polID) // Revert all previous actions. This call cannot fail as it always returns nil.
+			return fmt.Errorf("adding policy data for hostSelector to map failed: %w", err)
+		}
+	}
+
 	m.policies = append(m.policies, policy)
 
 	return nil
@@ -491,21 +453,19 @@ func (m *state) AddPolicy(polID PolicyID, namespace string, podLabelSelector *sl
 
 // DelPolicy will destroy all information for the provided policy
 func (m *state) DelPolicy(polID PolicyID) error {
-
-	if polID == NoFilterPolicyID {
+	if polID == NoFilterPolicyID || polID == AllPodsPolicyID {
 		return nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	policy := m.delPolicy(polID)
-	if policy != nil {
+	if policy := m.delPolicy(polID); policy != nil {
 		policy.polMap.Inner.Close()
 	} else {
 		m.log.Warn("DelPolicy: policy internal map not found", "policy-id", polID)
 	}
 
-	if err := m.pfMap.policyMap.Delete(polID); err != nil {
+	if err := m.pfMap.policyMapHandle().Delete(polID); err != nil {
 		m.log.Warn("DelPolicy: failed to remove policy from external map", "policy-id", polID)
 	}
 
@@ -514,7 +474,7 @@ func (m *state) DelPolicy(polID PolicyID) error {
 
 	for i := range m.pods {
 		pod := &m.pods[i]
-		pod.delCachedPolicy(policy.id)
+		pod.delCachedPolicy(polID)
 	}
 
 	return nil
@@ -525,53 +485,6 @@ func cgIDPointerStr(p *CgroupID) string {
 		return "(unknown)"
 	}
 	return fmt.Sprintf("%d", *p)
-}
-
-// addCgroupIDs add cgroups ids to the policy map
-// todo: use batch operations when supported
-func (m *state) addCgroupIDs(cinfo []containerInfo, pod *podInfo) error {
-	nsmap := m.nsMap
-
-	for _, c := range cinfo {
-		key := NSID{
-			Namespace: pod.namespace,
-			Workload:  pod.workload,
-			Kind:      pod.kind,
-		}
-		id, ok := nsmap.nsNameMap.Get(key)
-		if ok {
-			if err := nsmap.cgroupIdMap.Update(&c.cgID, id, ebpf.UpdateAny); err != nil {
-				logger.GetLogger().Warn("Unable to assign cgroup to existing namespace", logfields.Error, err)
-			}
-			continue
-		}
-		logger.GetLogger().Debug("update cgroupid map", "cgrp", c, "pod", pod, "id", nsmap.id)
-
-		// If this is a new namespace we create a new map entry and bind it to a stable id.
-		if err := nsmap.cgroupIdMap.Update(&c.cgID, nsmap.id, ebpf.UpdateAny); err != nil {
-			logger.GetLogger().Warn("Unable to insert cgroup id map",
-				logfields.Error, err,
-				"cgid", c.cgID,
-				"id", nsmap.id,
-				"ns", c.name)
-			continue
-		}
-		if ok := nsmap.nsIdMap.Add(nsmap.id, key); ok {
-			logger.GetLogger().Info("Id to namespace map caused eviction",
-				"cgid", c.cgID,
-				"id", nsmap.id,
-				"ns", c.name)
-		}
-		if ok := nsmap.nsNameMap.Add(key, nsmap.id); ok {
-			logger.GetLogger().Info("Namespace to Id map caused eviction",
-				"cgid", c.cgID,
-				"id", nsmap.id,
-				"ns", c.name)
-		}
-		nsmap.id++
-	}
-
-	return nil
 }
 
 // addPodContainers adds a list of containers (ids) to a pod.
@@ -631,7 +544,17 @@ func (m *state) addPodContainers(pod *podInfo, containerIDs []string,
 		"namespace", pod.namespace,
 		"containers-info", cinfo)
 
-	m.addCgroupIDs(cinfo, pod)
+	allPodCgIDs := make([]CgroupID, 0, len(cinfo))
+	for _, c := range cinfo {
+		allPodCgIDs = append(allPodCgIDs, c.cgID)
+	}
+	if err := m.pfMap.addCgroupIDsToPolicyMap(AllPodsID, allPodCgIDs); err != nil {
+		m.log.Warn("failed to update all-pods policy map",
+			logfields.Error, err,
+			"policy-id", AllPodsID,
+			"pod-id", pod.id,
+			"cgroup-ids", allPodCgIDs)
+	}
 
 	// update matching policy maps
 	for _, policyID := range pod.matchedPolicies {
@@ -665,12 +588,10 @@ func (m *state) addPodContainers(pod *podInfo, containerIDs []string,
 	}
 }
 
-func (m *state) addNewPod(podID PodID, namespace, workload, kind string, podLabels labels.Labels) *podInfo {
+func (m *state) addNewPod(podID PodID, namespace string, podLabels labels.Labels) *podInfo {
 	m.pods = append(m.pods, podInfo{
 		id:         podID,
 		namespace:  namespace,
-		workload:   workload,
-		kind:       kind,
 		labels:     podLabels,
 		containers: nil,
 	})
@@ -688,18 +609,17 @@ func (m *state) addNewPod(podID PodID, namespace, workload, kind string, podLabe
 // if the cgroup id of the container is known, cgID is not nil and it contains its value.
 //
 // The pod might or might not have been encountered before.
-func (m *state) AddPodContainer(podID PodID, namespace, workload, kind string, podLabels labels.Labels,
+func (m *state) AddPodContainer(podID PodID, namespace string, podLabels labels.Labels,
 	containerID string, cgID CgroupID, containerInfo podhelpers.ContainerInfo) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	pod := m.findPod(podID)
 	if pod == nil {
-		pod = m.addNewPod(podID, namespace, workload, kind, podLabels)
+		pod = m.addNewPod(podID, namespace, podLabels)
 		m.DebugLogWithCallers(4).Info("AddPodContainer: added pod",
 			"pod-id", podID,
 			"namespace", namespace,
-			"workload", workload,
 			"container-id", containerID,
 			"cgroup-id", cgID,
 			"container-info", containerInfo)
@@ -715,9 +635,20 @@ func (m *state) AddPodContainer(podID PodID, namespace, workload, kind string, p
 // delPodCgroupIDsFromPolicyMaps will delete cgorup entries for containers belonging to pod on all
 // policy maps.
 func (m *state) delPodCgroupIDsFromPolicyMaps(pod *podInfo, containers []containerInfo) {
-
 	if len(containers) == 0 {
 		return
+	}
+
+	allPodCgIDs := make([]CgroupID, 0, len(containers))
+	for _, c := range containers {
+		allPodCgIDs = append(allPodCgIDs, c.cgID)
+	}
+	if err := m.pfMap.delCgroupIDsFromPolicyMap(AllPodsID, allPodCgIDs); err != nil {
+		m.log.Warn("delPodCgroupIDsFromPolicyMaps: failed to delete cgroup ids from all-pods policy map",
+			logfields.Error, err,
+			"policy-id", AllPodsID,
+			"pod-id", pod.id,
+			"cgroup-ids", allPodCgIDs)
 	}
 
 	// check what policies match the pod, and delete the cgroup ids
@@ -864,7 +795,6 @@ func (m *state) applyPodPolicyDiff(pod *podInfo, polDiff *policiesDiffRes) {
 }
 
 func (pod *podInfo) containerDiff(newContainerIDs []string) ([]string, []string) {
-
 	// maintain a hash of new ids. The values indicate whether the id was seen in existing ids
 	// or not
 	newIDs := make(map[string]bool)
@@ -900,7 +830,7 @@ func (pod *podInfo) containerDiff(newContainerIDs []string) ([]string, []string)
 //   - add the ones that do not exist in the current state
 //
 // It is intended to be used from k8s watchers (where no cgroup information is available)
-func (m *state) UpdatePod(podID PodID, namespace, workload, kind string, podLabels labels.Labels,
+func (m *state) UpdatePod(podID PodID, namespace string, podLabels labels.Labels,
 	containerIDs []string, containerInfo []podhelpers.ContainerInfo) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -914,7 +844,7 @@ func (m *state) UpdatePod(podID PodID, namespace, workload, kind string, podLabe
 
 	pod := m.findPod(podID)
 	if pod == nil {
-		pod = m.addNewPod(podID, namespace, workload, kind, podLabels)
+		pod = m.addNewPod(podID, namespace, podLabels)
 		dlog.Info("UpdatePod: added pod")
 	} else if pod.namespace != namespace {
 		// sanity check: old and new namespace should match
@@ -961,18 +891,4 @@ func (m *state) UpdatePod(podID PodID, namespace, workload, kind string, podLabe
 
 	m.addPodContainers(pod, addIDs, nil, addContainerInfo)
 	return nil
-}
-
-func (m *state) GetNsId(stateID StateID) (*NSID, bool) {
-	if ns, ok := m.nsMap.nsIdMap.Get(stateID); ok {
-		return &ns, ok
-	}
-	return nil, false
-}
-
-func (m *state) GetIdNs(id NSID) (StateID, bool) {
-	if stateID, ok := m.nsMap.nsNameMap.Get(id); ok {
-		return stateID, ok
-	}
-	return StateID(0), false
 }

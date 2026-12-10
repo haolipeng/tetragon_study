@@ -3,14 +3,14 @@ apiVersion: v1
 kind: Service
 metadata:
   namespace: {{ .Release.Namespace }}
-  name: {{ include "tetragon-operator.name" . }}-metrics
+  name: {{ printf "%s-metrics" (include "tetragon-operator.name" .) | quote }}
   labels: 
     {{- include "tetragon-operator.labels" . | nindent 4 }}
 spec:
   ports:
     - name: metrics
-      port: {{ .Values.tetragonOperator.prometheus.port }}
-      targetPort: {{ .Values.tetragonOperator.prometheus.port }}
+      port: {{ .Values.tetragonOperator.prometheus.port | int64 }}
+      targetPort: {{ .Values.tetragonOperator.prometheus.port | int64 }}
       protocol: TCP
   selector:
     {{- include "tetragon-operator.selectorLabels" . | nindent 4 }}

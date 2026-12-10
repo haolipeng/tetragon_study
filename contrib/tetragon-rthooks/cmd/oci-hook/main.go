@@ -38,21 +38,25 @@ var (
 	binDir                          = getBinaryDir()
 	defaultLogFname                 = filepath.Join(binDir, "tetragon-oci-hook.log")
 	defaultConfFile                 = filepath.Join(binDir, "tetragon-oci-hook.json")
-	defaultAgentAddress             = "unix:///var/run/cilium/tetragon/tetragon.sock"
-	defaultAnnotationsNamespaceKeys = "io.kubernetes.pod.namespace,io.kubernetes.cri.sandbox-namespace"
-	defaultAllowNamspaces           = "kube-system"
+	defaultAgentAddress             = "unix:///var/run/tetragon/tetragon.sock"
+	defaultAnnotationsNamespaceKeys = []string{
+		"io.kubernetes.pod.namespace",
+		"io.kubernetes.cri.sandbox-namespace",
+	}
+	defaultAllowNamspaces = "kube-system"
 )
 
 var cliConf struct {
-	LogFname            string        `name:"log-fname" default:"${defLogFname}" help:"log output filename."`
-	LogLevel            string        `name:"log-level" default:"info" help:"log level"`
-	AgentAddr           string        `name:"grpc-address" default:"${defAgentAddress}" help:"Tetragon agent gRPC address"`
-	GrpcTimeout         time.Duration `name:"grpc-timeout" default:"10s" help:"timeout for connecting to the agent"`
-	DisableGrpc         bool          `name:"disable-grpc" default:false help:"do not connect to the agent. Instead, write a message to the log"`
-	JustPrintConfig     bool          `name:"just-print-config" default:false help:"just print the config and exit"`
-	AnnNamespaceKeys    []string      `name:"annotations-namespace-key" default:"${defAnnotationsNamespaceKeys}" help:"Runtime annotation keys for accessing k8s namespace"`
-	FailCelUser         string        `name:"fail-cel-expr" help:"CEL expression to decide whether to fail (and stop container from starting) or not"`
-	FailAllowNamespaces []string      `name:"fail-allow-namespaces" default:"${defAllowNamespaces}" help:"The hook will not fail for the specified namespaces, as determined by runtime annotation labels. Flag will be ignored if fail-cel-expr is set."`
+	LogFname                 string        `name:"log-fname" default:"${defLogFname}" help:"log output filename."`
+	LogLevel                 string        `name:"log-level" default:"info" help:"log level"`
+	AgentAddr                string        `name:"grpc-address" default:"${defAgentAddress}" help:"Tetragon agent gRPC address"`
+	GrpcTimeout              time.Duration `name:"grpc-timeout" default:"10s" help:"timeout for connecting to the agent"`
+	DisableGrpc              bool          `name:"disable-grpc" default:false help:"do not connect to the agent. Instead, write a message to the log"`
+	JustPrintConfig          bool          `name:"just-print-config" default:false help:"just print the config and exit"`
+	AnnNamespaceKeys         []string      `name:"annotations-namespace-key" default:"${defAnnotationsNamespaceKeys}" help:"Runtime annotation keys for accessing k8s namespace"`
+	FailCelUser              string        `name:"fail-cel-expr" help:"CEL expression to decide whether to fail (and stop container from starting) or not"`
+	FailAllowNamespaces      []string      `name:"fail-allow-namespaces" default:"${defAllowNamespaces}" help:"The hook will not fail for the specified namespaces, as determined by runtime annotation labels. Flag will be ignored if fail-cel-expr is set."`
+	FailAllowNamespacesRegex []string      `name:"fail-allow-namespaces-regex" help:"RE2 regex patterns for namespaces the hook will not fail for. Substring match by default; use ^ and $ anchors for full-string matching (e.g. '^kube-.*$'). Can be combined with --fail-allow-namespaces. Ignored if fail-cel-expr is set."`
 
 	HookName string `arg:"" name:"hook"`
 }
@@ -279,7 +283,9 @@ func createContainerHook(log *slog.Logger) (error, map[string]string) {
 	spec, err := readJsonSpec(configName)
 	if err != nil {
 		log.Warn("failed to read spec file", "name", configName, "error", err)
-	} else if cgroupPath, err = getCgroupPath(spec); err != nil {
+		return err, nil
+	}
+	if cgroupPath, err = getCgroupPath(spec); err != nil {
 		log.Warn("error getting cgroup path", "error", err)
 	}
 
@@ -293,6 +299,9 @@ func createContainerHook(log *slog.Logger) (error, map[string]string) {
 	// container root directory. In "containerd (createRuntime)" we need to
 	// append the rootDir the root path from the spec.
 	if configName == filepath.Join(rootDir, "config.json") {
+		if spec.Root == nil || spec.Root.Path == "" {
+			return errors.New("root path missing in spec"), spec.Annotations
+		}
 		rootDir = path.Join(rootDir, spec.Root.Path)
 	}
 
@@ -363,14 +372,10 @@ func checkFail(log *slog.Logger, prog *celProg, annotations map[string]string) e
 }
 
 func failTestProg() (*celProg, error) {
-	var ret *celProg
-	var err error
 	if expr := cliConf.FailCelUser; expr != "" {
-		ret, err = celUserExpr(expr)
-	} else {
-		ret, err = celAllowNamespaces(cliConf.FailAllowNamespaces)
+		return celUserExpr(expr)
 	}
-	return ret, err
+	return celAllowNamespacesWithPatterns(cliConf.FailAllowNamespaces, cliConf.FailAllowNamespacesRegex)
 }
 
 type logHandler struct {
@@ -391,7 +396,7 @@ func main() {
 		kong.Vars{
 			"defLogFname":                 defaultLogFname,
 			"defAgentAddress":             defaultAgentAddress,
-			"defAnnotationsNamespaceKeys": defaultAnnotationsNamespaceKeys,
+			"defAnnotationsNamespaceKeys": strings.Join(defaultAnnotationsNamespaceKeys, ","),
 			"defAllowNamespaces":          defaultAllowNamspaces,
 		},
 		kong.Configuration(kong.JSON, defaultConfFile),

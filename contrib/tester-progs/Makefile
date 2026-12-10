@@ -37,11 +37,31 @@ PROGS = sigkill-tester \
 	usdt-resolve \
 	uretprobe \
 	uprobe-resolve \
-	regs-override
+	regs-override \
+	usdt-args \
+	uprobe-null \
+	uprobe-caller \
+	uprobe-simple \
+	uprobe-selector-targets-1 \
+	uprobe-selector-targets-2 \
+	uprobe-execve \
+	uprobe-arg-targets \
+	uprobe-static-chain \
+	uprobe-big-struct \
+	pclntab-unstripped \
+	pclntab-stripped \
+	null-mount \
+	resolve-nested-anon-struct \
+	cel-regs-override
 
-LIBS = libuprobe.so
+LIBS =	libuprobe.so \
+	libuprobe-static-chain.so \
+	libuprobe-arg-target-1.so \
+	libuprobe-arg-target-2.so \
+	libtester.so
 
 all: $(PROGS)
+	chmod -R go-w .
 
 %: %.c
 	$(GCC) -Wall $< -o $@
@@ -79,11 +99,32 @@ exit-leader: exit-leader.c
 exit-code: exit-code.c
 	$(GCC) -Wall $< -o $@ -lpthread
 
-libuprobe.so: uprobe-lib.c
+libuprobe.so: uprobe-lib.c uprobe-big-struct.h
 	$(GCC) -Wall -fPIC $< -o $@ -shared
 
-uprobe-test-1: uprobe-test.c libuprobe.so
-	$(GCC) -Wall $< -o $@ $(CURDIR)/libuprobe.so
+uprobe-selector-targets-1 uprobe-selector-targets-2: uprobe-selector-targets.c libuprobe.so
+	$(GCC) -Wall $< -o $@ -L . -luprobe -Wl,-rpath,'$$ORIGIN'
+
+libuprobe-static-chain.so: uprobe-static-chain.c
+	$(GCC) -Wall -fPIC -DSTATIC_CHAIN_REPLACEMENT $< -o $@ -shared
+
+uprobe-static-chain: uprobe-static-chain.c libuprobe-static-chain.so
+	$(GCC) -Wall $< -o $@
+
+uprobe-big-struct: uprobe-big-struct.c uprobe-big-struct.h libuprobe.so
+	$(GCC) -Wall $< -o $@
+
+libuprobe-arg-target-1.so libuprobe-arg-target-2.so: uprobe-arg-target-lib.c
+	$(GCC) -Wall -fPIC -DTARGET_VALUE=$(patsubst libuprobe-arg-target-%.so,%,$@) $< -o $@ -shared
+
+uprobe-arg-targets: uprobe-arg-targets.c libuprobe-arg-target-1.so libuprobe-arg-target-2.so
+	$(GCC) -Wall $< -o $@
+
+libtester.so: tester-lib.c
+	$(GCC) -Wall -fPIC $< -o $@ -shared
+
+uprobe-test-1: uprobe-test.c tester-lib.h libuprobe.so libtester.so
+	$(GCC) -Wall $< -o $@ -L . -luprobe -ltester -Wl,-rpath,'$$ORIGIN'
 
 uprobe-test-2: uprobe-test-1
 	cp uprobe-test-1 uprobe-test-2
@@ -93,6 +134,9 @@ capabilities-gained: capabilities-gained.c
 
 usdt: usdt.c
 	$(GCC) -Wall $< -o $@
+
+usdt-args: usdt-args.c tester-lib.h libtester.so
+	$(GCC) -Wall $< -o $@ -L . -ltester -Wl,-rpath,'$$ORIGIN'
 
 capabilities-ioperm: capabilities-ioperm.c
 	$(GCC) -Wall $< -o $@
@@ -108,7 +152,32 @@ usdt-resolve: usdt-resolve.c
 	llvm-objcopy -I binary -O elf64-x86-64 --rename-section .data=.BTF $@.btf.tmp $@.btf
 	rm $@.btf.tmp
 
-uprobe-resolve: uprobe-resolve.c
+uprobe-resolve: uprobe-resolve.c tester-lib.h libtester.so
+	$(GCC) -ggdb3 -O2 -Wall $< -o $@ -L . -ltester -Wl,-rpath,'$$ORIGIN'
+	pahole -J $@
+	llvm-objcopy --dump-section .BTF=$@.btf.tmp $@
+	llvm-objcopy -I binary -O elf64-x86-64 --rename-section .data=.BTF $@.btf.tmp $@.btf
+	rm $@.btf.tmp
+
+# Use a custom linker script (buildid-first.ld) to ensure that the first note section
+# is the buildID section. Only kernels containing the following patch look further than
+# the first note section for the buildID. This patch is available in upstream kernels >=5.9.
+uprobe-caller: uprobe-caller.c libuprobe.so
+	# https://github.com/torvalds/linux/commit/b33164f2bd1cedb094c32cb466287116164457ae
+	$(GCC) -ggdb3 -O0 -Wall -fcf-protection=none -fno-omit-frame-pointer $< -o $@ -L . -luprobe -Wl,-rpath,'$$ORIGIN' -Wl,-T,buildid-first.ld
+	pahole -J $@
+	llvm-objcopy --dump-section .BTF=$@.btf.tmp $@
+	llvm-objcopy -I binary -O elf64-x86-64 --rename-section .data=.BTF $@.btf.tmp $@.btf
+	rm $@.btf.tmp
+
+uprobe-null: uprobe-null.c
+	$(GCC) -ggdb3 -O2 -Wall $< -o $@
+	pahole -J $@
+	llvm-objcopy --dump-section .BTF=$@.btf.tmp $@
+	llvm-objcopy -I binary -O elf64-x86-64 --rename-section .data=.BTF $@.btf.tmp $@.btf
+	rm $@.btf.tmp
+
+resolve-nested-anon-struct: resolve-nested-anon-struct.c
 	$(GCC) -ggdb3 -O2 -Wall $< -o $@
 	pahole -J $@
 	llvm-objcopy --dump-section .BTF=$@.btf.tmp $@
@@ -147,8 +216,21 @@ user-stacktrace: FORCE
 test-helper: FORCE
 	go build -o test-helper ./go/test-helper
 
+pclntab-unstripped: FORCE
+	go build -o $@ ./go/pclntab-test
+
+pclntab-stripped: FORCE
+	go build -ldflags='-s -w' -o $@ ./go/pclntab-test
+
 .PHONY: clean
 clean:
-	rm -f $(PROGS) $(LIBS)
+	rm -f $(PROGS) $(LIBS) *.btf
+
+OTHER_FILES = resolve-nested-anon-struct.btf uprobe-resolve.btf
+
+# Used by top-level Makefile to create a tester-progs tarball
+.PHONY: all-files
+all-files:
+	@echo $(PROGS) $(LIBS) $(OTHER_FILES)
 
 FORCE:

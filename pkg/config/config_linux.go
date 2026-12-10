@@ -42,10 +42,19 @@ func ExecUpdateObj() string {
 func ExitObj() string {
 	if EnableRhel7Progs() {
 		return "bpf_exit_v310.o"
+	} else if EnableV61Progs() {
+		return "bpf_exit_v61.o"
 	} else if EnableV511Progs() {
 		return "bpf_exit_v511.o"
 	}
 	return "bpf_exit.o"
+}
+
+func ExecveBprmCommitObj() string {
+	if EnableV61Progs() {
+		return "bpf_execve_bprm_commit_creds_v61.o"
+	}
+	return "bpf_execve_bprm_commit_creds.o"
 }
 
 func ForkObj() string {
@@ -75,6 +84,17 @@ func GenericKprobeObjs(multi bool) (string, string) {
 		return "bpf_generic_kprobe_v53.o", "bpf_generic_retkprobe_v53.o"
 	}
 	return "bpf_generic_kprobe.o", "bpf_generic_retkprobe.o"
+}
+
+func GenericTracingObjs() (string, string) {
+	if EnableV61Progs() {
+		return "bpf_generic_fentry_v61.o", "bpf_generic_fexit_v61.o"
+	} else if kernels.MinKernelVersion("5.11") {
+		return "bpf_generic_fentry_v511.o", "bpf_generic_fexit_v511.o"
+	} else if EnableLargeProgs() {
+		return "bpf_generic_fentry_v53.o", "bpf_generic_fexit_v53.o"
+	}
+	return "bpf_generic_fentry.o", "bpf_generic_fexit.o"
 }
 
 // GenericUprobeObjs returns the generic uprobe and generic uretprobe objects
@@ -185,6 +205,11 @@ func EnableV61Progs() bool {
 	if option.Config.ForceSmallProgs {
 		return false
 	}
+
+	if !bpf.HasTaskStorageHelper() {
+		return false
+	}
+
 	kernelVer, _, _ := kernels.GetKernelVersion(option.Config.KernelVersion, option.Config.ProcFS)
 	return (int64(kernelVer) >= kernels.KernelStringToNumeric("6.1.0"))
 }

@@ -12,7 +12,7 @@ linters:
     - errorlint
     - exptostd
     - goheader
-    - gomodguard
+    - gomodguard_v2
     - govet
     - ineffassign
     - intrange
@@ -27,6 +27,7 @@ linters:
     - staticcheck
     - testifylint
     - unused
+    - wsl_v5
   settings:
     dupword:
       keywords:
@@ -43,6 +44,15 @@ linters:
         - "on"
         - at
         - from
+    sloglint:
+      no-mixed-args: true
+      kv-only: true
+      no-global: "default"
+      forbidden-keys:
+        - time
+        - level
+        - msg
+        - source
     goheader:
       values:
         regexp:
@@ -50,6 +60,11 @@ linters:
       template: |-
         SPDX-License-Identifier: Apache-2.0
         Copyright Authors of {{ PROJECT }}
+    wsl_v5:
+      default: none
+      enable:
+        - err
+        - leading-whitespace
     gomodguard:
       blocked:
         modules:

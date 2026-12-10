@@ -18,7 +18,6 @@ import (
 	"sync"
 	"syscall"
 
-	"go.uber.org/multierr"
 	"golang.org/x/sys/unix"
 
 	"github.com/cilium/tetragon/pkg/logger/logfields"
@@ -271,12 +270,6 @@ func setDeploymentMode(cgroupPath string) error {
 
 	if option.Config.EnableK8s {
 		deploymentMode = DEPLOY_K8S
-		return nil
-	}
-
-	if cgroupPath == "" {
-		// Probably namespaced
-		deploymentMode = DEPLOY_CONTAINER
 		return nil
 	}
 
@@ -729,7 +722,7 @@ func HostCgroupRoot() (string, error) {
 		return path2, nil
 	}
 
-	err := multierr.Append(
+	err := errors.Join(
 		fmt.Errorf("failed to set path %s as cgroup root %w", path1, err1),
 		fmt.Errorf("failed to set path %s as cgroup root %w", path2, err2),
 	)
@@ -804,7 +797,6 @@ func CgroupIDFromPID(pid uint32) (uint64, error) {
 // This function deals with this by checking for a child directory. If it finds one (and only one)
 // it uses the cgroup id from the child.
 func GetCgroupIDFromSubCgroup(p string) (uint64, error) {
-
 	getSingleDirChild := func() string {
 		var ret string
 		dentries, err := os.ReadDir(p)

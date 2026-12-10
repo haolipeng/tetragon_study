@@ -103,7 +103,7 @@ func tester() int {
 			os.Stdout.Sync()
 			time.Sleep(100 * time.Millisecond)
 			if err := os.WriteFile("/proc/sysrq-trigger", []byte("o"), 0777); err != nil {
-				fmt.Printf("failed to use syseq-trigger to shutdown machine")
+				fmt.Printf("failed to use sysrq-trigger to shutdown machine: %v\n", err)
 				return
 			}
 			// wait for the powerdown before init is killed to avoid confusing messages from the kernel
@@ -115,6 +115,10 @@ func tester() int {
 
 	if os.Getpid() == 1 {
 		doPID0()
+		if err := os.WriteFile("/proc/sys/net/core/bpf_jit_harden", []byte("2"), 0644); err != nil {
+			fmt.Printf("failed to enable BPF JIT hardening: %v\n", err)
+			return 1
+		}
 	}
 
 	printInfo()

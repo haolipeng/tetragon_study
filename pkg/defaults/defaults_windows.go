@@ -33,8 +33,15 @@ const (
 	// Used by both client cli to guess unix socket address and by bugtool
 	InitInfoFile = DefaultRunDir + "tetragon-info.json"
 
+	// BugtoolExtraFiles is the file location for extra files to include in bugtool archives.
+	// Written by the daemon at startup, read by the CLI at bugtool time.
+	BugtoolExtraFiles = DefaultRunDir + "tetragon-bugtool-extra-files.json"
+
 	// Default directory from where to load tracing policies.
 	DefaultTpDir = DefaultRunDir + "tetragon.tp.d"
+
+	// Default directory in which to persist tracing policies installed over gRPC.
+	DefaultGRPCPolicyDir = DefaultRunDir + "grpc-policies"
 
 	// Default secure export logs permissions
 	DefaultLogsPermission = "600"
@@ -51,4 +58,26 @@ const (
 
 	// defaults for the {k,u}retprobes lru cache
 	DefaultRetprobesCacheSize = 4096
+
+	// DefaultSleepablePreloadSize is the default maximum number of entries in the sleepable preload map.
+	DefaultSleepablePreloadSize = 32768
+
+	// DefaultSleepableOffloadSize is the default maximum number of entries in the sleepable offload map.
+	DefaultSleepableOffloadSize = 32768
+
+	// DefaultUprobeHeapSize is the default maximum number of entries in the
+	// process call heap map used by uprobe/usdt sensors.
+	DefaultUprobeHeapSize = 32768
+
+	// DefaultFentryHeapSize is the default maximum number of entries in the
+	// process call heap map used by fentry/fexit sensors.
+	DefaultFentryHeapSize = 32768
+
+	// DefaultLsmHeapSize is the default maximum number of entries in the
+	// process call heap map used by lsm sensors.
+	DefaultLsmHeapSize = 32768
+
+	// DefaultMaxGRPCRecvMsgSize is the default maximum gRPC receive message
+	// size for the tetra CLI (10MB).
+	DefaultMaxGRPCRecvMsgSize = 10 * 1024 * 1024
 )

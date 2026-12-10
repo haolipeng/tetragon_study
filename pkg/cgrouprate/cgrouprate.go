@@ -31,6 +31,7 @@ import (
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/api/processapi"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/cgroups"
 	"github.com/cilium/tetragon/pkg/grpc/tracing"
 	"github.com/cilium/tetragon/pkg/ktime"
 	"github.com/cilium/tetragon/pkg/logger"
@@ -81,7 +82,6 @@ func newCgroupRate(
 	listener observer.Listener,
 	hash *program.Map,
 	opts *option.CgroupRate) *CgroupRate {
-
 	return &CgroupRate{
 		listener: listener,
 		log:      logger.GetLogger(),
@@ -95,7 +95,6 @@ func newCgroupRate(
 func NewCgroupRate(ctx context.Context,
 	listener observer.Listener,
 	opts *option.CgroupRate) error {
-
 	if opts.Events == 0 || opts.Interval == 0 {
 		logger.GetLogger().Info(fmt.Sprintf("Cgroup rate disabled (%d/%s)", opts.Events, time.Duration(opts.Interval).String()))
 		return nil
@@ -115,7 +114,6 @@ func NewCgroupRate(ctx context.Context,
 func NewTestCgroupRate(listener observer.Listener,
 	hash *program.Map,
 	opts *option.CgroupRate) {
-
 	glSt.handle = newCgroupRate(listener, hash, opts)
 }
 
@@ -171,7 +169,7 @@ func (r *CgroupRate) processCgroups() {
 		return
 	}
 
-	last, err := ktime.Monotonic()
+	last, err := ktime.Now()
 	if err != nil {
 		return
 	}
@@ -294,7 +292,7 @@ func Check(kube *processapi.MsgK8s, ktime uint64) {
 	cq := &cgroupQueue{
 		id:    kube.Cgrpid,
 		ktime: ktime,
-		name:  string(kube.Docker[:]),
+		name:  cgroups.CgroupNameFromCStr(kube.Docker[:]),
 	}
 
 	glSt.handle.ch <- cq

@@ -6,13 +6,20 @@ package sensors
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
-	slimv1 "github.com/cilium/tetragon/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
+)
+
+const (
+	BaseSensorName = "__base__"
+	sensorsDomain  = "sensors"
 )
 
 type handler struct {
@@ -66,66 +73,38 @@ func SensorsFromPolicy(tp tracingpolicy.TracingPolicy, filterID policyfilter.Pol
 
 // revive:enable:exported
 
-// updatePolicyFilter will update the policyfilter state so that filtering for
-// i) namespaced policies and ii) pod label filters happens.
-//
-// It returns:
-//
-//	policyfilter.NoFilterID, nil if no filtering is needed
-//	policyfilter.PolicyID(tpID), nil if filtering is needed and policyfilter has been successfully set up
-//	_, err if an error occurred
-func (h *handler) updatePolicyFilter(tp tracingpolicy.TracingPolicy, tpID uint64) (policyfilter.PolicyID, error) {
-	var namespace string
-	if tpNs, ok := tp.(tracingpolicy.TracingPolicyNamespaced); ok {
-		namespace = tpNs.TpNamespace()
-	}
-
-	var podSelector *slimv1.LabelSelector
-	if ps := tp.TpSpec().PodSelector; ps != nil {
-		if len(ps.MatchLabels)+len(ps.MatchExpressions) > 0 {
-			podSelector = ps
-		}
-	}
-
-	var containerSelector *slimv1.LabelSelector
-	if ps := tp.TpSpec().ContainerSelector; ps != nil {
-		if len(ps.MatchLabels)+len(ps.MatchExpressions) > 0 {
-			containerSelector = ps
-		}
-	}
-
-	// we do not call AddPolicy unless filtering is actually needed. This
-	// means that if policyfilter is disabled
-	// (option.Config.EnablePolicyFilter is false) then loading the policy
-	// will only fail if filtering is required.
-	if namespace == "" && podSelector == nil && containerSelector == nil {
-		return policyfilter.NoFilterID, nil
-	}
-
-	filterID := policyfilter.PolicyID(tpID)
-	if err := h.pfState.AddPolicy(filterID, namespace, podSelector, containerSelector); err != nil {
-		return policyfilter.NoFilterID, err
-	}
-	return filterID, nil
-}
-
-func (h *handler) addTracingPolicy(op *tracingPolicyAdd) error {
-	h.collections.mu.Lock()
-	defer h.collections.mu.Unlock()
+// registerNewCollection allocates a policy ID for op and adds the resulting
+// collection to the map.
+// Should be called with h.collections.mu locked (for writing).
+func (h *handler) registerNewCollection(op *tracingPolicyAdd) (*collection, error) {
 	collections := h.collections.c
-	// allow overriding existing policy collection that resulted in an error
-	// during the loading state
-	if col, exists := collections[op.ck]; exists && col.state != LoadErrorState {
-		return fmt.Errorf("failed to add tracing policy %s, a sensor collection with the key already exists", op.ck)
+	// allow overriding an existing policy collection that holds no BPF state:
+	// one that resulted in an error during the loading state, or one that was
+	// skipped on this node
+	if col, exists := collections[op.ck]; exists && col.state != LoadErrorState && col.state != SkippedState {
+		return nil, fmt.Errorf("failed to add tracing policy %s, a sensor collection with the key already exists", op.ck)
 	}
-	tpID := h.allocPolicyID()
 
-	col := collection{
+	col := &collection{
 		name:            op.ck.name,
 		tracingpolicy:   op.tp,
-		tracingpolicyID: uint64(tpID),
+		tracingpolicyID: h.allocPolicyID(),
 	}
-	collections[op.ck] = &col
+	collections[op.ck] = col
+	return col, nil
+}
+
+func (h *handler) addTracingPolicy(op *tracingPolicyAdd) (err error) {
+	h.collections.mu.Lock()
+	defer h.collections.mu.Unlock()
+	col, err := h.registerNewCollection(op)
+	if err != nil {
+		return
+	}
+	if op.state == SkippedState {
+		col.state = SkippedState
+		return
+	}
 
 	// update policy filter state before loading the sensors of the policy.
 	//
@@ -136,36 +115,58 @@ func (h *handler) addTracingPolicy(op *tracingPolicyAdd) error {
 	// to work if no filtering is needed. A sensor that does not support
 	// policyfilter should return an error on PolicyHandler if a filter id
 	// other than filterID is passed.
-	filterID, err := h.updatePolicyFilter(op.tp, tpID)
+	filterID, err := h.updatePolicyFilter(op.tp, col.tracingpolicyID)
 	if err != nil {
 		col.err = err
 		col.state = LoadErrorState
-		return err
+		return
 	}
 	col.policyfilterID = uint64(filterID)
+	defer func() {
+		if err != nil {
+			// if addTracingPolicy fails, remove the policyfilter ID and reset the value in
+			// the collection.
+			h.pfState.DelPolicy(filterID)
+			col.policyfilterID = uint64(policyfilter.NoFilterID)
+		}
+	}()
 
 	sensors, err := sensorsFromPolicyHandlers(op.tp, filterID)
 	if err != nil {
 		col.err = err
 		col.state = LoadErrorState
-		return err
+		return
 	}
 	col.sensors = make([]SensorIface, 0, len(sensors))
 	col.sensors = append(col.sensors, sensors...)
+	if op.state == DisabledState {
+		col.state = DisabledState
+		return
+	}
 	col.state = LoadingState
+
+	notAllowedReasons := make([]string, 0, len(col.sensors))
+	for _, s := range col.sensors {
+		notAllowedReason := s.DisableNotAllowed()
+		if notAllowedReason != "" {
+			notAllowedReasons = append(notAllowedReasons, notAllowedReason)
+		}
+	}
+	col.disableNotAllowed = strings.Join(notAllowedReasons, "; ")
 
 	// unlock so that policyLister can access the collections (read-only) while we are loading.
 	h.collections.mu.Unlock()
-	err = h.load(&col)
+	err = h.load(col)
 	h.collections.mu.Lock()
 
 	if err != nil {
 		col.err = err
 		col.state = LoadErrorState
-		return err
+		col.destroy(true)
+		return
 	}
-	col.state = EnabledState
-	return nil
+	col.state = col.getEnabledStateType()
+	return
 }
 
 func (h *handler) deleteTracingPolicy(op *tracingPolicyDelete) error {
@@ -194,8 +195,12 @@ func (h *handler) deleteTracingPolicy(op *tracingPolicyDelete) error {
 
 // should be called with h.collections.mu locked (for writing)
 func (h *handler) doDisableTracingPolicy(col *collection) error {
-	if col.state != EnabledState {
+	if !col.isEnabled() {
 		return fmt.Errorf("tracing policy %s is not enabled", col.name)
+	}
+
+	if col.disableNotAllowed != "" {
+		return fmt.Errorf("tracing policy %s cannot be disabled: %s", col.name, col.disableNotAllowed)
 	}
 
 	col.state = UnloadingState
@@ -231,10 +236,19 @@ func (h *handler) doEnableTracingPolicy(col *collection) error {
 	if err != nil {
 		col.state = LoadErrorState
 		col.err = fmt.Errorf("failed to enable tracing policy %q: %w", col.name, err)
+		col.destroy(true)
+		// The policy is not loaded, so release its policyfilter ID (as in
+		// addTracingPolicy): keeping it registered would leak one of the
+		// policyfilter map slots for as long as this failed collection
+		// exists.
+		if filterID := policyfilter.PolicyID(col.policyfilterID); filterID != policyfilter.NoFilterID {
+			h.pfState.DelPolicy(filterID)
+			col.policyfilterID = uint64(policyfilter.NoFilterID)
+		}
 		return col.err
 	}
 
-	col.state = EnabledState
+	col.state = col.getEnabledStateType()
 	return nil
 }
 
@@ -249,6 +263,11 @@ func (h *handler) configureTracingPolicy(
 	col, exists := collections[ck]
 	if !exists {
 		return fmt.Errorf("tracing policy %s does not exist", ck)
+	}
+
+	// a skipped policy has no sensors and no BPF maps to configure
+	if col.state == SkippedState {
+		return fmt.Errorf("tracing policy %s is skipped: it is not loaded on this node", ck)
 	}
 
 	var err error
@@ -275,7 +294,7 @@ func (h *handler) addSensor(op *sensorAdd) error {
 	defer h.collections.mu.Unlock()
 	collections := h.collections.c
 	// Treat sensors as cluster-wide operations
-	ck := collectionKey{op.name, ""}
+	ck := collectionKey{op.name, "", sensorsDomain}
 	if _, exists := collections[ck]; exists {
 		return fmt.Errorf("sensor %s already exists", ck)
 	}
@@ -291,8 +310,16 @@ func removeAllSensors(h *handler, unpin bool) {
 	defer h.collections.mu.Unlock()
 	collections := h.collections.c
 	for ck, col := range collections {
-		col.destroy(unpin)
-		delete(collections, ck)
+		if col.name == BaseSensorName {
+			// Base sensor always unloaded last
+			defer func(ck collectionKey, col *collection) {
+				col.destroy(unpin)
+				delete(collections, ck)
+			}(ck, col)
+		} else {
+			col.destroy(unpin)
+			delete(collections, ck)
+		}
 	}
 }
 
@@ -310,7 +337,7 @@ func (h *handler) removeSensor(op *sensorRemove) error {
 	defer h.collections.mu.Unlock()
 	collections := h.collections.c
 	// Treat sensors as cluster-wide operations
-	ck := collectionKey{op.name, ""}
+	ck := collectionKey{op.name, "", sensorsDomain}
 	col, exists := collections[ck]
 	if !exists {
 		return fmt.Errorf("sensor %s does not exist", ck)
@@ -325,7 +352,7 @@ func (h *handler) enableSensor(op *sensorEnable) error {
 	h.collections.mu.Lock()
 	collections := h.collections.c
 	// Treat sensors as cluster-wide operations
-	ck := collectionKey{op.name, ""}
+	ck := collectionKey{op.name, "", sensorsDomain}
 	col, exists := collections[ck]
 	h.collections.mu.Unlock()
 	if !exists {
@@ -338,7 +365,7 @@ func (h *handler) disableSensor(op *sensorDisable) error {
 	h.collections.mu.Lock()
 	collections := h.collections.c
 	// Treat sensors as cluster-wide operations
-	ck := collectionKey{op.name, ""}
+	ck := collectionKey{op.name, "", sensorsDomain}
 	col, exists := collections[ck]
 	h.collections.mu.Unlock()
 	if !exists {
@@ -390,7 +417,22 @@ func (h *handler) listOverheads() ([]ProgOverhead, error) {
 	return overheads, nil
 }
 
-func (h *handler) listPolicies() []*tetragon.TracingPolicyStatus {
+func (h *handler) listDomains() []string {
+	h.collections.mu.RLock()
+	defer h.collections.mu.RUnlock()
+	collections := h.collections.c
+
+	domains := make(map[string]struct{})
+	for ck := range collections {
+		// Skip internal sensorsDomain
+		if ck.domain != sensorsDomain {
+			domains[ck.domain] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(domains))
+}
+
+func (h *handler) listPolicies(domain string) []*tetragon.TracingPolicyStatus {
 	h.collections.mu.RLock()
 	defer h.collections.mu.RUnlock()
 	collections := h.collections.c
@@ -401,26 +443,33 @@ func (h *handler) listPolicies() []*tetragon.TracingPolicyStatus {
 			continue
 		}
 
+		if domain != "" && ck.domain != domain {
+			continue
+		}
+
 		col.tracingpolicy.TpSpec()
 		pol := tetragon.TracingPolicyStatus{
-			Id:       col.tracingpolicyID,
-			Name:     ck.name,
-			Enabled:  col.state == EnabledState,
-			FilterId: col.policyfilterID,
-			State:    col.state.ToTetragonState(),
-			Mode:     col.mode(),
-			Stats:    col.stats(),
+			Id:           col.tracingpolicyID,
+			Name:         ck.name,
+			Enabled:      col.isEnabled(), //nolint:staticcheck // Keep populating the deprecated field for API compatibility.
+			FilterId:     col.policyfilterID,
+			State:        col.state.ToTetragonState(),
+			Mode:         col.mode(),
+			Stats:        col.stats(),
+			Domain:       ck.domain,
+			HookStatuses: []*tetragon.HookStatus{},
 		}
 
 		if col.err != nil {
 			pol.Error = col.err.Error()
 		}
 
-		pol.Namespace = tracingpolicy.Namespace(col.tracingpolicy)
+		pol.Namespace = col.tracingpolicy.TpNamespace()
 
 		for _, sens := range col.sensors {
 			pol.Sensors = append(pol.Sensors, sens.GetName())
 			pol.KernelMemoryBytes += uint64(sens.TotalMemlock())
+			pol.HookStatuses = append(pol.HookStatuses, sens.HookStatus()...)
 		}
 
 		ret = append(ret, &pol)
@@ -471,7 +520,14 @@ func sensorsFromPolicyHandlers(tp tracingpolicy.TracingPolicy, filterID policyfi
 	for n, s := range registeredPolicyHandlers {
 		sensor, err := s.PolicyHandler(tp, filterID)
 		if err != nil {
-			return nil, fmt.Errorf("policy handler '%s' failed loading policy '%s': %w", n, tp.TpName(), err)
+			var destroyErr error
+			for _, s := range sensors {
+				if dErr := s.Destroy(true); dErr != nil {
+					destroyErr = errors.Join(destroyErr, dErr)
+				}
+			}
+			mainErr := fmt.Errorf("policy handler '%s' failed loading policy '%s': %w", n, tp.TpName(), err)
+			return nil, errors.Join(mainErr, destroyErr)
 		}
 		if sensor == nil {
 			continue

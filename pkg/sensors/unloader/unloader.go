@@ -4,6 +4,9 @@
 package unloader
 
 import (
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -14,6 +17,16 @@ import (
 // programs or maps.
 type Unloader interface {
 	Unload(unpin bool) error
+}
+
+// ignoreUnpinNotSupported drops ErrNotSupported from an Unpin call. Older
+// kernels cannot pin some link types (perf events, raw tracepoints), so
+// there is nothing to unpin and it is not an error.
+func ignoreUnpinNotSupported(err error) error {
+	if errors.Is(err, ebpf.ErrNotSupported) {
+		return nil
+	}
+	return err
 }
 
 // chainUnloader is an unloader for multiple resources.
@@ -34,12 +47,12 @@ func (cue chainUnloaderError) Error() string {
 
 func (cu ChainUnloader) Unload(unpin bool) error {
 	var cue chainUnloaderError
-	for i := len(cu) - 1; i >= 0; i-- {
+	for _, u := range slices.Backward(cu) {
 		// Allow nil unloader, we just skip it..
-		if (cu)[i] == nil {
+		if u == nil {
 			continue
 		}
-		if err := (cu)[i].Unload(unpin); err != nil {
+		if err := u.Unload(unpin); err != nil {
 			cue.errors = append(cue.errors, err)
 		}
 	}
@@ -55,10 +68,13 @@ type ProgUnloader struct {
 }
 
 func (pu ProgUnloader) Unload(unpin bool) error {
+	var ret error
 	if unpin {
-		pu.Prog.Unpin()
+		if err := pu.Prog.Unpin(); err != nil {
+			ret = errors.Join(ret, fmt.Errorf("unpin program: %w", err))
+		}
 	}
-	return pu.Prog.Close()
+	return errors.Join(ret, pu.Prog.Close())
 }
 
 // ProgUnloader unpins and closes a BPF program.
@@ -67,8 +83,11 @@ type LinkUnloader struct {
 }
 
 func (lu LinkUnloader) Unload(unpin bool) error {
+	var ret error
 	if unpin {
-		lu.Link.Unpin()
+		if err := ignoreUnpinNotSupported(lu.Link.Unpin()); err != nil {
+			ret = errors.Join(ret, fmt.Errorf("unpin link: %w", err))
+		}
 	}
-	return lu.Link.Close()
+	return errors.Join(ret, lu.Link.Close())
 }

@@ -129,29 +129,29 @@ type MsgGenericCred struct {
 }
 
 type MsgExecveEvent struct {
-	Common         MsgCommon
-	Kube           MsgK8s
-	Parent         MsgExecveKey
-	ParentFlags    uint64
-	Creds          MsgGenericCred
-	Namespaces     MsgNamespaces
-	CleanupProcess MsgExecveKey
+	Common         MsgCommon      `align:"common"`
+	Kube           MsgK8s         `align:"kube"`
+	Parent         MsgExecveKey   `align:"parent"`
+	ParentFlags    uint64         `align:"parent_flags"`
+	Creds          MsgGenericCred `align:"creds"`
+	Namespaces     MsgNamespaces  `align:"ns"`
+	CleanupProcess MsgExecveKey   `align:"cleanup_key"`
 }
 
 type MsgExecveEventUnix struct {
-	Msg     *MsgExecveEvent
+	Msg     MsgExecveEvent
 	Kube    MsgK8sUnix
 	Process MsgProcess
 }
 
 type MsgCloneEvent struct {
-	Common MsgCommon
-	Parent MsgExecveKey
-	PID    uint32
-	TID    uint32
-	NSPID  uint32
-	Flags  uint32
-	Ktime  uint64
+	Common MsgCommon    `align:"common"`
+	Parent MsgExecveKey `align:"parent"`
+	PID    uint32       `align:"tgid"`
+	TID    uint32       `align:"tid"`
+	NSPID  uint32       `align:"nspid"`
+	Flags  uint32       `align:"flags"`
+	Ktime  uint64       `align:"ktime"`
 }
 
 type MsgCapabilities struct {
@@ -166,9 +166,14 @@ type Binary struct {
 	Path       [BINARY_PATH_MAX_LEN]byte
 	End        [STRING_POSTFIX_MAX_LENGTH]byte
 	EndR       [STRING_POSTFIX_MAX_LENGTH]byte
-	Args       [MAX_ARG_LENGTH]byte
 	MBSet      uint64
 	MBGen      uint64
+}
+
+type Args struct {
+	Buf     [MAX_ARG_LENGTH]byte
+	Len     uint32
+	Padding uint32
 }
 
 type MsgNamespaces struct {
@@ -210,6 +215,7 @@ type MsgProcess struct {
 	Ktime      uint64
 	Filename   string
 	Args       string
+	Cwd        string
 	Envs       []string
 	User       MsgUserRecord
 }
@@ -252,8 +258,8 @@ type MsgCgroupEvent struct {
 }
 
 type MsgThrottleEvent struct {
-	Common MsgCommon
-	Kube   MsgK8s
+	Common MsgCommon `align:"common"`
+	Kube   MsgK8s    `align:"kube"`
 }
 
 type KernelStats struct {
@@ -289,10 +295,19 @@ type RegAssignment struct {
 
 const (
 	UPROBE_REGS_MAX = 18
+	SOPATH_MAX      = 128
+	SONAME_MAX      = 32
 )
 
 type UprobeRegs struct {
 	Ass [UPROBE_REGS_MAX]RegAssignment
 	Cnt uint32
-	Pad uint32
+
+	// Related to uprobe dynamic SO support
+	Sopath     [SOPATH_MAX]byte
+	SopathLen  uint32
+	SoName     [SONAME_MAX]byte
+	SymAddr    uint64
+	MmapAddr   uint64
+	DlopenAddr uint64
 }

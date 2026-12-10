@@ -20,6 +20,7 @@ int generic_kprobe_setup_event(void *ctx);
 int generic_kprobe_process_event(void *ctx);
 int generic_kprobe_process_event_2(void *ctx);
 int generic_kprobe_process_filter(void *ctx);
+int generic_kprobe_process_filter_2(void *ctx);
 int generic_kprobe_filter_arg(void *ctx);
 int generic_kprobe_filter_arg_2(void *ctx);
 int generic_kprobe_actions(void *ctx);
@@ -36,6 +37,7 @@ struct {
 		[TAIL_CALL_SETUP] = (void *)&generic_kprobe_setup_event,
 		[TAIL_CALL_PROCESS] = (void *)&generic_kprobe_process_event,
 		[TAIL_CALL_FILTER] = (void *)&generic_kprobe_process_filter,
+		[TAIL_CALL_FILTER_2] = (void *)&generic_kprobe_process_filter_2,
 		[TAIL_CALL_ARGS] = (void *)&generic_kprobe_filter_arg,
 		[TAIL_CALL_ACTIONS] = (void *)&generic_kprobe_actions,
 		[TAIL_CALL_SEND] = (void *)&generic_kprobe_output,
@@ -120,17 +122,16 @@ generic_kprobe_process_event_2(void *ctx)
 __attribute__((section(COMMON), used)) int
 generic_kprobe_process_filter(void *ctx)
 {
-	int ret;
+	return generic_process_filter_stage(ctx, GENERIC_FILTER_STAGE_ALL, TAIL_CALL_SETUP,
+					    (struct bpf_map_def *)&kprobe_calls);
+}
 
-	ret = generic_process_filter();
-	if (ret == PFILTER_CONTINUE)
-		tail_call(ctx, &kprobe_calls, TAIL_CALL_FILTER);
-	else if (ret == PFILTER_ACCEPT)
-		tail_call(ctx, &kprobe_calls, TAIL_CALL_SETUP);
-	/* If filter does not accept drop it. Ideally we would
-	 * log error codes for later review, TBD.
-	 */
-	return PFILTER_REJECT;
+__attribute__((section(COMMON), used)) int
+generic_kprobe_process_filter_2(void *ctx)
+{
+	/* reached only in split mode, see filter_run_stage_1/2() */
+	return generic_process_filter_stage(ctx, GENERIC_FILTER_STAGE_2, TAIL_CALL_SETUP,
+					    (struct bpf_map_def *)&kprobe_calls);
 }
 
 #ifdef __LARGE_BPF_PROG
@@ -196,12 +197,14 @@ __attribute__((section("fmod_ret/security_task_prctl"), used)) long
 generic_fmodret_override(void *ctx)
 {
 	__u64 id = get_current_pid_tgid();
-	__s32 *error;
+	__s32 *error, ret;
 
 	error = map_lookup_elem(&override_tasks, &id);
 	if (!error)
 		return 0;
 
+	/* error points into the map entry, so read it before deleting it */
+	ret = *error;
 	map_delete_elem(&override_tasks, &id);
-	return (long)*error;
+	return (long)ret;
 }

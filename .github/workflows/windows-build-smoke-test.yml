@@ -24,7 +24,7 @@ env:
 jobs:
   windows-ebpf-prog-build:
     name: Build Windows ebpf programs
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 25
 
     permissions:
@@ -36,7 +36,7 @@ jobs:
         run: mkdir D:\temp
 
       - name: Checkout Tetragon Repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
 
@@ -81,7 +81,7 @@ jobs:
           powershell.exe "echo '%VCINSTALLDIR%\tools\llvm\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
         with:
           msbuild-architecture: x64
 
@@ -96,24 +96,23 @@ jobs:
           Write-Output "  $(& 'C:\Program Files\LLVM\bin\clang.exe' --version)"
 
       - name: Clone msft/ntosebpfext
-        id: download-ntosebpfet
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          git clone --recursive https://github.com/microsoft/ntosebpfext.git
-          cd ${{ runner.temp }}\ntosebpfext
-          git checkout tags/v0.6.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: 'microsoft/ntosebpfext'
+          ref: 'v0.7.0'
+          submodules: true
+          path: 'ntosebpfext'
 
       - name: Copy Process_monitor.c file
         shell: pwsh
         run: |
           Copy-Item -Path "${{ github.workspace }}/bpf/windows/process_monitor.c" `
-                    -Destination "${{ runner.temp }}/ntosebpfext/tools/process_monitor_bpf/process_monitor.c" `
+                    -Destination "${{ github.workspace }}/ntosebpfext/tools/process_monitor_bpf/process_monitor.c" `
                     -Force
 
       - name: Configuring repo for first build
         shell: pwsh
-        working-directory: ${{ runner.temp }}/ntosebpfext
+        working-directory: ${{ github.workspace }}/ntosebpfext
         env:
           CXXFLAGS: /ZH:SHA_256 ${{ env.CXX_FLAGS }}
           LDFLAGS: ${{ env.LD_FLAGS }}
@@ -122,7 +121,7 @@ jobs:
 
       - name: Build Process monitor ebpf program
         shell: pwsh
-        working-directory: ${{ runner.temp }}\ntosebpfext
+        working-directory: ${{ github.workspace }}\ntosebpfext
         run: |
           msbuild -target:Tools\process_monitor_bpf:Rebuild `
             /m `
@@ -134,17 +133,17 @@ jobs:
 
       - name: Zip Build Output
         shell: pwsh
-        working-directory: ${{ runner.temp }}/ntosebpfext
+        working-directory: ${{ github.workspace }}/ntosebpfext
         run: |
           Compress-Archive `
             -Path ${{ env.BUILD_PLATFORM }}/${{ env.BUILD_CONFIGURATION }} `
             -DestinationPath ./build-${{ env.BUILD_PLATFORM }}.${{ env.BUILD_CONFIGURATION }}.zip
 
       - name: Upload Build Output
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ntosebpfext-build-output
-          path: ${{ runner.temp }}/ntosebpfext/build-${{ env.BUILD_PLATFORM }}.${{ env.BUILD_CONFIGURATION }}.zip
+          path: ${{ github.workspace }}/ntosebpfext/build-${{ env.BUILD_PLATFORM }}.${{ env.BUILD_CONFIGURATION }}.zip
           retention-days: 5
 
   windows-tetragon-build:
@@ -155,13 +154,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: "1.25.6"
+          go-version: "1.27.5"
 
       - name: Create Temp Directories
         shell: pwsh
@@ -178,10 +177,13 @@ jobs:
           New-Item -ItemType Directory -Path ${{ runner.temp }}/Tetragon-Windows
           Copy-Item ${{ github.workspace }}/*.exe -Destination ${{ runner.temp }}/Tetragon-Windows/
           Compress-Archive -Path ${{ runner.temp }}/Tetragon-Windows/* -DestinationPath ${{ runner.temp }}/Tetragon-Windows.zip
-          Get-ChildItem -Recurse ${{ runner.temp }}
+
+          # Sanity check
+          Get-ChildItem ${{ runner.temp }}/Tetragon-Windows.zip
+          Get-ChildItem -Recurse ${{ runner.temp }}/Tetragon-Windows/
 
       - name: Upload Tetragon Windows binaries
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tetragon-windows-build-output
           path: ${{ runner.temp }}/Tetragon-Windows.zip
@@ -198,7 +200,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create Temp Directories
         shell: pwsh
@@ -247,55 +249,21 @@ jobs:
 
       - name: Run Smoke test Windows
         shell: pwsh
-        working-directory: C:\Program Files\Tetragon\cmd
-
-        #env:
-        #  PATH: ${{ runner.temp }};"C:\Program Files\ebpf-for-windows"
-
         run: |
-          # Tests
-          Write-Output "::group::PATH:"
-          $env:Path -split ';'
-          Write-Output "::endgroup::"
+          & '${{ github.workspace }}\tests\e2e\windows\smoke-test.ps1'
 
-          $jsonFilePath = "C:\Program Files\Tetragon\events.json"
+          # The smoke test exits with its number of failed checks, but an `exit`
+          # inside a called script only ends that script -- without this the step
+          # would pass no matter how many checks failed.
+          exit $LASTEXITCODE
 
-          # Start the process in the background and capture its PID
-          $TetragonArgs = @(
-            '--export-filename "' + $jsonFilePath + '"'
-          )
-
-          $tetragonBackgroundProcess = Start-Process `
-            -FilePath "C:\Program Files\Tetragon\cmd\Tetragon.exe" `
-            -WorkingDirectory "C:\Program Files\Tetragon\cmd" `
-            -ArgumentList $TetragonArgs `
-            -RedirectStandardOutput "C:\Program Files\Tetragon\tetragon.log" `
-            -NoNewWindow `
-            -PassThru
-            
-          Start-Sleep -Seconds 5
-
-          if(Get-Process -id $tetragonBackgroundProcess.Id) {
-            Write-Output "✓ Tetragon is Running"
-          }
-          else {
-            throw "✗ Tetragon Could not be started"
-          }
-
-          # Run notepad and look for it in event log
-          $notepad = Start-Process -FilePath "C:\Windows\System32\notepad.exe" -PassThru
-          $notepadPID = $notepad.Id
-          Write-Host "Process launched with PID: $notepadPID"
-
-          $searchString = "\{\""process_exec\""\:\{\""process\""\:\{\""exec_id\""\:\"".{16,30}\""\,.{0,1}\""pid\""\:$notepadPID\,.{0,1}\""uid\""\:[0-9]{0,9}\,.{0,1}\""binary\""\:\""C:\\\\Windows\\\\system32\\\\notepad.exe\"""
-          Write-Host "Looking for regex: $searchString"
-
-          $jsonContent = Get-Content -Path $jsonFilePath 
-
-          # Search for the PID in the JSON file
-          if ($jsonContent -match $searchString) {
-              Write-Host "Found PID $notepadPID in JSON file: $searchString"
-          } else {
-              Write-Host "PID $notepadPID not found in event file: $jsonContent "
-              throw "PID not found in event JSON file."
-          }
+      - name: Upload Tetragon logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tetragon-smoke-test-logs
+          path: |
+            C:\Program Files\Tetragon\tetragon.log
+            C:\Program Files\Tetragon\tetragon.err.log
+            C:\Program Files\Tetragon\events.json
+          retention-days: 5

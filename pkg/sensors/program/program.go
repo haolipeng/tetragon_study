@@ -29,7 +29,11 @@ package program
 //  and is initialized when the sensor is loaded.
 
 import (
+	"errors"
 	"fmt"
+	"maps"
+	"strings"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
@@ -43,6 +47,8 @@ func Builder(
 	objFile, attach, label, pinName string,
 	ty string,
 ) *Program {
+	// avoid pin dir escape; also '.' is a reserved character in bpffs.
+	pinName = strings.ReplaceAll(pinName, ".", "_")
 	return &Program{
 		Name:             objFile,
 		Attach:           attach,
@@ -74,6 +80,10 @@ type MapLoad struct {
 	Load func(m *ebpf.Map, pinPathPrefix string) error
 }
 
+type TracingAttachData struct {
+	AttachTo string
+}
+
 type MultiKprobeAttachData struct {
 	Symbols   []string
 	Cookies   []uint64
@@ -97,7 +107,7 @@ type MultiUprobeAttachSymbolsCookies struct {
 }
 
 type MultiUprobeAttachData struct {
-	// Path -> []{Symbol,Cookie}
+	// linkPath -> []{Symbol,Cookie}
 	Attach map[string]*MultiUprobeAttachSymbolsCookies
 }
 
@@ -173,9 +183,18 @@ type Program struct {
 	// policy name the program belongs to
 	Policy string
 
-	// Information of all maps used and loaded by this program by map ID. This
-	// is populated after load and used for map memlock accounting.
-	LoadedMapsInfo map[int]bpf.ExtendedMapInfo
+	mapsMu sync.RWMutex
+	// loadedMapsInfo holds info of all maps used and loaded by this program
+	// by map ID. It is populated after load and used for map memlock
+	// accounting. Unexported so all access goes through SetLoadedMapsInfo and
+	// CopyLoadedMapsInfo, which take mapsMu and prevent the data race between
+	// load/unload (writer) and gRPC ListTracingPolicies (reader).
+	loadedMapsInfo map[int]bpf.ExtendedMapInfo
+
+	// RewriteProg allows rewriting bpf programs before they are loaded.
+	// This is currently used for generated code for cel expressions, but can be extended to
+	// other uses.
+	RewriteProg map[string]func(prog *ebpf.ProgramSpec) error
 }
 
 func (p *Program) String() string {
@@ -212,12 +231,15 @@ func (p *Program) Unload(unpin bool) error {
 	if p.unloader == nil {
 		return nil
 	}
+	// Always run the full cleanup, even when unloading reports errors (e.g.
+	// failed unpin), otherwise stale loaded maps info is left behind.
+	var ret error
 	if err := p.unloader.Unload(unpin); err != nil {
-		return fmt.Errorf("failed to unload: %w", err)
+		ret = errors.Join(ret, fmt.Errorf("failed to unload: %w", err))
 	}
 	if p.unloaderOverride != nil {
 		if err := p.unloaderOverride.Unload(unpin); err != nil {
-			return fmt.Errorf("failed to unload override: %w", err)
+			ret = errors.Join(ret, fmt.Errorf("failed to unload override: %w", err))
 		}
 	}
 	p.unloader = nil
@@ -225,9 +247,9 @@ func (p *Program) Unload(unpin bool) error {
 	// The above unloader can succeed while not removing a pin to the program
 	// because of option.Config.KeepSensorsOnExit, and thus the maps remain.
 	if !p.Prog.IsPinned() {
-		p.LoadedMapsInfo = nil
+		p.SetLoadedMapsInfo(nil)
 	}
-	return nil
+	return ret
 }
 
 func (p *Program) Unlink() error {
@@ -244,4 +266,24 @@ func (p *Program) Relink() error {
 		return fmt.Errorf("Relink failed: unloader type %T of program %p does not support it", p.unloader, p)
 	}
 	return rl.Relink()
+}
+
+// SetLoadedMapsInfo replaces the program's loadedMapsInfo map under the
+// program's lock. Callers that build the map incrementally should do so in a
+// local map and pass it here once, rather than mutating the field directly.
+// Pass nil to clear (e.g. on unload).
+func (p *Program) SetLoadedMapsInfo(m map[int]bpf.ExtendedMapInfo) {
+	p.mapsMu.Lock()
+	defer p.mapsMu.Unlock()
+	p.loadedMapsInfo = m
+}
+
+// CopyLoadedMapsInfo copies the program's loadedMapsInfo entries into dst
+// under the program's read lock. Used by Sensor.TotalMemlock and any other
+// reader to avoid racing with concurrent load/unload. dst must be non-nil;
+// the caller owns it and merges entries from one or more programs into it.
+func (p *Program) CopyLoadedMapsInfo(dst map[int]bpf.ExtendedMapInfo) {
+	p.mapsMu.RLock()
+	defer p.mapsMu.RUnlock()
+	maps.Copy(dst, p.loadedMapsInfo)
 }

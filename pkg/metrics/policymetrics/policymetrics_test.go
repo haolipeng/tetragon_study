@@ -16,25 +16,29 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cilium/tetragon/pkg/observer"
+	"github.com/cilium/tetragon/pkg/sensors"
 	tuo "github.com/cilium/tetragon/pkg/testutils/observer"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
 )
 
 func Test_policyStatusCollector_Collect(t *testing.T) {
-	expectedMetrics := func(disabled, enabled, err, load_error int) io.Reader {
+	expectedMetrics := func(disabled, enabled, err, load_error, partially_enabled, skipped int) io.Reader {
 		return strings.NewReader(fmt.Sprintf(`# HELP tetragon_tracingpolicy_kernel_memory_bytes The amount of kernel memory in bytes used by policy's sensors non-shared BPF maps (memlock).
 # TYPE tetragon_tracingpolicy_kernel_memory_bytes gauge
 tetragon_tracingpolicy_kernel_memory_bytes{policy="pizza", policy_namespace=""} 0
 tetragon_tracingpolicy_kernel_memory_bytes{policy="amazing-one", policy_namespace=""} 0
 tetragon_tracingpolicy_kernel_memory_bytes{policy="amazing-one", policy_namespace="default"} 0
 tetragon_tracingpolicy_kernel_memory_bytes{policy="amazing-one", policy_namespace="kube-system"} 0
+tetragon_tracingpolicy_kernel_memory_bytes{policy="salad", policy_namespace=""} 0
 # HELP tetragon_tracingpolicy_loaded The number of loaded tracing policy by state.
 # TYPE tetragon_tracingpolicy_loaded gauge
 tetragon_tracingpolicy_loaded{state="disabled"} %d
 tetragon_tracingpolicy_loaded{state="enabled"} %d
 tetragon_tracingpolicy_loaded{state="error"} %d
 tetragon_tracingpolicy_loaded{state="load_error"} %d
-`, disabled, enabled, err, load_error))
+tetragon_tracingpolicy_loaded{state="partially_enabled"} %d
+tetragon_tracingpolicy_loaded{state="skipped"} %d
+`, disabled, enabled, err, load_error, partially_enabled, skipped))
 	}
 
 	reg := prometheus.NewRegistry()
@@ -50,38 +54,55 @@ tetragon_tracingpolicy_loaded{state="load_error"} %d
 	collector := NewPolicyCollector()
 	reg.Register(collector)
 
-	err := manager.AddTracingPolicy(context.TODO(), &tracingpolicy.GenericTracingPolicy{
+	tp1 := tracingpolicy.GenericTracingPolicy{
 		Metadata: v1.ObjectMeta{
 			Name: "pizza",
 		},
-	})
+	}
+	err := manager.AddTracingPolicy(context.TODO(), &tp1)
 	require.NoError(t, err)
+
 	// Add three policies with the same name: one clusterwide, two namespaced
-	err = manager.AddTracingPolicy(context.TODO(), &tracingpolicy.GenericTracingPolicy{
+	tp2 := tracingpolicy.GenericTracingPolicy{
 		Metadata: v1.ObjectMeta{
 			Name: "amazing-one",
 		},
-	})
+	}
+	err = manager.AddTracingPolicy(context.TODO(), &tp2)
 	require.NoError(t, err)
-	err = manager.AddTracingPolicy(context.TODO(), &tracingpolicy.GenericTracingPolicyNamespaced{
+
+	tp3 := tracingpolicy.GenericTracingPolicyNamespaced{
 		Metadata: v1.ObjectMeta{
 			Name:      "amazing-one",
 			Namespace: "default",
 		},
-	})
+	}
+	err = manager.AddTracingPolicy(context.TODO(), &tp3)
 	require.NoError(t, err)
-	err = manager.AddTracingPolicy(context.TODO(), &tracingpolicy.GenericTracingPolicyNamespaced{
+
+	tp4 := tracingpolicy.GenericTracingPolicyNamespaced{
 		Metadata: v1.ObjectMeta{
 			Name:      "amazing-one",
 			Namespace: "kube-system",
 		},
-	})
-	require.NoError(t, err)
-	err = testutil.CollectAndCompare(collector, expectedMetrics(0, 4, 0, 0))
+	}
+	err = manager.AddTracingPolicy(context.TODO(), &tp4)
 	require.NoError(t, err)
 
-	err = manager.DisableTracingPolicy(context.TODO(), "pizza", "")
+	// A policy gated out by its nodeSelector is counted as skipped
+	tp5 := tracingpolicy.GenericTracingPolicy{
+		Metadata: v1.ObjectMeta{
+			Name: "salad",
+		},
+	}
+	err = manager.AddTracingPolicyWithState(context.TODO(), &tp5, sensors.SkippedState)
 	require.NoError(t, err)
-	err = testutil.CollectAndCompare(collector, expectedMetrics(1, 3, 0, 0))
+
+	err = testutil.CollectAndCompare(collector, expectedMetrics(0, 4, 0, 0, 0, 1))
+	require.NoError(t, err)
+
+	err = manager.DisableTracingPolicy(context.TODO(), "pizza", "", tp1.TpDomain())
+	require.NoError(t, err)
+	err = testutil.CollectAndCompare(collector, expectedMetrics(1, 3, 0, 0, 0, 1))
 	require.NoError(t, err)
 }

@@ -590,7 +590,7 @@ func TestLoadCgroupsPrograms(t *testing.T) {
 	testutils.CaptureLog(t, logger.GetLogger())
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())
 	tus.LoadSensor(t, testsensor.GetCgroupSensor())
@@ -601,7 +601,7 @@ func TestTgRuntimeConf(t *testing.T) {
 	testutils.CaptureLog(t, logger.GetLogger())
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 
@@ -632,7 +632,7 @@ func TestCgroupNoEvents(t *testing.T) {
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())
@@ -682,7 +682,7 @@ func TestCgroupEventMkdirRmdir(t *testing.T) {
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())
@@ -782,7 +782,6 @@ func TestCgroupEventMkdirRmdir(t *testing.T) {
 func testCgroupv2HierarchyInHybrid(ctx context.Context, t *testing.T,
 	cgroupRoot string, cgroupHierarchy []cgroupHierarchy, trackingCgrpLevel uint32,
 	triggers []func()) {
-
 	t.Logf("Test %s running in %s", t.Name(), cgroups.CgroupModeCode(cgroups.CGROUP_HYBRID).String())
 	unifiedCgroup := "unified" // in Hybrid setup the unified cgroup is the cgroupv2 instance
 	t.Logf("Test %s cgroup mount point: %s -> %s", t.Name(), filepath.Join(cgroups.GetCgroupFSPath(), unifiedCgroup), cgroupRoot)
@@ -807,7 +806,6 @@ func testCgroupv2HierarchyInHybrid(ctx context.Context, t *testing.T,
 func testCgroupv1HierarchyInHybrid(ctx context.Context, t *testing.T,
 	cgroupRoot string, usedController string, cgroupHierarchiesMap map[string][]cgroupHierarchy, trackingCgrpLevel uint32,
 	triggers []func()) {
-
 	t.Logf("Test %s running in %s", t.Name(), cgroups.CgroupModeCode(cgroups.CGROUP_HYBRID).String())
 
 	for hierarchy, cgroupHierarchy := range cgroupHierarchiesMap {
@@ -835,7 +833,6 @@ func testCgroupv1HierarchyInHybrid(ctx context.Context, t *testing.T,
 func testCgroupv2HierarchyInUnified(ctx context.Context, t *testing.T,
 	cgroupRoot string, cgroupHierarchy []cgroupHierarchy, trackingCgrpLevel uint32,
 	triggers []func()) {
-
 	t.Logf("Test %s running in %s", t.Name(), cgroups.CgroupModeCode(cgroups.CGROUP_UNIFIED).String())
 	t.Logf("Test %s cgroup mount point: %s -> %s", t.Name(), cgroups.GetCgroupFSPath(), cgroupRoot)
 
@@ -1021,7 +1018,7 @@ func TestCgroupv2K8sHierarchyInUnified(t *testing.T) {
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())
@@ -1045,7 +1042,7 @@ func TestCgroupv2K8sHierarchyInHybrid(t *testing.T) {
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 
@@ -1065,7 +1062,7 @@ func testCgroupv1K8sHierarchyInHybrid(t *testing.T, withExec bool, selectedContr
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())
@@ -1320,7 +1317,7 @@ func TestCgroupv2ExecK8sHierarchyInUnified(t *testing.T) {
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())
@@ -1349,7 +1346,7 @@ func TestCgroupMissedTrackingErrMetrics(t *testing.T) {
 	defer cancel()
 
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	tus.LoadInitialSensor(t)
 	tus.LoadSensor(t, testsensor.GetTestSensor())

@@ -23,7 +23,7 @@ import (
 
 func TestMapBuildersSingle(t *testing.T) {
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	p1 := program.Builder(
 		"bpf_map_test_p1.o",
@@ -71,7 +71,7 @@ func TestMapBuildersSingle(t *testing.T) {
 
 func TestMapBuildersMulti(t *testing.T) {
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	p1 := program.Builder(
 		"bpf_map_test_p1.o",
@@ -153,7 +153,6 @@ func TestMapMultipleSensors(t *testing.T) {
 	// ./policy/sensor1
 	// ./policy/sensor1/p1
 	// ./policy/sensor1/p1/prog
-
 	p1 := program.Builder(
 		"bpf_map_test_p1.o",
 		"wake_up_new_task",
@@ -417,7 +416,7 @@ func TestMapUser(t *testing.T) {
 
 func TestPolicyMapPath(t *testing.T) {
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	p1 := program.Builder(
 		"bpf_map_test_p1.o",
@@ -459,7 +458,7 @@ func getMaxEntries(t *testing.T, path string) uint32 {
 
 func TestMaxEntriesSingle(t *testing.T) {
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	p1 := program.Builder(
 		"bpf_map_test_p1.o",
@@ -488,7 +487,7 @@ func TestMaxEntriesSingle(t *testing.T) {
 
 func TestMaxEntriesMulti(t *testing.T) {
 	option.Config.HubbleLib = tus.Conf().TetragonLib
-	option.Config.Verbosity = 5
+	option.Config.VerifierLogLevel = 5
 
 	p1 := program.Builder(
 		"bpf_map_test_p1.o",
@@ -526,6 +525,158 @@ func TestMaxEntriesMulti(t *testing.T) {
 
 	path2 := filepath.Join(bpf.MapPrefixPath(), m2.PinPath)
 	assert.Equal(t, uint32(222), getMaxEntries(t, path2))
+}
+
+func getFlags(t *testing.T, path string) uint32 {
+	m, err := ebpf.LoadPinnedMap(path, nil)
+	if err != nil {
+		t.Fatalf("failed to load map from '%s': %s\n", path, err)
+	}
+
+	info, err := m.Info()
+	if err != nil {
+		t.Fatalf("failed to get map info: %s\n", err)
+	}
+
+	return info.Flags
+}
+
+func TestNoPreallocOwner(t *testing.T) {
+	option.Config.HubbleLib = tus.Conf().TetragonLib
+	option.Config.VerifierLogLevel = 5
+
+	p1 := program.Builder(
+		"bpf_map_test_p1.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p1",
+		"kprobe",
+	)
+
+	m1 := program.MapBuilderPolicy("m1", p1)
+	m1.SetFlag(bpf.BPF_F_NO_PREALLOC)
+
+	s := &sensors.Sensor{
+		Name:   "sensor",
+		Progs:  []*program.Program{p1},
+		Maps:   []*program.Map{m1},
+		Policy: "policy",
+	}
+
+	err := s.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	defer s.Unload(true)
+
+	path := program.PolicyMapPath(bpf.MapPrefixPath(), "policy", "m1")
+	assert.NotZero(t, getFlags(t, path)&bpf.BPF_F_NO_PREALLOC)
+}
+
+func TestNoPreallocUser(t *testing.T) {
+	option.Config.HubbleLib = tus.Conf().TetragonLib
+	option.Config.VerifierLogLevel = 5
+
+	p1 := program.Builder(
+		"bpf_map_test_p1.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p1",
+		"kprobe",
+	)
+
+	p2 := program.Builder(
+		"bpf_map_test_p2.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p2",
+		"kprobe",
+	)
+
+	m1 := program.MapBuilder("m1", p1)
+	m1.SetFlag(bpf.BPF_F_NO_PREALLOC)
+
+	s1 := &sensors.Sensor{
+		Name:   "sensor1",
+		Progs:  []*program.Program{p1},
+		Maps:   []*program.Map{m1},
+		Policy: "policy",
+	}
+
+	m1User := program.MapUser("m1", p2)
+
+	s2 := &sensors.Sensor{
+		Name:   "sensor2",
+		Progs:  []*program.Program{p2},
+		Maps:   []*program.Map{m1User},
+		Policy: "policy",
+	}
+
+	err := s1.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	defer s1.Unload(true)
+
+	err = s2.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	defer s2.Unload(true)
+
+	assert.NotZero(t, m1User.GetFlags()&bpf.BPF_F_NO_PREALLOC)
+	path := filepath.Join(bpf.MapPrefixPath(), m1.PinPath)
+	assert.NotZero(t, getFlags(t, path)&bpf.BPF_F_NO_PREALLOC)
+}
+
+func TestNoPreallocShared(t *testing.T) {
+	option.Config.HubbleLib = tus.Conf().TetragonLib
+	option.Config.VerifierLogLevel = 5
+
+	p1 := program.Builder(
+		"bpf_map_test_p1.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p1",
+		"kprobe",
+	)
+
+	p2 := program.Builder(
+		"bpf_map_test_p2.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p2",
+		"kprobe",
+	)
+
+	m1a := program.MapShared("m1", p1)
+	m1a.SetFlag(bpf.BPF_F_NO_PREALLOC)
+
+	// Only used by sensor1, but still referenced within sensor2 object code
+	m2a := program.MapShared("m2", p1)
+	m2a.SetFlag(bpf.BPF_F_NO_PREALLOC)
+
+	m1b := program.MapShared("m1", p2)
+
+	s1 := &sensors.Sensor{
+		Name:   "sensor1",
+		Progs:  []*program.Program{p1},
+		Maps:   []*program.Map{m1a, m2a},
+		Policy: "policy",
+	}
+	s2 := &sensors.Sensor{
+		Name:   "sensor2",
+		Progs:  []*program.Program{p2},
+		Maps:   []*program.Map{m1b},
+		Policy: "policy",
+	}
+
+	err := s1.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	defer s1.Unload(true)
+
+	err = s2.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	defer s2.Unload(true)
+
+	for _, name := range []string{"m1", "m2"} {
+		path := filepath.Join(bpf.MapPrefixPath(), name)
+		assert.NotZero(t, getFlags(t, path)&bpf.BPF_F_NO_PREALLOC)
+	}
 }
 
 func TestMaxEntriesInnerSingle(t *testing.T) {
@@ -754,6 +905,89 @@ func TestCleanup(t *testing.T) {
 		// s1 unload takes down everything
 		verifyRemoved("policy", "m1", "m2")
 	})
+}
+
+func TestMapShared(t *testing.T) {
+	option.Config.HubbleLib = tus.Conf().TetragonLib
+	option.Config.VerifierLogLevel = 5
+
+	p1 := program.Builder(
+		"bpf_map_test_p1.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p1",
+		"kprobe",
+	)
+	p2 := program.Builder(
+		"bpf_map_test_p2.o",
+		"wake_up_new_task",
+		"kprobe/wake_up_new_task",
+		"p2",
+		"kprobe",
+	)
+
+	verifyExists := func(files ...string) {
+		for _, f := range files {
+			_, err := os.Stat(filepath.Join(bpf.MapPrefixPath(), f))
+			t.Logf("Exists checking path: '%s'\n", f)
+			require.NoError(t, err)
+		}
+	}
+	verifyRemoved := func(files ...string) {
+		for _, f := range files {
+			_, err := os.Stat(filepath.Join(bpf.MapPrefixPath(), f))
+			t.Logf("Removed checking path: '%s'\n", f)
+			require.Error(t, err)
+		}
+	}
+
+	// Each sensor has its own MapShared object, both naming the same map.
+	m1a := program.MapShared("m1", p1)
+	m1a.SetMaxEntries(4096) // shared with other instance
+
+	m2a := program.MapShared("m2", p1)
+	// Only used by sensor1, but still referenced within sensor2 object code
+	m2a.SetMaxEntries(1024)
+
+	// m1 is shared among both sensors
+	m1b := program.MapShared("m1", p2)
+
+	s1 := &sensors.Sensor{
+		Name:   "sensor1",
+		Progs:  []*program.Program{p1},
+		Maps:   []*program.Map{m1a, m2a},
+		Policy: "policy",
+	}
+	s2 := &sensors.Sensor{
+		Name:   "sensor2",
+		Progs:  []*program.Program{p2},
+		Maps:   []*program.Map{m1b},
+		Policy: "policy",
+	}
+
+	// s1 loads first — map is created and pinned, global ref = 1.
+	err := s1.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	verifyExists("m1")
+	verifyExists("m2")
+
+	// s2 loads — map is opened (not recreated), global ref = 2.
+	err = s2.Load(bpf.MapPrefixPath())
+	require.NoError(t, err)
+	verifyExists("m1")
+	verifyExists("m2")
+
+	// s1 unloads — global ref for "m1" drops to 1, pin must survive.
+	// global ref for "m2" drops to 0, pin is removed.
+	err = s1.Unload(true)
+	require.NoError(t, err)
+	verifyExists("m1")
+	verifyRemoved("m2")
+
+	// s2 unloads — global ref drops to 0, pin is removed.
+	err = s2.Unload(true)
+	require.NoError(t, err)
+	verifyRemoved("m1")
 }
 
 func TestNamespace(t *testing.T) {

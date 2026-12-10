@@ -2,6 +2,7 @@ package btf
 
 import (
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -43,10 +44,20 @@ type elfSymbol struct {
 // Spec allows querying a set of Types and loading the set into the
 // kernel.
 type Spec struct {
-	*decoder
+	d *decoder
 
 	// Additional data from ELF, may be nil.
 	elf *elfData
+}
+
+// byteOrder returns the byte order of the encoded BTF.
+func (s *Spec) byteOrder() binary.ByteOrder {
+	return s.d.byteOrder
+}
+
+// strings returns the string table of the encoded BTF.
+func (s *Spec) strings() *stringTable {
+	return s.d.strings
 }
 
 // LoadSpec opens file and calls LoadSpecFromReader on it.
@@ -179,8 +190,8 @@ func loadSpecFromELF(file *internal.SafeELFFile) (*Spec, error) {
 		return nil, err
 	}
 
-	if spec.decoder.byteOrder != file.ByteOrder {
-		return nil, fmt.Errorf("BTF byte order %s does not match ELF byte order %s", spec.decoder.byteOrder, file.ByteOrder)
+	if spec.byteOrder() != file.ByteOrder {
+		return nil, fmt.Errorf("BTF byte order %s does not match ELF byte order %s", spec.byteOrder(), file.ByteOrder)
 	}
 
 	spec.elf = &elfData{
@@ -200,11 +211,11 @@ func loadRawSpec(btf []byte, base *Spec) (*Spec, error) {
 	)
 
 	if base != nil {
-		baseDecoder = base.decoder
-		baseStrings = base.strings
+		baseDecoder = base.d
+		baseStrings = base.d.strings
 	}
 
-	header, bo, err := parseBTFHeader(btf)
+	header, _, bo, err := parseBTFHeader(btf)
 	if err != nil {
 		return nil, fmt.Errorf("parsing .BTF header: %v", err)
 	}
@@ -214,7 +225,7 @@ func loadRawSpec(btf []byte, base *Spec) (*Spec, error) {
 	}
 	btf = btf[header.HdrLen:]
 
-	if int(header.StringOff+header.StringLen) > len(btf) {
+	if uint64(header.StringOff)+uint64(header.StringLen) > uint64(len(btf)) {
 		return nil, fmt.Errorf("string table is out of bounds")
 	}
 	stringsSection := btf[header.StringOff : header.StringOff+header.StringLen]
@@ -224,7 +235,7 @@ func loadRawSpec(btf []byte, base *Spec) (*Spec, error) {
 		return nil, fmt.Errorf("read string section: %w", err)
 	}
 
-	if int(header.TypeOff+header.TypeLen) > len(btf) {
+	if uint64(header.TypeOff)+uint64(header.TypeLen) > uint64(len(btf)) {
 		return nil, fmt.Errorf("types section is out of bounds")
 	}
 	typesSection := btf[header.TypeOff : header.TypeOff+header.TypeLen]
@@ -259,13 +270,11 @@ func (elf *elfData) fixupDatasec(typ Type) error {
 			// references to kernel symbols.
 			// Nothing to fix up, all sizes and offsets are 0.
 			for _, vsi := range ds.Vars {
-				switch t := vsi.Type.(type) {
+				switch vsi.Type.(type) {
 				case *Func:
 					continue
 				case *Var:
-					if _, ok := t.Type.(*Void); !ok {
-						return fmt.Errorf("data section %s: expected %s to be *Void, not %T: %w", name, vsi.Type.TypeName(), vsi.Type, ErrNotSupported)
-					}
+					continue
 				default:
 					return fmt.Errorf("data section %s: expected to be either *btf.Func or *btf.Var, not %T: %w", name, vsi.Type, ErrNotSupported)
 				}
@@ -352,7 +361,7 @@ func (s *Spec) Copy() *Spec {
 	}
 
 	cpy := &Spec{
-		s.decoder.Copy(),
+		s.d.copy(nil),
 		nil,
 	}
 
@@ -372,7 +381,7 @@ func (s *Spec) Copy() *Spec {
 // Returns an error wrapping ErrNotFound if a Type with the given ID
 // does not exist in the Spec.
 func (s *Spec) TypeByID(id TypeID) (Type, error) {
-	typ, err := s.decoder.TypeByID(id)
+	typ, err := s.d.typeByID(id)
 	if err != nil {
 		return nil, fmt.Errorf("inflate type: %w", err)
 	}
@@ -388,7 +397,7 @@ func (s *Spec) TypeByID(id TypeID) (Type, error) {
 //
 // Returns an error wrapping [ErrNotFound] if the type isn't part of the Spec.
 func (s *Spec) TypeID(typ Type) (TypeID, error) {
-	return s.decoder.TypeID(typ)
+	return s.d.typeID(typ)
 }
 
 // AnyTypesByName returns a list of BTF Types with the given name.
@@ -399,20 +408,23 @@ func (s *Spec) TypeID(typ Type) (TypeID, error) {
 //
 // Returns an error wrapping ErrNotFound if no matching Type exists in the Spec.
 func (s *Spec) AnyTypesByName(name string) ([]Type, error) {
-	types, err := s.TypesByName(newEssentialName(name))
+	types, err := s.d.typesByName(newEssentialName(name))
 	if err != nil {
 		return nil, err
 	}
 
-	for i := 0; i < len(types); i++ {
+	types = slices.DeleteFunc(types, func(typ Type) bool {
 		// Match against the full name, not just the essential one
 		// in case the type being looked up is a struct flavor.
-		if types[i].TypeName() != name {
-			types = slices.Delete(types, i, i+1)
-			continue
-		}
+		return typ.TypeName() != name
+	})
 
-		if err := s.elf.fixupDatasec(types[i]); err != nil {
+	if len(types) == 0 {
+		return nil, ErrNotFound
+	}
+
+	for _, typ := range types {
+		if err := s.elf.fixupDatasec(typ); err != nil {
 			return nil, err
 		}
 	}
@@ -445,15 +457,18 @@ func (s *Spec) AnyTypeByName(name string) (Type, error) {
 //
 // Returns an error wrapping ErrNotFound if no matching Type exists in the Spec.
 // Returns an error wrapping ErrMultipleTypes if multiple candidates are found.
-func (s *Spec) TypeByName(name string, typ interface{}) error {
-	typeInterface := reflect.TypeOf((*Type)(nil)).Elem()
+func (s *Spec) TypeByName(name string, typ any) error {
+	if err := internal.IsNilPointer(typ); err != nil {
+		return fmt.Errorf("type argument: %w", err)
+	}
+
+	typeInterface := reflect.TypeFor[Type]()
 
 	// typ may be **T or *Type
 	typValue := reflect.ValueOf(typ)
-	if typValue.Kind() != reflect.Ptr {
+	if typValue.Kind() != reflect.Pointer {
 		return fmt.Errorf("%T is not a pointer", typ)
 	}
-
 	typPtr := typValue.Elem()
 	if !typPtr.CanSet() {
 		return fmt.Errorf("%T cannot be set", typ)
@@ -462,6 +477,9 @@ func (s *Spec) TypeByName(name string, typ interface{}) error {
 	wanted := typPtr.Type()
 	if wanted == typeInterface {
 		// This is *Type. Unwrap the value's type.
+		if typPtr.IsNil() {
+			return fmt.Errorf("%T points to a nil Type", typ)
+		}
 		wanted = typPtr.Elem().Type()
 	}
 
@@ -526,7 +544,7 @@ func LoadSplitSpecFromReader(r io.ReaderAt, base *Spec) (*Spec, error) {
 // All iterates over all types.
 func (s *Spec) All() iter.Seq2[Type, error] {
 	return func(yield func(Type, error) bool) {
-		for id := s.firstTypeID; ; id++ {
+		for id := s.d.firstTypeID; ; id++ {
 			typ, err := s.TypeByID(id)
 			if errors.Is(err, ErrNotFound) {
 				return

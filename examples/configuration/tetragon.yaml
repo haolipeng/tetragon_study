@@ -14,14 +14,11 @@ config-dir:
 tracing-policy:
 debug: false
 disable-kprobe-multi: false
-enable-export-aggregation: false
 enable-k8s-api: false
 enable-ancestors: ""
 enable-process-cred: false
 enable-process-ns: false
 event-queue-size: 10000
-export-aggregation-buffer-size: 10000
-export-aggregation-window-size: 15s
 export-allowlist:
 export-denylist:
 export-file-compress: false
@@ -41,9 +38,10 @@ metrics-label-filter:
 netns-dir: /var/run/docker/netns/
 pprof-address:
 process-cache-size: 65536
+deleted-pod-cache-size: 1024
 procfs: /proc/
 rb-size: 0
 rb-size-total: 0
 release-pinned-bpf: false
-server-address: localhost:54321
+server-address: unix:///var/run/tetragon/tetragon.sock
 verbose: 0

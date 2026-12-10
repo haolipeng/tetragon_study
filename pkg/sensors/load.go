@@ -4,6 +4,7 @@
 package sensors
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,7 +61,7 @@ func LoadConfig(bpfDir string, sens []*Sensor) error {
 }
 
 func (s *Sensor) policyDir() string {
-	return tracingpolicy.PolicyDir(s.Namespace, s.Policy)
+	return tracingpolicy.PolicyDir(s.Domain, s.Namespace, s.Policy)
 }
 
 func (s *Sensor) createDirs(bpfDir string) {
@@ -84,9 +85,11 @@ func (s *Sensor) removeDirs() {
 		}
 	}
 	// Remove sensor dir
-	if err := os.Remove(filepath.Join(s.BpfDir, s.policyDir(), s.Name)); err != nil {
-		logger.GetLogger().Warn("Failed to remove sensor dir",
-			logfields.Error, err, "sensor", s.Name, "dir", filepath.Join(s.policyDir(), s.Name))
+	if !s.IsEmpty() {
+		if err := os.Remove(filepath.Join(s.BpfDir, s.policyDir(), s.Name)); err != nil {
+			logger.GetLogger().Warn("Failed to remove sensor dir",
+				logfields.Error, err, "sensor", s.Name, "dir", filepath.Join(s.policyDir(), s.Name))
+		}
 	}
 
 	// For policy dir the last one switches off the light.. there still
@@ -168,9 +171,6 @@ func (s *Sensor) Load(bpfDir string) (err error) {
 		}
 	}
 
-	// cleanup the BTF once we have loaded all sensor's program
-	flushKernelSpec()
-
 	l.Info("Loaded sensor successfully", "sensor", s.Name)
 	l.Debug("Loaded sensor BPF maps and programs", "sensor", s.Name, "maps", loadedMaps, "progs", loadedProgs)
 	s.Loaded = true
@@ -225,21 +225,32 @@ func (s *Sensor) Unload(unpin bool) error {
 
 // Destroy will unload the hook and call DestroyHook, this hook is usually used
 // to clean up resources that were created during creation of the sensor.
-func (s *Sensor) Destroy(unpin bool) {
+func (s *Sensor) Destroy(unpin bool) error {
+	var errs error
+
+	// If a sensor fails to load, it will be destroyed immediately, in order to clean up its associated resources.
+	// If/when the sensor's policy is removed, this function will be called again when its collection is destroyed.
+	if s.Destroyed {
+		return nil
+	}
+
 	err := s.Unload(unpin)
 	if err != nil {
 		// do not return on error but just log since Unload can only error on
 		// sensor being already not loaded
 		logger.GetLogger().Warn("Unload failed during destroy", "sensor", s.Name, logfields.Error, err)
+		errs = errors.Join(errs, err)
 	}
 
 	if s.DestroyHook != nil {
 		err = s.DestroyHook()
 		if err != nil {
 			logger.GetLogger().Warn("Destroy hook failed", "sensor", s.Name, logfields.Error, err)
+			errs = errors.Join(errs, err)
 		}
 	}
 	s.Destroyed = true
+	return errs
 }
 
 func (s *Sensor) findProgram(p *program.Program) error {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package policyfilter
 
 import (
@@ -27,8 +29,7 @@ func ErrorLabel(err error) string {
 		return policyfiltermetrics.NoErr.String()
 	}
 
-	var podNamespaceConflictErr *podNamespaceConflictError
-	if errors.As(err, &podNamespaceConflictErr) {
+	if _, ok := errors.AsType[*podNamespaceConflictError](err); ok {
 		return policyfiltermetrics.PodNamespaceConflictErr.String()
 	}
 	return policyfiltermetrics.GenericErr.String()

@@ -1,58 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package policyfilter
 
 import (
-	"sync"
 	"testing"
-
-	"k8s.io/client-go/tools/cache"
 
 	slimv1 "github.com/cilium/tetragon/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/tetragon/pkg/labels"
-	"github.com/cilium/tetragon/pkg/logger"
+	"github.com/cilium/tetragon/pkg/manager/events"
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/podhelpers"
 )
-
-var (
-	glblState   State
-	glblError   error // nolint:errname
-	setGlobalPf sync.Once
-)
-
-// GetState returns global state for policyfilter
-func GetState() (State, error) {
-	setGlobalPf.Do(func() {
-		if option.Config.EnablePolicyFilter {
-			logger.GetLogger().Info("Enabling policy filtering")
-			glblState, glblError = New(option.Config.EnablePolicyFilterCgroupMap)
-		} else {
-			glblState = &disabled{}
-			glblError = nil
-		}
-	})
-	return glblState, glblError
-}
-
-// ResetStateOnlyForTesting resets the global policyfilter state.
-// As the name states, it should only be used for testing.
-// We need this because GetState() depends on the
-// option.Config.EnablePolicyFilter global and this is only initialized once.
-// Callers for this should ensure that no race happens.
-func resetStateOnlyForTesting() {
-	if glblState != nil {
-		glblState.Close()
-	}
-	if option.Config.EnablePolicyFilter {
-		logger.GetLogger().Info("Enabling policy filtering")
-		glblState, glblError = New(true)
-	} else {
-		glblState = &disabled{}
-		glblError = nil
-	}
-}
 
 // TestingEnableAndReset enables policy filter for tests (see ResetStateOnlyForTesting)
 func TestingEnableAndReset(t *testing.T) {
@@ -80,7 +41,7 @@ type State interface {
 	//  - label selector
 	//  - container field selector
 	AddPolicy(polID PolicyID, namespace string, podSelector *slimv1.LabelSelector,
-		containerSelector *slimv1.LabelSelector) error
+		containerSelector *slimv1.LabelSelector, hostSelector *slimv1.LabelSelector) error
 
 	// DelPolicy removes a policy from the state
 	DelPolicy(polID PolicyID) error
@@ -88,12 +49,12 @@ type State interface {
 	// AddPodContainer informs policyfilter about a new container and its cgroup id in a pod.
 	// The pod might or might not have been encountered before.
 	// This method is intended to update policyfilter state from container hooks
-	AddPodContainer(podID PodID, namespace, workload, kind string, podLabels labels.Labels,
+	AddPodContainer(podID PodID, namespace string, podLabels labels.Labels,
 		containerID string, cgID CgroupID, containerInfo podhelpers.ContainerInfo) error
 
 	// UpdatePod updates the pod state for a pod, where containerIDs contains all the container ids for the given pod.
 	// This method is intended to be used from k8s watchers (where no cgroup information is available)
-	UpdatePod(podID PodID, namespace, workload, kind string, podLabels labels.Labels,
+	UpdatePod(podID PodID, namespace string, podLabels labels.Labels,
 		containerIDs []string, containerInfo []podhelpers.ContainerInfo) error
 
 	// DelPodContainer informs policyfilter that a container was deleted from a pod
@@ -101,15 +62,11 @@ type State interface {
 	// DelPod informs policyfilter that a pod has been deleted
 	DelPod(podID PodID) error
 
-	// Report opaque cgroup ID to nsId mapping. This method is intended to allow inspecting
-	// and reporting the state of the system to subsystems and tooling.
-	GetNsId(stateID StateID) (*NSID, bool)
-
-	GetIdNs(id NSID) (StateID, bool)
-
-	// RegisterPodHandlers can be used to register appropriate pod handlers to a pod informer
-	// that for keeping the policy filter state up-to-date.
-	RegisterPodHandlers(podInformer cache.SharedIndexInformer)
+	// RegisterPodHandlers wires policyfilter's pod-event handlers into the
+	// supplied events.PodEventSource so the policy filter state stays up to
+	// date with pod lifecycle changes. It returns an error if any handler
+	// registration fails during startup.
+	RegisterPodHandlers(src events.PodEventSource) error
 
 	// Close releases resources allocated by the Manager. Specifically, we close and unpin the
 	// policy filter map.

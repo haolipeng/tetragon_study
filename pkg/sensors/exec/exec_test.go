@@ -44,11 +44,9 @@ import (
 	"github.com/cilium/tetragon/pkg/observer/observertesthelper"
 	"github.com/cilium/tetragon/pkg/observer/observertesthelper/docker"
 	"github.com/cilium/tetragon/pkg/option"
-	proc "github.com/cilium/tetragon/pkg/process"
 	"github.com/cilium/tetragon/pkg/reader/caps"
 	"github.com/cilium/tetragon/pkg/reader/namespace"
 	"github.com/cilium/tetragon/pkg/sensors"
-	"github.com/cilium/tetragon/pkg/sensors/base"
 	"github.com/cilium/tetragon/pkg/sensors/config/confmap"
 	"github.com/cilium/tetragon/pkg/sensors/exec/procevents"
 	testsensor "github.com/cilium/tetragon/pkg/sensors/test"
@@ -556,28 +554,6 @@ func testEventExecveLongPathLongArgs(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestLoadInitialSensor(t *testing.T) {
-
-	var sensorProgs = []tus.SensorProg{}
-	var sensorMaps = []tus.SensorMap{}
-
-	sensor := base.GetInitialSensorTest(t)
-
-	option.Config.HubbleLib = tus.Conf().TetragonLib
-
-	option.Config.KeepCollection = true
-	defer func() { option.Config.KeepCollection = false }()
-
-	t.Logf("Loading sensor %v\n", sensor.Name)
-	if err := sensor.Load(bpf.MapPrefixPath()); err != nil {
-		t.Fatalf("sensor.Load failed: %v\n", err)
-	}
-
-	tus.CheckSensorLoad([]*sensors.Sensor{sensor}, sensorMaps, sensorProgs, t)
-
-	sensor.Unload(true)
-}
-
 func TestDocker(t *testing.T) {
 	if err := exec.Command("docker", "version").Run(); err != nil {
 		t.Skipf("docker not available. skipping test: %s", err)
@@ -795,8 +771,7 @@ func TestExecParse(t *testing.T) {
 	// reflected in MsgExec::Flags.
 	//
 	// Based on the MsgExec::Flags the execParse function parses out MsgProcess
-	// object, and we retrieve and check its Args value with ArgsDecoder
-	// function which is used in GetProcess.
+	// object.
 
 	var err error
 
@@ -818,17 +793,14 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, filename)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
 		assert.Equal(t, string(filename), process.Filename)
-		assert.Equal(t, string(cwd), process.Args)
-
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Empty(t, decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+		assert.Equal(t, string(cwd), process.Cwd)
+		assert.Empty(t, process.Args)
 	})
 
 	t.Run("Empty args and cwd", func(t *testing.T) {
@@ -848,17 +820,14 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, exec)
 		binary.Write(&buf, binary.LittleEndian, filename)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
 		assert.Equal(t, string(filename), process.Filename)
 		assert.Empty(t, process.Args)
-
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Empty(t, decArgs)
-		assert.Empty(t, decCwd)
+		assert.Empty(t, process.Cwd)
 	})
 
 	t.Run("Filename as data event", func(t *testing.T) {
@@ -884,19 +853,14 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, desc)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
-		// execParse check
 		assert.Equal(t, string(filename), process.Filename)
-		assert.Equal(t, string(cwd), process.Args)
-
-		// ArgsDecoder check
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Empty(t, decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+		assert.Equal(t, string(cwd), process.Cwd)
+		assert.Empty(t, process.Args)
 	})
 
 	t.Run("Args as data event", func(t *testing.T) {
@@ -926,19 +890,152 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, desc)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
-		// execParse check
 		assert.Equal(t, string(filename), process.Filename)
-		assert.Equal(t, string(args)+string(cwd), process.Args)
+		assert.Equal(t, "arg1 arg2", process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
+	})
 
-		// ArgsDecoder check
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Equal(t, "arg1 arg2", decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+	t.Run("Empty last arg", func(t *testing.T) {
+		observer.DataPurge()
+
+		// - filename (string)
+		// - args (string), last one empty
+		// - cwd (string)
+
+		var args []byte
+		args = append(args, 'a', 'r', 'g', '1', 0, 0)
+
+		exec.Flags = 0
+		exec.Size = uint32(processapi.MSG_SIZEOF_EXECVE + len(filename) + len(args) + len(cwd))
+		exec.SizePath = uint16(len(filename))
+		exec.SizeArgs = uint16(len(args))
+		exec.SizeCwd = uint16(len(cwd))
+
+		var buf bytes.Buffer
+		binary.Write(&buf, binary.LittleEndian, exec)
+		binary.Write(&buf, binary.LittleEndian, filename)
+		binary.Write(&buf, binary.LittleEndian, args)
+		binary.Write(&buf, binary.LittleEndian, cwd)
+
+		reader := api.NewBPFReader(buf.Bytes())
+
+		process, err := execParse(reader)
+		require.NoError(t, err)
+
+		assert.Equal(t, string(filename), process.Filename)
+		assert.Equal(t, `arg1 ""`, process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
+	})
+
+	t.Run("Empty last arg as data event", func(t *testing.T) {
+		observer.DataPurge()
+
+		// - filename (string)
+		// - args (data event), last one empty
+		// - cwd (string)
+
+		var args []byte
+		args = append(args, 'a', 'r', 'g', '1', 0, 0)
+
+		id := dataapi.DataEventId{Pid: 1, Time: 2}
+		desc := dataapi.DataEventDesc{Error: 0, Pad: 0, Leftover: 0, Size: uint32(len(args[:])), Id: id}
+		err = observer.DataAdd(id, args)
+		require.NoError(t, err)
+
+		exec.Flags = api.EventDataArgs
+		exec.Size = uint32(processapi.MSG_SIZEOF_EXECVE + len(filename) + binary.Size(desc) + len(cwd))
+		exec.SizePath = uint16(len(filename))
+		exec.SizeArgs = uint16(binary.Size(desc))
+		exec.SizeCwd = uint16(len(cwd))
+
+		var buf bytes.Buffer
+		binary.Write(&buf, binary.LittleEndian, exec)
+		binary.Write(&buf, binary.LittleEndian, filename)
+		binary.Write(&buf, binary.LittleEndian, desc)
+		binary.Write(&buf, binary.LittleEndian, cwd)
+
+		reader := api.NewBPFReader(buf.Bytes())
+
+		process, err := execParse(reader)
+		require.NoError(t, err)
+
+		assert.Equal(t, string(filename), process.Filename)
+		assert.Equal(t, `arg1 ""`, process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
+	})
+
+	t.Run("Empty single arg", func(t *testing.T) {
+		observer.DataPurge()
+
+		// - filename (string)
+		// - args (string), single, empty one
+		// - cwd (string)
+
+		var args []byte
+		args = append(args, 0)
+
+		exec.Flags = 0
+		exec.Size = uint32(processapi.MSG_SIZEOF_EXECVE + len(filename) + len(args) + len(cwd))
+		exec.SizePath = uint16(len(filename))
+		exec.SizeArgs = uint16(len(args))
+		exec.SizeCwd = uint16(len(cwd))
+
+		var buf bytes.Buffer
+		binary.Write(&buf, binary.LittleEndian, exec)
+		binary.Write(&buf, binary.LittleEndian, filename)
+		binary.Write(&buf, binary.LittleEndian, args)
+		binary.Write(&buf, binary.LittleEndian, cwd)
+
+		reader := api.NewBPFReader(buf.Bytes())
+
+		process, err := execParse(reader)
+		require.NoError(t, err)
+
+		assert.Equal(t, string(filename), process.Filename)
+		assert.Equal(t, `""`, process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
+	})
+
+	t.Run("Empty single arg as data event", func(t *testing.T) {
+		observer.DataPurge()
+
+		// - filename (string)
+		// - args (string), single, empty one
+		// - cwd (string)
+
+		var args []byte
+		args = append(args, 0)
+
+		id := dataapi.DataEventId{Pid: 1, Time: 2}
+		desc := dataapi.DataEventDesc{Error: 0, Pad: 0, Leftover: 0, Size: uint32(len(args[:])), Id: id}
+		err = observer.DataAdd(id, args)
+		require.NoError(t, err)
+
+		exec.Flags = api.EventDataArgs
+		exec.Size = uint32(processapi.MSG_SIZEOF_EXECVE + len(filename) + binary.Size(desc) + len(cwd))
+		exec.SizePath = uint16(len(filename))
+		exec.SizeArgs = uint16(binary.Size(desc))
+		exec.SizeCwd = uint16(len(cwd))
+
+		var buf bytes.Buffer
+		binary.Write(&buf, binary.LittleEndian, exec)
+		binary.Write(&buf, binary.LittleEndian, filename)
+		binary.Write(&buf, binary.LittleEndian, desc)
+		binary.Write(&buf, binary.LittleEndian, cwd)
+
+		reader := api.NewBPFReader(buf.Bytes())
+
+		process, err := execParse(reader)
+		require.NoError(t, err)
+
+		assert.Equal(t, string(filename), process.Filename)
+		assert.Equal(t, `""`, process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
 	})
 
 	t.Run("Filename and args as data event", func(t *testing.T) {
@@ -973,19 +1070,14 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, desc2)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
-		// execParse check
 		assert.Equal(t, string(filename), process.Filename)
-		assert.Equal(t, string(args)+string(cwd), process.Args)
-
-		// ArgsDecoder check
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Equal(t, "arg1 arg2", decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+		assert.Equal(t, "arg1 arg2", process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
 	})
 
 	t.Run("Filename and args as non-utf8", func(t *testing.T) {
@@ -1017,19 +1109,15 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, desc)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
 		// execParse check
 		assert.Equal(t, strutils.UTF8FromBPFBytes(filename), process.Filename)
-		assert.Equal(t, strutils.UTF8FromBPFBytes(args)+strutils.UTF8FromBPFBytes(cwd), process.Args)
-
-		// ArgsDecoder check
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Equal(t, "�( arg2", decArgs)
-		assert.Equal(t, strutils.UTF8FromBPFBytes(cwd), decCwd)
+		assert.Equal(t, strutils.UTF8FromBPFBytes(cwd), process.Cwd)
+		assert.Equal(t, "�( arg2", process.Args)
 	})
 
 	t.Run("Filename with api.EventErrorFilename", func(t *testing.T) {
@@ -1049,17 +1137,14 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, exec)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
 		assert.Equal(t, "<enomem>", process.Filename)
-		assert.Equal(t, string(cwd), process.Args)
-
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Empty(t, decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+		assert.Equal(t, string(cwd), process.Cwd)
+		assert.Empty(t, process.Args)
 	})
 
 	t.Run("Filename, args, cwd and envs", func(t *testing.T) {
@@ -1071,7 +1156,7 @@ func TestExecParse(t *testing.T) {
 		// - envs (string)
 
 		var args []byte
-		args = append(args, 'a', 'r', 'g', '1', 0, 'a', 'r', 'g', '2')
+		args = append(args, 'a', 'r', 'g', '1', 0, 'a', 'r', 'g', '2', 0)
 
 		var envs []byte
 		envs = append(envs, 'A', '=', '1', 0, 'B', '=', '2')
@@ -1090,17 +1175,15 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, cwd)
 		binary.Write(&buf, binary.LittleEndian, envs)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
 		assert.Equal(t, string(filename), process.Filename)
 		assert.Equal(t, []string{"A=1", "B=2"}, process.Envs)
-
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Equal(t, "arg1 arg2", decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+		assert.Equal(t, "arg1 arg2", process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
 	})
 
 	t.Run("Filename, args, cwd and zero envs", func(t *testing.T) {
@@ -1112,7 +1195,7 @@ func TestExecParse(t *testing.T) {
 		// - empty envs
 
 		var args []byte
-		args = append(args, 'a', 'r', 'g', '1', 0, 'a', 'r', 'g', '2')
+		args = append(args, 'a', 'r', 'g', '1', 0, 'a', 'r', 'g', '2', 0)
 
 		exec.Flags = api.EventErrorFilename
 		exec.Size = uint32(processapi.MSG_SIZEOF_EXECVE + len(filename) + len(args) + len(cwd))
@@ -1127,17 +1210,15 @@ func TestExecParse(t *testing.T) {
 		binary.Write(&buf, binary.LittleEndian, args)
 		binary.Write(&buf, binary.LittleEndian, cwd)
 
-		reader := bytes.NewReader(buf.Bytes())
+		reader := api.NewBPFReader(buf.Bytes())
 
 		process, err := execParse(reader)
 		require.NoError(t, err)
 
 		assert.Equal(t, string(filename), process.Filename)
 		assert.Equal(t, []string(nil), process.Envs)
-
-		decArgs, decCwd := proc.ArgsDecoder(process.Args, process.Flags)
-		assert.Equal(t, "arg1 arg2", decArgs)
-		assert.Equal(t, string(cwd), decCwd)
+		assert.Equal(t, "arg1 arg2", process.Args)
+		assert.Equal(t, string(cwd), process.Cwd)
 	})
 
 	observer.DataPurge()

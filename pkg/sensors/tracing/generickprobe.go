@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"path"
@@ -22,6 +23,8 @@ import (
 	ciliumbtf "github.com/cilium/ebpf/btf"
 	lru "github.com/hashicorp/golang-lru/v2"
 
+	tetragon "github.com/cilium/tetragon/api/v1/tetragon"
+	tetragonapi "github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/ops"
 	"github.com/cilium/tetragon/pkg/api/processapi"
 	api "github.com/cilium/tetragon/pkg/api/tracingapi"
@@ -29,17 +32,16 @@ import (
 	"github.com/cilium/tetragon/pkg/asm"
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/btf"
+	"github.com/cilium/tetragon/pkg/celbpf"
 	"github.com/cilium/tetragon/pkg/cgtracker"
 	"github.com/cilium/tetragon/pkg/config"
 	"github.com/cilium/tetragon/pkg/eventhandler"
 	"github.com/cilium/tetragon/pkg/grpc/tracing"
 	"github.com/cilium/tetragon/pkg/idtable"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
-	"github.com/cilium/tetragon/pkg/kernels"
 	"github.com/cilium/tetragon/pkg/ksyms"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
-	"github.com/cilium/tetragon/pkg/metrics/kprobemetrics"
 	"github.com/cilium/tetragon/pkg/observer"
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/policyfilter"
@@ -75,24 +77,13 @@ type kprobeLoadArgs struct {
 	config    *api.EventConfig
 }
 
-type pendingEventKey struct {
-	eventId    uint64
-	ktimeEnter uint64
-}
-
-type genericKprobeData struct {
-	// stackTraceMap reference is needed when retrieving stack traces from
-	// userspace when receiving events containing stacktrace IDs
-	stackTraceMap *program.Map
-}
-
 // internal genericKprobe info
 type genericKprobe struct {
 	loadArgs          kprobeLoadArgs
 	argSigPrinters    []argPrinter
 	argReturnPrinters []argPrinter
 	funcName          string
-	instance          int
+	instance          InstanceID
 
 	// for kprobes that have a retprobe, we maintain the enter events in
 	// the map, so that we can merge them when the return event is
@@ -123,7 +114,7 @@ type genericKprobe struct {
 	// sensor specific data that we need when we process event, so it's
 	// unique for each kprobeEntry when we use single kprobes and it's
 	// ont global instance when we use kprobe multi
-	data *genericKprobeData
+	data *genericStackTraceData
 
 	// Does this kprobe is using stacktraces? Note that as specified in the
 	// above data field comment, the map is global for multikprobe and unique
@@ -133,17 +124,16 @@ type genericKprobe struct {
 	customHandler eventhandler.Handler
 }
 
-// pendingEvent is an event waiting to be merged with another event.
-// This is needed for retprobe probes that generate two events: one at the
-// function entry, and one at the function return. We merge these events into
-// one, before returning it to the user.
-type pendingEvent[T evArgsRetriever] struct {
-	ev          T
-	returnEvent bool
-}
-
 func (g *genericKprobe) SetID(id idtable.EntryID) {
 	g.tableId = id
+}
+
+func (g *genericKprobe) LogAttrs(level slog.Level, msg string, attrs ...slog.Attr) {
+	attrs = append(attrs,
+		slog.Attr{Key: "policy_name", Value: slog.StringValue(g.policyName)},
+		slog.Attr{Key: "func_name", Value: slog.StringValue(g.funcName)},
+	)
+	logger.GetLogger().LogAttrs(context.Background(), level, msg, attrs...)
 }
 
 var (
@@ -177,99 +167,29 @@ func getProgramSelector(load *program.Program, kprobeEntry *genericKprobe) *sele
 	return nil
 }
 
-func filterMaps(load *program.Program, kprobeEntry *genericKprobe) []*program.Map {
-	var maps []*program.Map
-
-	/*
-	 * If we got passed genericKprobe != nil we can make selector map fixes
-	 * related to the kernel version. We pass nil for multi kprobes but as
-	 * they are added in later kernels than 5.9, there's no fixing needed.
-	 */
-	state := getProgramSelector(load, kprobeEntry)
-
-	argFilterMaps := program.MapBuilderProgram("argfilter_maps", load)
-	if state != nil && !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := state.ValueMapsMaxEntries()
-		argFilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, argFilterMaps)
-
-	addr4FilterMaps := program.MapBuilderProgram("addr4lpm_maps", load)
-	if state != nil && !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := state.Addr4MapsMaxEntries()
-		addr4FilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, addr4FilterMaps)
-
-	addr6FilterMaps := program.MapBuilderProgram("addr6lpm_maps", load)
-	if state != nil && !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := state.Addr6MapsMaxEntries()
-		addr6FilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, addr6FilterMaps)
-
-	var stringFilterMap [selectors.StringMapsNumSubMaps]*program.Map
-	numSubMaps := selectors.StringMapsNumSubMaps
-	if !kernels.MinKernelVersion("5.11") {
-		numSubMaps = selectors.StringMapsNumSubMapsSmall
-	}
-
-	for stringMapIndex := range numSubMaps {
-		stringFilterMap[stringMapIndex] = program.MapBuilderProgram(fmt.Sprintf("string_maps_%d", stringMapIndex), load)
-		if state != nil && !kernels.MinKernelVersion("5.9") {
-			// Versions before 5.9 do not allow inner maps to have different sizes.
-			// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-			maxEntries := state.StringMapsMaxEntries(stringMapIndex)
-			stringFilterMap[stringMapIndex].SetInnerMaxEntries(maxEntries)
-		}
-		maps = append(maps, stringFilterMap[stringMapIndex])
-	}
-
-	stringPrefixFilterMaps := program.MapBuilderProgram("string_prefix_maps", load)
-	if state != nil && !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := state.StringPrefixMapsMaxEntries()
-		stringPrefixFilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, stringPrefixFilterMaps)
-
-	stringPostfixFilterMaps := program.MapBuilderProgram("string_postfix_maps", load)
-	if state != nil && !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := state.StringPostfixMapsMaxEntries()
-		stringPostfixFilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, stringPostfixFilterMaps)
-
-	return maps
-}
-
 func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, has hasMaps) ([]*program.Program, []*program.Map, error) {
 	var multiRetIDs []idtable.EntryID
 	var progs []*program.Program
 	var maps []*program.Map
+	var substringMapEntries int
+	var entryStates, retStates []*selectors.KernelSelectorState
 
-	data := &genericKprobeData{}
+	data := &genericStackTraceData{}
 
 	for _, id := range multiIDs {
 		gk, err := genericKprobeTableGet(id)
 		if err != nil {
 			return nil, nil, err
 		}
+		entryStates = append(entryStates, gk.loadArgs.selectors.entry)
 		if gk.loadArgs.retprobe {
 			multiRetIDs = append(multiRetIDs, id)
+			retStates = append(retStates, gk.loadArgs.selectors.retrn)
 		}
 		gk.data = data
 
 		has.stackTrace = has.stackTrace || gk.hasStackTrace
+		substringMapEntries = len(gk.loadArgs.selectors.entry.SubStrings())
 	}
 
 	loadProgName, loadProgRetName := config.GenericKprobeObjs(true)
@@ -284,12 +204,6 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 		SetPolicy(polInfo.name)
 	progs = append(progs, load)
 
-	if has.fdInstall {
-		fdinstall := program.MapBuilderSensor("fdinstall_map", load)
-		fdinstall.SetMaxEntries(fdInstallMapMaxEntries)
-		maps = append(maps, fdinstall)
-	}
-
 	configMap := program.MapBuilderProgram("config_map", load)
 	maps = append(maps, configMap)
 
@@ -300,13 +214,8 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 	maps = append(maps, filterMap)
 
 	if has.selector {
-		maps = append(maps, filterMaps(load, nil)...)
-
-		selMatchBinariesMap := program.MapBuilderProgram("tg_mb_sel_opts", load)
-		maps = append(maps, selMatchBinariesMap)
-
-		matchBinariesPaths := program.MapBuilderProgram("tg_mb_paths", load)
-		maps = append(maps, matchBinariesPaths)
+		mbEntries := matchBinariesMaxEntries(entryStates...)
+		maps = append(maps, createSelectorMaps(load, nil, substringMapEntries, mbEntries)...)
 	}
 
 	if len(multiRetIDs) != 0 {
@@ -317,9 +226,7 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 	callHeap := program.MapBuilderSensor("process_call_heap", load)
 	maps = append(maps, callHeap)
 
-	if has.stackTrace {
-		stackTraceMap := program.MapBuilderProgram("stack_trace_map", load)
-		stackTraceMap.SetMaxEntries(stackTraceMapMaxEntries)
+	if stackTraceMap := createStackTraceMap(has.stackTrace, load); stackTraceMap != nil {
 		maps = append(maps, stackTraceMap)
 		data.stackTraceMap = stackTraceMap
 	}
@@ -357,7 +264,11 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 		maps = append(maps, overrideTasksMap)
 	}
 
-	maps = append(maps, polInfo.policyConfMap(load), polInfo.policyStatsMap(load))
+	maps = append(maps, polInfo.policyConfMap(load), polInfo.selectorStatsMap(load))
+
+	if len(polInfo.stateIDs) != 0 {
+		maps = append(maps, polInfo.policyStateMap(load))
+	}
 
 	if len(multiRetIDs) != 0 {
 		loadret := program.Builder(
@@ -369,6 +280,8 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 			SetRetProbe(true).
 			SetLoaderData(multiRetIDs).
 			SetPolicy(polInfo.name)
+		maps = append(maps, polInfo.policyConfMap(loadret), polInfo.selectorStatsMap(loadret))
+
 		progs = append(progs, loadret)
 
 		retProbe := program.MapBuilderSensor("retprobe_map", loadret)
@@ -381,17 +294,11 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 		maps = append(maps, retFilterMap)
 
 		if has.selector {
-			maps = append(maps, filterMaps(loadret, nil)...)
+			maps = append(maps, createSelectorMaps(loadret, nil, substringMapEntries, matchBinariesMaxEntries(retStates...))...)
 		}
 
 		callHeap := program.MapBuilderSensor("process_call_heap", loadret)
 		maps = append(maps, callHeap)
-
-		if has.fdInstall {
-			fdinstall := program.MapBuilderSensor("fdinstall_map", loadret)
-			fdinstall.SetMaxEntries(fdInstallMapMaxEntries)
-			maps = append(maps, fdinstall)
-		}
 
 		socktrack := program.MapBuilderSensor("socktrack_map", loadret)
 		if has.sockTrack {
@@ -404,6 +311,10 @@ func createMultiKprobeSensor(polInfo *policyInfo, multiIDs []idtable.EntryID, ha
 
 		retConfigMap.SetMaxEntries(len(multiRetIDs))
 		retFilterMap.SetMaxEntries(len(multiRetIDs))
+
+		if len(polInfo.stateIDs) != 0 {
+			maps = append(maps, polInfo.policyStateMap(loadret))
+		}
 	}
 
 	return progs, maps, nil
@@ -418,10 +329,15 @@ func validateKprobeType(ty string) error {
 }
 
 type kpValidateInfo struct {
-	calls   []string
-	syscall bool
-	ignore  bool
+	calls        []string
+	syscall      bool
+	ignore       bool
+	ignoredCount int
 }
+
+// ErrOverrideZeroArgError is returned for an Override with argError 0 on a
+// security_ hook.
+var ErrOverrideZeroArgError = errors.New("argError 0 is not supported for Override on security_ hooks")
 
 func validateOverride(
 	f *v1alpha1.KProbeSpec,
@@ -432,6 +348,16 @@ func validateOverride(
 
 	if isSecurityFunc {
 		// LSM functions
+		// fmod_ret only skips the function when the program returns non-zero,
+		// so an argError of 0 would let the function run as if not overridden.
+		for i, selector := range f.Selectors {
+			for j, action := range selector.MatchActions {
+				if selectors.ActionTypeFromString(action.Action) == selectors.ActionTypeOverride && action.ArgError == 0 {
+					return fmt.Errorf("selectors[%d].matchActions[%d]: %w, fmod_ret treats a 0 return value as \"call the function\" so '%s' would run as if not overridden", i, j, ErrOverrideZeroArgError, funcName)
+				}
+			}
+		}
+
 		if !bpf.HasModifyReturn() {
 			return errors.New("override action not supported on security_ hooks, fmod_ret not available")
 		}
@@ -495,10 +421,6 @@ func preValidateKprobe(
 		}
 	}
 
-	if selectors.HasSigkillAction(f) && !config.EnableLargeProgs() {
-		return nil, errors.New("sigkill action requires kernel >= 5.3.0")
-	}
-
 	retCalls := make([]string, 0, len(calls))
 	ignored := 0
 	for idx, call := range calls {
@@ -531,19 +453,11 @@ func preValidateKprobe(
 	}
 
 	return &kpValidateInfo{
-		calls:   retCalls,
-		syscall: isSyscall,
-		ignore:  ignored == len(calls), // if all calls were ignored, ignore the whole kprobe
+		calls:        retCalls,
+		syscall:      isSyscall,
+		ignore:       ignored == len(calls), // if all calls were ignored, ignore the whole kprobe
+		ignoredCount: ignored,
 	}, nil
-}
-
-func allKprobesIgnored(info []*kpValidateInfo) bool {
-	for _, i := range info {
-		if !i.ignore {
-			return false
-		}
-	}
-	return true
 }
 
 // preValidateKprobes pre-validates the semantics and BTF information of a Kprobe spec
@@ -569,7 +483,7 @@ func preValidateKprobes(log logger.FieldLogger, kprobes []v1alpha1.KProbeSpec, l
 
 	// If the NotifyEnforcer action is specified, there must be at least one enforcer.
 	for _, kprobe := range kprobes {
-		if selectors.HasNotifyEnforcerAction(&kprobe) {
+		if selectors.HasNotifyEnforcerAction(kprobe.Selectors) {
 			if len(enforcers) == 0 {
 				return nil, errors.New("NotifyEnforcer action specified, but spec contains no enforcers")
 			}
@@ -595,24 +509,29 @@ type addKprobeIn struct {
 	policyID      policyfilter.PolicyID
 	customHandler eventhandler.Handler
 	selMaps       *selectors.KernelSelectorMaps
+	celExprs      *selectors.CelExprFunctions
+	stateIDs      map[string]uint32
+	selStatsBase  uint32
 }
 
 type hasMaps struct {
 	stackTrace bool
 	rateLimit  bool
-	fdInstall  bool
 	enforcer   bool
 	override   bool
 	sockTrack  bool
 	selector   bool
+	fentry     bool
+
+	// fentry process_call_heap (and friends) size override
+	fentryHeapSize int
 }
 
 // hasMapsSetup setups the has maps for the per policy maps. The per kprobe maps
 // are setup later in createSingleKprobeSensor or createMultiKprobeSensor.
-func hasMapsSetup(spec *v1alpha1.TracingPolicySpec) hasMaps {
-	has := hasMaps{}
-	for _, kprobe := range spec.KProbes {
-		has.fdInstall = has.fdInstall || selectors.HasFDInstall(kprobe.Selectors)
+func hasMapsSetup(spec *v1alpha1.TracingPolicySpec, kprobes []v1alpha1.KProbeSpec, fentry bool) hasMaps {
+	has := hasMaps{fentry: fentry}
+	for _, kprobe := range kprobes {
 		has.enforcer = has.enforcer || len(spec.Enforcers) != 0
 		has.rateLimit = has.rateLimit || selectors.HasRateLimit(kprobe.Selectors)
 		has.sockTrack = has.sockTrack || selectors.HasSockTrack(&kprobe)
@@ -626,21 +545,46 @@ func isArm() bool {
 	return runtime.GOARCH == "arm64"
 }
 
+type attachType int
+
+const (
+	kprobe attachType = iota
+	fentry
+)
+
+func isFentry(typ attachType) bool {
+	return typ == fentry
+}
+
 func createGenericKprobeSensor(
 	spec *v1alpha1.TracingPolicySpec,
 	name string,
 	polInfo *policyInfo,
 	valInfo []*kpValidateInfo,
+	typ attachType,
 ) (*sensors.Sensor, error) {
 	var progs []*program.Program
 	var maps []*program.Map
 	var ids []idtable.EntryID
 	var useMulti bool
 	var selMaps *selectors.KernelSelectorMaps
+	var celExprs *selectors.CelExprFunctions
+	var kprobes []v1alpha1.KProbeSpec
+	var statuses []*tetragon.HookStatus
 
-	kprobes := spec.KProbes
+	fentry := isFentry(typ)
 
-	has := hasMapsSetup(spec)
+	if fentry {
+		kprobes = spec.Fentries
+	} else {
+		kprobes = spec.KProbes
+	}
+
+	has := hasMapsSetup(spec, kprobes, fentry)
+
+	if fentry {
+		has.fentryHeapSize = polInfo.specOpts.FentryHeapSize
+	}
 
 	// use multi kprobe only if:
 	// - it's not disabled by spec option
@@ -653,10 +597,16 @@ func createGenericKprobeSensor(
 		if isArm() && (has.enforcer || has.override) {
 			useMulti = false
 		}
+		// there's no multi support yet
+		if fentry {
+			useMulti = false
+		}
 	}
 
 	if useMulti {
 		selMaps = &selectors.KernelSelectorMaps{}
+		// if we are using multi-kprobe, CEL expressions are shared across all kprobes
+		celExprs = &selectors.CelExprFunctions{}
 	}
 
 	in := addKprobeIn{
@@ -666,12 +616,53 @@ func createGenericKprobeSensor(
 		policyName:    polInfo.name,
 		customHandler: polInfo.customHandler,
 		selMaps:       selMaps,
+		celExprs:      celExprs,
+		stateIDs:      polInfo.stateIDs,
 	}
 
-	dups := make(map[string]int)
+	var selectorStatsBase uint32
+	dups := NewDupInstance()
 
 	for i := range kprobes {
+		if err := appendMacrosSelectors(kprobes[i].Selectors, spec.SelectorsMacros); err != nil {
+			return nil, fmt.Errorf("append macros selectors: %w", err)
+		}
+		// Checked after macro expansion so that actions added by macros are
+		// rejected too.
+		// TODO support enforcement for fentries
+		if isFentry(typ) && selectors.HasEnforcementAction(kprobes[i].Selectors) {
+			return nil, ErrFentryEnforcement
+		}
+		if err := validateSubStringSelectorFeatures(kprobes[i].Selectors); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+		if err := validateSignalActions(kprobes[i].Selectors); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+		if err := validateReturnArgsActions(kprobes[i].Selectors); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+		if err := validateReturnSelectors(kprobes[i].Selectors, kprobes[i].Return); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+		if err := validateKprobeReturnOverride(kprobes[i].Selectors); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+
+		in.selStatsBase = selectorStatsBase
+		selectorStatsBase += uint32(len(kprobes[i].Selectors))
+
+		hookStatus := &tetragon.HookStatus{
+			State:           tetragon.HookState_STATUS_UNSPECIFIED,
+			HookDescription: kprobes[i].Call,
+			Section:         "kprobes",
+			HookIdx:         uint32(i),
+		}
+
+		statuses = append(statuses, hookStatus)
+
 		if valInfo[i].ignore {
+			hookStatus.State = tetragon.HookState_STATUS_CALL_NOT_FOUND
 			continue
 		}
 		syms := valInfo[i].calls
@@ -680,39 +671,39 @@ func createGenericKprobeSensor(
 		kprobes[i].Syscall = syscall
 
 		for _, sym := range syms {
-			// Make sure duplicate symbols got non zero instance value
-			instance, ok := dups[sym]
-			if ok {
-				instance = instance + 1
-			}
-			dups[sym] = instance
-
-			id, err := addKprobe(sym, instance, &kprobes[i], &in)
+			id, err := addKprobe(sym, dups.GetID(sym), &kprobes[i], &in, has)
 			if err != nil {
 				return nil, err
 			}
 			ids = append(ids, id)
 		}
+		if valInfo[i].ignoredCount == 0 {
+			hookStatus.State = tetragon.HookState_STATUS_LOADED
+		} else {
+			hookStatus.State = tetragon.HookState_STATUS_PARTIAL_CALL_NOT_FOUND
+		}
 	}
 
-	var err error
-	if useMulti {
-		progs, maps, err = createMultiKprobeSensor(polInfo, ids, has)
-	} else {
-		progs, maps, err = createSingleKprobeSensor(polInfo, ids, has)
-	}
+	if len(ids) != 0 {
+		var err error
+		if useMulti {
+			progs, maps, err = createMultiKprobeSensor(polInfo, ids, has)
+		} else {
+			progs, maps, err = createSingleKprobeSensor(polInfo, ids, has)
+		}
 
-	if err != nil {
-		return nil, err
-	}
+		if err != nil {
+			return nil, err
+		}
 
-	maps = append(maps, program.MapUserFrom(base.ExecveMap))
-	if config.EnableV511Progs() && !option.Config.UsePerfRingBuffer {
-		maps = append(maps, program.MapUserFrom(base.RingBufEvents))
-	}
+		maps = append(maps, program.MapUserFrom(base.ExecveMap))
+		if config.EnableV511Progs() && !option.Config.UsePerfRingBuffer {
+			maps = append(maps, program.MapUserFrom(base.RingBufEvents))
+		}
 
-	if option.Config.ParentsMapEnabled {
-		maps = append(maps, program.MapUserFrom(base.ParentBinariesMap))
+		if option.Config.ParentsMapEnabled {
+			maps = append(maps, program.MapUserFrom(base.ParentBinariesMap))
+		}
 	}
 
 	return &sensors.Sensor{
@@ -721,6 +712,7 @@ func createGenericKprobeSensor(
 		Maps:      maps,
 		Policy:    polInfo.name,
 		Namespace: polInfo.namespace,
+		Domain:    polInfo.domain,
 		DestroyHook: func() error {
 			var errs error
 
@@ -742,6 +734,8 @@ func createGenericKprobeSensor(
 			}
 			return errs
 		},
+		Statuses:        statuses,
+		NoHooksAttached: len(ids) == 0,
 	}, nil
 }
 
@@ -754,11 +748,12 @@ func initEventConfig() *api.EventConfig {
 // addKprobe will, amongst other things, create a generic kprobe entry and add
 // it to the genericKprobeTable. The caller should make sure that this entry is
 // properly removed on kprobe removal.
-func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKprobeIn) (id idtable.EntryID, err error) {
+func addKprobe(funcName string, instance InstanceID, f *v1alpha1.KProbeSpec, in *addKprobeIn, has hasMaps) (id idtable.EntryID, err error) {
 	var argSigPrinters []argPrinter
 	var argReturnPrinters []argPrinter
 	var setRetprobe bool
-	var argRetprobe *v1alpha1.KProbeArg
+	var argRetprobe *v1alpha1.KProbeArg // holds pointer to arg for return handler
+	var argRetprobeIdx int
 	var allBTFArgs [api.EventConfigMaxArgs][api.MaxBTFArgDepth]api.ConfigBTFArg
 
 	errFn := func(err error) (idtable.EntryID, error) {
@@ -771,14 +766,19 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 
 	eventConfig := initEventConfig()
 	eventConfig.PolicyID = uint32(in.policyID)
+	eventConfig.SelStatsBase = in.selStatsBase
 	if len(f.ReturnArgAction) > 0 {
 		if !config.EnableLargeProgs() {
 			return errFn(errors.New("ReturnArgAction requires kernel >=5.3"))
 		}
-		eventConfig.ArgReturnAction = selectors.ActionTypeFromString(f.ReturnArgAction)
-		if eventConfig.ArgReturnAction == selectors.ActionTypeInvalid {
+		actionID := selectors.ActionTypeFromString(f.ReturnArgAction)
+		if actionID == selectors.ActionTypeInvalid {
 			return errFn(fmt.Errorf("ReturnArgAction type '%s' unsupported", f.ReturnArgAction))
 		}
+		if actionID != selectors.ActionTypeTrackSock && actionID != selectors.ActionTypeUntrackSock {
+			return errFn(fmt.Errorf("ReturnArgAction type '%s' unsupported; omit returnArgAction or use 'TrackSock'/'UntrackSock'", f.ReturnArgAction))
+		}
+		eventConfig.ArgReturnAction = actionID
 	}
 
 	if selectors.HasOverride(f.Selectors) {
@@ -803,8 +803,6 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 	if err != nil {
 		return errFn(fmt.Errorf("error: '%w'", err))
 	}
-
-	argRetprobe = nil // holds pointer to arg for return handler
 
 	addArg := func(j int, a *v1alpha1.KProbeArg, data bool) error {
 		// First try userspace types
@@ -851,6 +849,9 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 			if !config.EnableLargeProgs() {
 				logger.GetLogger().Warn("maxData flag is ignored (supported from large programs)")
 			}
+			if a.ReturnCopy {
+				logger.GetLogger().Warn("maxData flag is ignored (not supported with returnCopy)")
+			}
 		}
 		argMValue, err := getMetaValue(a)
 		if err != nil {
@@ -858,8 +859,9 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 		}
 		if argReturnCopy(argMValue) {
 			argRetprobe = &f.Args[j]
+			argRetprobeIdx = j
 		}
-		if a.Index > 4 {
+		if a.Index >= api.MaxAccessibleArgs {
 			return fmt.Errorf("error add arg: ArgType %s Index %d out of bounds",
 				a.Type, int(a.Index))
 		}
@@ -868,11 +870,15 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 		eventConfig.ArgIndex[j] = int32(a.Index)
 		eventConfig.RegArg[j] = regArg
 
+		// With returnCopy, the entry event only carries CharBufSavedForRetprobe
+		// and the buffer is copied on return without maxData. Without large
+		// programs, BPF ignores maxData.
+		maxData := a.MaxData && !argReturnCopy(argMValue) && config.EnableLargeProgs()
 		argP := argPrinter{
-			index:    int(a.Index),
+			index:    j,
 			ty:       argType,
 			userType: userArgType,
-			maxData:  a.MaxData,
+			maxData:  maxData,
 			label:    a.Label,
 			data:     data,
 		}
@@ -948,7 +954,7 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 		argType := gt.GenericTypeFromString(argRetprobe.Type)
 		eventConfig.ArgReturnCopy = int32(argType)
 
-		argP := argPrinter{index: int(argRetprobe.Index), ty: argType, label: argRetprobe.Label}
+		argP := argPrinter{index: argRetprobeIdx, ty: argType, label: argRetprobe.Label}
 		argReturnPrinters = append(argReturnPrinters, argP)
 	} else {
 		eventConfig.ArgReturnCopy = int32(gt.GenericUnsetType)
@@ -995,6 +1001,8 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 		Data:           f.Data,
 		ActionArgTable: &kprobeEntry.actionArgs,
 		Maps:           in.selMaps,
+		CelExprs:       in.celExprs,
+		StateIDs:       in.stateIDs,
 	})
 	if err != nil {
 		return errFn(err)
@@ -1002,7 +1010,7 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 
 	if f.Return {
 		kprobeEntry.loadArgs.selectors.retrn, err = selectors.InitKernelReturnSelectorState(f.Selectors, f.ReturnArg,
-			&kprobeEntry.actionArgs, nil, in.selMaps)
+			&kprobeEntry.actionArgs, nil, in.selMaps, in.stateIDs)
 		if err != nil {
 			return errFn(err)
 		}
@@ -1017,64 +1025,71 @@ func addKprobe(funcName string, instance int, f *v1alpha1.KProbeSpec, in *addKpr
 	eventConfig.FuncId = uint32(kprobeEntry.tableId.ID)
 
 	logger.GetLogger().
-		Info("Added kprobe", "return", setRetprobe, "function", kprobeEntry.funcName, "override", kprobeEntry.hasOverride)
+		Info("Added kprobe", "return", setRetprobe, "function", kprobeEntry.funcName,
+			"override", kprobeEntry.hasOverride, "enforcer", has.enforcer)
 
 	return kprobeEntry.tableId, nil
 }
 
 func createKprobeSensorFromEntry(polInfo *policyInfo, kprobeEntry *genericKprobe,
 	progs []*program.Program, maps []*program.Map, has hasMaps) ([]*program.Program, []*program.Map) {
-
 	loadProgName, loadProgRetName := config.GenericKprobeObjs(false)
 	isSecurityFunc := strings.HasPrefix(kprobeEntry.funcName, "security_")
 
-	pinProg := kprobeEntry.funcName
-	if kprobeEntry.instance != 0 {
-		pinProg = fmt.Sprintf("%s:%d", kprobeEntry.funcName, kprobeEntry.instance)
+	pinProg := kprobeEntry.instance.PinProg(kprobeEntry.funcName)
+
+	var load *program.Program
+
+	if has.fentry {
+		data := &program.TracingAttachData{
+			AttachTo: kprobeEntry.funcName,
+		}
+
+		loadProgName, loadProgRetName = config.GenericTracingObjs()
+
+		load = program.Builder(
+			path.Join(option.Config.HubbleLib, loadProgName),
+			kprobeEntry.funcName,
+			"fentry/generic_fentry",
+			pinProg,
+			"generic_fentry").
+			SetAttachData(data)
+
+		tailCalls := program.MapBuilderProgram("fentry_calls", load)
+		maps = append(maps, tailCalls)
+	} else {
+		load = program.Builder(
+			path.Join(option.Config.HubbleLib, loadProgName),
+			kprobeEntry.funcName,
+			"kprobe/generic_kprobe",
+			pinProg,
+			"generic_kprobe")
+
+		tailCalls := program.MapBuilderProgram("kprobe_calls", load)
+		maps = append(maps, tailCalls)
 	}
 
-	load := program.Builder(
-		path.Join(option.Config.HubbleLib, loadProgName),
-		kprobeEntry.funcName,
-		"kprobe/generic_kprobe",
-		pinProg,
-		"generic_kprobe").
-		SetLoaderData(kprobeEntry.tableId).
-		SetPolicy(kprobeEntry.policyName)
+	load.SetPolicy(kprobeEntry.policyName)
+	load.SetLoaderData(kprobeEntry.tableId)
 	load.Override = kprobeEntry.hasOverride
+
 	if load.Override {
 		load.OverrideFmodRet = isSecurityFunc && bpf.HasModifyReturn()
 	}
 	progs = append(progs, load)
 
-	if has.fdInstall {
-		fdinstall := program.MapBuilderSensor("fdinstall_map", load)
-		fdinstall.SetMaxEntries(fdInstallMapMaxEntries)
-		maps = append(maps, fdinstall)
-	}
-
 	configMap := program.MapBuilderProgram("config_map", load)
 	maps = append(maps, configMap)
-
-	tailCalls := program.MapBuilderProgram("kprobe_calls", load)
-	maps = append(maps, tailCalls)
 
 	filterMap := program.MapBuilderProgram("filter_map", load)
 	maps = append(maps, filterMap)
 
+	workloadsMap := program.MapBuilderProgram("workloads_map", load)
+	maps = append(maps, workloadsMap)
+
 	if has.selector {
-		maps = append(maps, filterMaps(load, kprobeEntry)...)
-
-		selMatchBinariesMap := program.MapBuilderProgram("tg_mb_sel_opts", load)
-		maps = append(maps, selMatchBinariesMap)
-
-		if !kernels.MinKernelVersion("5.9") {
-			matchBinariesPaths := program.MapBuilderProgram("tg_mb_paths", load)
-			// Versions before 5.9 do not allow inner maps to have different sizes.
-			// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-			matchBinariesPaths.SetInnerMaxEntries(kprobeEntry.loadArgs.selectors.entry.MatchBinariesPathsMaxEntries())
-			maps = append(maps, matchBinariesPaths)
-		}
+		state := getProgramSelector(load, kprobeEntry)
+		maps = append(maps, createSelectorMaps(load, state, len(state.SubStrings()), matchBinariesMaxEntries(state))...)
 	}
 
 	if kprobeEntry.loadArgs.retprobe {
@@ -1082,17 +1097,17 @@ func createKprobeSensorFromEntry(polInfo *policyInfo, kprobeEntry *genericKprobe
 		maps = append(maps, retProbe)
 	}
 
-	callHeap := program.MapBuilderSensor("process_call_heap", load)
-	maps = append(maps, callHeap)
+	if has.fentry {
+		maps = append(maps, getHeapMaps("fentry_", option.Config.FentryHeapSize, has.fentryHeapSize, load)...)
+	} else {
+		callHeap := program.MapBuilderSensor("process_call_heap", load)
+		maps = append(maps, callHeap)
+	}
 
 	// loading the stack trace map in any case so that it does not end up as an
 	// anonymous map (as it's always used by the BPF prog) and is clearly linked
 	// to tetragon
-	if has.stackTrace {
-		stackTraceMap := program.MapBuilderProgram("stack_trace_map", load)
-		// to reduce memory footprint however, the stack map is created with a
-		// max entry of 1, we need to expand that at loading.
-		stackTraceMap.SetMaxEntries(stackTraceMapMaxEntries)
+	if stackTraceMap := createStackTraceMap(has.stackTrace, load); stackTraceMap != nil {
 		maps = append(maps, stackTraceMap)
 		kprobeEntry.data.stackTraceMap = stackTraceMap
 	}
@@ -1129,22 +1144,48 @@ func createKprobeSensorFromEntry(polInfo *policyInfo, kprobeEntry *genericKprobe
 		maps = append(maps, overrideTasksMap)
 	}
 
-	maps = append(maps, polInfo.policyConfMap(load), polInfo.policyStatsMap(load))
+	maps = append(maps, polInfo.policyConfMap(load), polInfo.selectorStatsMap(load))
+	if len(polInfo.stateIDs) != 0 {
+		maps = append(maps, polInfo.policyStateMap(load))
+	}
 
 	if kprobeEntry.loadArgs.retprobe {
-		pinRetProg := sensors.PathJoin(kprobeEntry.funcName + "_return")
-		if kprobeEntry.instance != 0 {
-			pinRetProg = sensors.PathJoin(fmt.Sprintf("%s_return:%d", kprobeEntry.funcName, kprobeEntry.instance))
+		pinRetProg := kprobeEntry.instance.PinProg(sensors.PathJoin(kprobeEntry.funcName + "_return"))
+
+		var loadret *program.Program
+
+		if has.fentry {
+			data := &program.TracingAttachData{
+				AttachTo: kprobeEntry.funcName,
+			}
+
+			loadret = program.Builder(
+				path.Join(option.Config.HubbleLib, loadProgRetName),
+				kprobeEntry.funcName,
+				"fexit/generic_fexit",
+				pinRetProg,
+				"generic_fentry").
+				SetAttachData(data)
+
+			tailCalls := program.MapBuilderProgram("fexit_calls", loadret)
+			maps = append(maps, tailCalls)
+		} else {
+			loadret = program.Builder(
+				path.Join(option.Config.HubbleLib, loadProgRetName),
+				kprobeEntry.funcName,
+				"kprobe/generic_retkprobe",
+				pinRetProg,
+				"generic_kprobe")
+
+			tailCalls := program.MapBuilderProgram("retkprobe_calls", loadret)
+			maps = append(maps, tailCalls)
 		}
-		loadret := program.Builder(
-			path.Join(option.Config.HubbleLib, loadProgRetName),
-			kprobeEntry.funcName,
-			"kprobe/generic_retkprobe",
-			pinRetProg,
-			"generic_kprobe").
-			SetRetProbe(true).
-			SetLoaderData(kprobeEntry.tableId).
-			SetPolicy(kprobeEntry.policyName)
+
+		loadret.SetRetProbe(true)
+		loadret.SetLoaderData(kprobeEntry.tableId)
+		loadret.SetPolicy(kprobeEntry.policyName)
+		maps = append(maps, polInfo.policyConfMap(loadret), polInfo.selectorStatsMap(loadret))
+
 		progs = append(progs, loadret)
 
 		retProbe := program.MapBuilderSensor("retprobe_map", loadret)
@@ -1153,24 +1194,19 @@ func createKprobeSensorFromEntry(polInfo *policyInfo, kprobeEntry *genericKprobe
 		retConfigMap := program.MapBuilderProgram("config_map", loadret)
 		maps = append(maps, retConfigMap)
 
-		tailCalls := program.MapBuilderProgram("retkprobe_calls", loadret)
-		maps = append(maps, tailCalls)
-
 		filterMap := program.MapBuilderProgram("filter_map", loadret)
 		maps = append(maps, filterMap)
 
-		if has.selector {
-			maps = append(maps, filterMaps(loadret, kprobeEntry)...)
+		if state := getProgramSelector(loadret, kprobeEntry); state != nil {
+			maps = append(maps, createSelectorMaps(loadret, state, len(state.SubStrings()), matchBinariesMaxEntries(state))...)
 		}
 
 		// add maps with non-default paths (pins) to the retprobe
-		callHeap := program.MapBuilderSensor("process_call_heap", loadret)
-		maps = append(maps, callHeap)
-
-		if has.fdInstall {
-			fdinstall := program.MapBuilderSensor("fdinstall_map", loadret)
-			fdinstall.SetMaxEntries(fdInstallMapMaxEntries)
-			maps = append(maps, fdinstall)
+		if has.fentry {
+			maps = append(maps, getHeapMaps("fentry_", option.Config.FentryHeapSize, has.fentryHeapSize, loadret)...)
+		} else {
+			callHeap := program.MapBuilderSensor("process_call_heap", loadret)
+			maps = append(maps, callHeap)
 		}
 
 		if config.EnableLargeProgs() {
@@ -1179,6 +1215,10 @@ func createKprobeSensorFromEntry(polInfo *policyInfo, kprobeEntry *genericKprobe
 				socktrack.SetMaxEntries(socktrackMapMaxEntries)
 			}
 			maps = append(maps, socktrack)
+		}
+
+		if len(polInfo.stateIDs) != 0 {
+			maps = append(maps, polInfo.policyStateMap(loadret))
 		}
 	}
 
@@ -1196,7 +1236,7 @@ func createSingleKprobeSensor(polInfo *policyInfo, ids []idtable.EntryID, has ha
 		if err != nil {
 			return nil, nil, err
 		}
-		gk.data = &genericKprobeData{}
+		gk.data = &genericStackTraceData{}
 
 		// setup per kprobe map config
 		has.stackTrace = gk.hasStackTrace
@@ -1214,14 +1254,23 @@ func getMapLoad(load *program.Program, kprobeEntry *genericKprobe, index uint32)
 	if state == nil {
 		return []*program.MapLoad{}
 	}
-	return selectorsMaploads(state, index)
+	return selectorsMaploads(load, state, index, kprobeEntry.tableId.ID)
 }
 
-func loadSingleKprobeSensor(id idtable.EntryID, bpfDir string, load *program.Program, maps []*program.Map, verbose int) error {
+func loadSingleKprobeSensor(id idtable.EntryID, bpfDir string, load *program.Program, maps []*program.Map,
+	verbose int, fentry bool) error {
 	gk, err := genericKprobeTableGet(id)
 	if err != nil {
 		return err
 	}
+
+	rewriteProg := make(map[string]func(prog *ebpf.ProgramSpec) error)
+	if entry := gk.loadArgs.selectors.entry; entry != nil {
+		if celbpf.EnabledInBPF() {
+			rewriteProg["generic_kprobe_filter_arg"] = entry.CelExprFunctions().RewriteProg
+		}
+	}
+	load.RewriteProg = rewriteProg
 
 	load.MapLoad = append(load.MapLoad, getMapLoad(load, gk, 0)...)
 
@@ -1235,10 +1284,14 @@ func loadSingleKprobeSensor(id idtable.EntryID, bpfDir string, load *program.Pro
 	}
 	load.MapLoad = append(load.MapLoad, config)
 
-	if err := program.LoadKprobeProgram(bpfDir, load, maps, verbose); err == nil {
-		logger.GetLogger().Info(fmt.Sprintf("Loaded generic kprobe program: %s -> %s", load.Name, load.Attach))
+	if fentry {
+		if err = program.LoadTracingProgram(bpfDir, load, maps, verbose); err == nil {
+			logger.GetLogger().Info(fmt.Sprintf("Loaded generic fentry program: %s -> %s", load.Name, load.Attach))
+		}
 	} else {
-		return err
+		if err = program.LoadKprobeProgram(bpfDir, load, maps, verbose); err == nil {
+			logger.GetLogger().Info(fmt.Sprintf("Loaded generic kprobe program: %s -> %s", load.Name, load.Attach))
+		}
 	}
 
 	return err
@@ -1254,6 +1307,14 @@ func loadMultiKprobeSensor(ids []idtable.EntryID, bpfDir string, load *program.P
 		if err != nil {
 			return err
 		}
+
+		rewriteProg := make(map[string]func(prog *ebpf.ProgramSpec) error)
+		if entry := gk.loadArgs.selectors.entry; entry != nil {
+			if celbpf.EnabledInBPF() {
+				rewriteProg["generic_kprobe_filter_arg"] = entry.CelExprFunctions().RewriteProg
+			}
+		}
+		load.RewriteProg = rewriteProg
 
 		load.MapLoad = append(load.MapLoad, getMapLoad(load, gk, uint32(index))...)
 
@@ -1287,9 +1348,9 @@ func loadMultiKprobeSensor(ids []idtable.EntryID, bpfDir string, load *program.P
 	return nil
 }
 
-func loadGenericKprobeSensor(bpfDir string, load *program.Program, maps []*program.Map, verbose int) error {
+func loadGenericKprobeSensor(bpfDir string, load *program.Program, maps []*program.Map, verbose int, fentry bool) error {
 	if id, ok := load.LoaderData.(idtable.EntryID); ok {
-		return loadSingleKprobeSensor(id, bpfDir, load, maps, verbose)
+		return loadSingleKprobeSensor(id, bpfDir, load, maps, verbose, fentry)
 	}
 	if ids, ok := load.LoaderData.([]idtable.EntryID); ok {
 		return loadMultiKprobeSensor(ids, bpfDir, load, maps, verbose)
@@ -1300,7 +1361,11 @@ func loadGenericKprobeSensor(bpfDir string, load *program.Program, maps []*progr
 
 func getUrl(url string) {
 	// We fire and forget URLs, and we don't care if they hit or not.
-	http.Get(url)
+	resp, err := http.Get(url)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
 }
 
 func dnsLookup(fqdn string) {
@@ -1315,9 +1380,9 @@ func dnsLookup(fqdn string) {
 	res.LookupIP(context.Background(), "ip4", fqdn)
 }
 
-func handleGenericKprobe(r *bytes.Reader) ([]observer.Event, error) {
+func handleGenericKprobe(r *tetragonapi.BPFReader) ([]observer.Event, error) {
 	m := api.MsgGenericKprobe{}
-	err := binary.Read(r, binary.LittleEndian, &m)
+	err := tetragonapi.ReadBPFStruct(r, &m)
 	if err != nil {
 		logger.GetLogger().Warn("Failed to read process call msg", logfields.Error, err)
 		return nil, errors.New("failed to read process call msg")
@@ -1336,23 +1401,26 @@ func handleGenericKprobe(r *bytes.Reader) ([]observer.Event, error) {
 	return ret, err
 }
 
-func handleMsgGenericKprobe(m *api.MsgGenericKprobe, gk *genericKprobe, r *bytes.Reader) ([]observer.Event, error) {
+func handleMsgGenericKprobe(m *api.MsgGenericKprobe, gk *genericKprobe, r *tetragonapi.BPFReader) ([]observer.Event, error) {
 	var err error
 
 	switch m.ActionId {
 	case selectors.ActionTypeGetUrl, selectors.ActionTypeDnsLookup:
 		actionArgEntry, err := gk.actionArgs.GetEntry(idtable.EntryID{ID: int(m.ActionArgId)})
 		if err != nil {
-			logger.GetLogger().Warn(fmt.Sprintf("Failed to find argument for id:%d", m.ActionArgId), logfields.Error, err)
+			gk.LogAttrs(slog.LevelWarn, "GetURL/TypeDnsLookup: failed to find argument",
+				slog.Any(logfields.Error, err),
+				slog.Any("actionArgId", m.ActionArgId),
+			)
 			return nil, errors.New("failed to find argument for id")
 		}
 		actionArg := actionArgEntry.(*selectors.ActionArgEntry).GetArg()
 		switch m.ActionId {
 		case selectors.ActionTypeGetUrl:
-			logger.Trace(logger.GetLogger(), "Get URL Action", "URL", actionArg)
+			gk.LogAttrs(logger.LevelTrace, "Get URL Action", slog.Any("URL", actionArg))
 			getUrl(actionArg)
 		case selectors.ActionTypeDnsLookup:
-			logger.Trace(logger.GetLogger(), "DNS lookup", "FQDN", actionArg)
+			gk.LogAttrs(logger.LevelTrace, "DNS lookup", slog.Any("FQDN", actionArg))
 			dnsLookup(actionArg)
 		}
 	}
@@ -1370,7 +1438,7 @@ func handleMsgGenericKprobe(m *api.MsgGenericKprobe, gk *genericKprobe, r *bytes
 	var printers []argPrinter
 	if returnEvent {
 		// if this a return event, also read the ktime of the enter event
-		err := binary.Read(r, binary.LittleEndian, &ktimeEnter)
+		ktimeEnter, err = tetragonapi.ReadIntegerLE[uint64](r)
 		if err != nil {
 			return nil, errors.New("failed to read ktimeEnter")
 		}
@@ -1380,38 +1448,19 @@ func handleMsgGenericKprobe(m *api.MsgGenericKprobe, gk *genericKprobe, r *bytes
 		printers = gk.argSigPrinters
 	}
 
-	if m.Common.Flags&(processapi.MSG_COMMON_FLAG_KERNEL_STACKTRACE|processapi.MSG_COMMON_FLAG_USER_STACKTRACE) != 0 {
-		if m.KernelStackID < 0 {
-			logger.GetLogger().Warn(fmt.Sprintf("failed to retrieve kernel stacktrace: id equal to errno %d", m.KernelStackID))
-		}
-		if m.UserStackID < 0 {
-			logger.GetLogger().Debug(fmt.Sprintf("failed to retrieve user stacktrace: id equal to errno %d", m.UserStackID))
-		}
-		if gk.data.stackTraceMap.MapHandle == nil {
-			logger.GetLogger().Warn("failed to load the stacktrace map", logfields.Error, err)
-		}
-		if m.KernelStackID > 0 || m.UserStackID > 0 {
-			// remove the error part
-			if m.KernelStackID > 0 {
-				id := uint32(m.KernelStackID)
-				err = gk.data.stackTraceMap.MapHandle.Lookup(id, &unix.KernelStackTrace)
-				if err != nil {
-					logger.GetLogger().Warn("failed to lookup the stacktrace map", logfields.Error, err)
-				}
-			}
-			if m.UserStackID > 0 {
-				id := uint32(m.UserStackID)
-				err = gk.data.stackTraceMap.MapHandle.Lookup(id, &unix.UserStackTrace)
-				if err != nil {
-					logger.GetLogger().Warn("failed to lookup the stacktrace map", logfields.Error, err)
-				}
-			}
-		}
-	}
+	lookupStackTraces(
+		m,
+		gk.data,
+		stackTraceDestinations{
+			kernel: &unix.KernelStackTrace,
+			user:   &unix.UserStackTrace,
+		},
+		gk.LogAttrs,
+	)
 
 	// Get argument objects for specific printers/types
 	for _, a := range printers {
-		arg := getArg(r, a)
+		arg := getArg(gk, r, a)
 		// nop or unknown type (already logged)
 		if arg == nil {
 			continue
@@ -1428,22 +1477,16 @@ func handleMsgGenericKprobe(m *api.MsgGenericKprobe, gk *genericKprobe, r *bytes
 
 	// there are two events for this probe (entry and return)
 	if gk.loadArgs.retprobe {
-		var (
-			other  *tracing.MsgGenericKprobeUnix
-			merged bool
-		)
-		merged, unix, other = retprobeMergeEvents[*tracing.MsgGenericKprobeUnix](
+		var other *tracing.MsgGenericKprobeUnix
+		_, unix, other = retprobeMergeEvents[*tracing.MsgGenericKprobeUnix](
 			unix,
 			gk.pendingEvents,
 			returnEvent,
 			m.RetProbeId,
 			ktimeEnter,
-			reportKprobeMergeError)
+			reportMergeError[*tracing.MsgGenericKprobeUnix])
 		if unix != nil {
-			kprobemetrics.MergeOkTotalInc()
 			unix.ReturnAction = other.Msg.ActionId
-		} else if !merged {
-			kprobemetrics.MergePushedInc()
 		}
 	}
 	if unix == nil {
@@ -1459,89 +1502,6 @@ func handleMsgGenericKprobe(m *api.MsgGenericKprobe, gk *genericKprobe, r *bytes
 	return []observer.Event{unix}, err
 }
 
-func reportKprobeMergeError(curr pendingEvent[*tracing.MsgGenericKprobeUnix], prev pendingEvent[*tracing.MsgGenericKprobeUnix]) {
-	currFn := "UNKNOWN"
-	if curr.ev != nil {
-		currFn = curr.ev.FuncName
-	}
-	currType := kprobemetrics.MergeErrorTypeEnter
-	if curr.returnEvent {
-		currType = kprobemetrics.MergeErrorTypeExit
-	}
-
-	prevFn := "UNKNOWN"
-	if prev.ev != nil {
-		prevFn = prev.ev.FuncName
-	}
-	prevType := kprobemetrics.MergeErrorTypeEnter
-	if prev.returnEvent {
-		prevType = kprobemetrics.MergeErrorTypeExit
-	}
-
-	kprobemetrics.MergeErrorsInc(currFn, prevFn, currType, prevType)
-	logger.GetLogger().Debug("failed to merge events",
-		"currFn", currFn,
-		"currType", currType.String(),
-		"prevFn", prevFn,
-		"prevType", prevType.String())
-}
-
-type reportMergeErorrFn[T evArgsRetriever] func(curr pendingEvent[T], prev pendingEvent[T])
-
-type evArgsRetriever interface {
-	GetArgs() *[]api.MsgGenericKprobeArg
-	// This constraint allows us to return nil from methods
-	*tracing.MsgGenericKprobeUnix | *tracing.MsgGenericUprobeUnix
-}
-
-// retprobeMerge merges the two events: the one from the entry probe with the one from the return probe
-func retprobeMerge[T evArgsRetriever](prev pendingEvent[T], curr pendingEvent[T],
-	onMergeError reportMergeErorrFn[T]) (T, T) {
-	var retEv, enterEv T
-
-	if prev.returnEvent && !curr.returnEvent {
-		retEv = prev.ev
-		enterEv = curr.ev
-	} else if !prev.returnEvent && curr.returnEvent {
-		retEv = curr.ev
-		enterEv = prev.ev
-	} else {
-		onMergeError(curr, prev)
-		return nil, nil
-	}
-
-	retArgs := retEv.GetArgs()
-	enterArgs := enterEv.GetArgs()
-	for _, retArg := range *retArgs {
-		enterIdx := slices.IndexFunc(*enterArgs, func(arg api.MsgGenericKprobeArg) bool {
-			return arg.GetIndex() == retArg.GetIndex()
-		})
-		if enterIdx != -1 {
-			(*enterArgs)[enterIdx] = retArg
-		} else {
-			// Append it since we did not find the matching index in the enter event arguments
-			*enterArgs = append(*enterArgs, retArg)
-		}
-	}
-	return enterEv, retEv
-}
-
-func retprobeMergeEvents[T evArgsRetriever](unix T, pendingEvents *lru.Cache[pendingEventKey, pendingEvent[T]],
-	returnEvent bool, retprobeId, ktimeEnter uint64, onMergeError reportMergeErorrFn[T]) (bool, T, T) {
-	// if an event exist already, try to merge them. Otherwise, add
-	// the one we have in the map.
-	curr := pendingEvent[T]{ev: unix, returnEvent: returnEvent}
-	key := pendingEventKey{eventId: retprobeId, ktimeEnter: ktimeEnter}
-
-	if prev, exists := pendingEvents.Get(key); exists {
-		pendingEvents.Remove(key)
-		enter, exit := retprobeMerge[T](prev, curr, onMergeError)
-		return true, enter, exit
-	}
-	pendingEvents.Add(key, curr)
-	return false, nil, nil
-}
-
 func (k *observerKprobeSensor) LoadProbe(args sensors.LoadProbeArgs) error {
-	return loadGenericKprobeSensor(args.BPFDir, args.Load, args.Maps, args.Verbose)
+	return loadGenericKprobeSensor(args.BPFDir, args.Load, args.Maps, args.Verbose, false)
 }

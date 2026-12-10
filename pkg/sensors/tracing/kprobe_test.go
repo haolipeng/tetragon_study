@@ -36,6 +36,7 @@ import (
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	ec "github.com/cilium/tetragon/api/v1/tetragon/codegen/eventchecker"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/policyfilter"
 
 	"github.com/cilium/tetragon/pkg/api/tracingapi"
 	"github.com/cilium/tetragon/pkg/arch"
@@ -45,6 +46,7 @@ import (
 	"github.com/cilium/tetragon/pkg/grpc/tracing"
 	"github.com/cilium/tetragon/pkg/jsonchecker"
 	"github.com/cilium/tetragon/pkg/kernels"
+	"github.com/cilium/tetragon/pkg/ksyms"
 	"github.com/cilium/tetragon/pkg/logger"
 	bc "github.com/cilium/tetragon/pkg/matchers/bytesmatcher"
 	lc "github.com/cilium/tetragon/pkg/matchers/listmatcher"
@@ -62,6 +64,7 @@ import (
 	"github.com/cilium/tetragon/pkg/testutils"
 	tuo "github.com/cilium/tetragon/pkg/testutils/observer"
 	"github.com/cilium/tetragon/pkg/testutils/perfring"
+	"github.com/cilium/tetragon/pkg/testutils/policytest"
 	tus "github.com/cilium/tetragon/pkg/testutils/sensors"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
 
@@ -70,6 +73,7 @@ import (
 	"github.com/cilium/tetragon/pkg/sensors/base"
 	_ "github.com/cilium/tetragon/pkg/sensors/exec"
 	testsensor "github.com/cilium/tetragon/pkg/sensors/test"
+	_ "github.com/cilium/tetragon/tests/policytests"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,7 +93,7 @@ var (
 	}
 )
 
-func TestKprobeObjectLoad(t *testing.T) {
+func testKprobeObjectLoad(t *testing.T, fentry bool) {
 	writeReadHook := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -104,7 +108,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 2
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -121,12 +125,9 @@ spec:
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	writeConfigHook := []byte(writeReadHook)
-	err := os.WriteFile(testConfigFile, writeConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
-	_, err = observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	createCrdFileFlag(t, writeReadHook, fentry)
+
+	_, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
 		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
 	}
@@ -134,59 +135,22 @@ spec:
 	initialSensor.Load(bpf.MapPrefixPath())
 }
 
+func TestKprobeObjectLoad(t *testing.T) {
+	testKprobeObjectLoad(t, false)
+}
+
 // NB: This is similar to TestKprobeObjectWriteRead, but it's a bit easier to
 // debug because we can write things on stdout which will not generate events.
 func TestKprobeLseek(t *testing.T) {
-	var doneWG, readyWG sync.WaitGroup
-	defer doneWG.Wait()
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-lseek", nil)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
-	defer cancel()
+func TestKprobeMultiMatchBinaries(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-multi-match-binaries", nil)
+}
 
-	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
-	t.Logf("tester pid=%s\n", pidStr)
-
-	lseekConfigHook_ := `
-apiVersion: cilium.io/v1alpha1
-kind: TracingPolicy
-metadata:
-  name: "sys-write"
-spec:
-  kprobes:
-  - call: "sys_lseek"
-    return: false
-    syscall: true
-    args:
-    - index: 0
-      type: "int"
-    selectors:
-    - matchPIDs:
-      - operator: In
-        followForks: true
-        isNamespacePID: false
-        values:
-        - ` + pidStr
-
-	lseekConfigHook := []byte(lseekConfigHook_)
-	err := os.WriteFile(testConfigFile, lseekConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
-
-	kpChecker := ec.NewProcessKprobeChecker("lseek-checker").
-		WithFunctionName(sm.Suffix("sys_lseek"))
-
-	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
-	readyWG.Wait()
-	fmt.Printf("Calling lseek...\n")
-	unix.Seek(-1, 0, 4444)
-
-	err = jsonchecker.JsonTestCheck(t, ec.NewUnorderedEventChecker(kpChecker))
-	require.NoError(t, err)
+func TestKprobeBTFTypeModuleAFAlgBind(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-btf-type-module-af-alg-bind", nil)
 }
 
 func getTestKprobeObjectWRChecker(t *testing.T) ec.MultiEventChecker {
@@ -208,18 +172,14 @@ func getTestKprobeObjectWRChecker(t *testing.T) ec.MultiEventChecker {
 	return ec.NewUnorderedEventChecker(kpChecker)
 }
 
-func runKprobeObjectWriteRead(t *testing.T, writeReadHook string) {
+func runKprobeObjectWriteRead(t *testing.T, writeReadHook string, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	writeConfigHook := []byte(writeReadHook)
-	err := os.WriteFile(testConfigFile, writeConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, writeReadHook, fentry)
 
 	checker := getTestKprobeObjectWRChecker(t)
 
@@ -236,7 +196,7 @@ func runKprobeObjectWriteRead(t *testing.T, writeReadHook string) {
 	require.NoError(t, err)
 }
 
-func TestKprobeObjectWriteReadHostNs(t *testing.T) {
+func testKprobeObjectWriteReadHostNs(t *testing.T, fentry bool) {
 	// if we run inside a container it will not match the host namespace
 	nsOp := "NotIn"
 	if _, err := os.Stat("/.dockerenv"); errors.Is(err, os.ErrNotExist) {
@@ -259,7 +219,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -284,10 +244,14 @@ spec:
         values:
         - "1"
 `
-	runKprobeObjectWriteRead(t, writeReadHook)
+	runKprobeObjectWriteRead(t, writeReadHook, fentry)
 }
 
-func TestKprobeObjectWriteRead(t *testing.T) {
+func TestKprobeObjectWriteReadHostNs(t *testing.T) {
+	testKprobeObjectWriteReadHostNs(t, false)
+}
+
+func testKprobeObjectWriteRead(t *testing.T, fentry bool) {
 	myPid := observertesthelper.GetMyPid()
 	pidStr := strconv.Itoa(int(myPid))
 	mntns, err := namespace.GetPidNsInode(myPid, "mnt")
@@ -309,7 +273,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -336,10 +300,14 @@ spec:
         values:
         - "1"
 `
-	runKprobeObjectWriteRead(t, writeReadHook)
+	runKprobeObjectWriteRead(t, writeReadHook, fentry)
 }
 
-func TestKprobeObjectWriteCapsNotIn(t *testing.T) {
+func TestKprobeObjectWriteRead(t *testing.T) {
+	testKprobeObjectWriteRead(t, false)
+}
+
+func testKprobeObjectWriteCapsNotIn(t *testing.T, fentry bool) {
 	writeReadHook := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -355,7 +323,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -370,10 +338,14 @@ spec:
         values:
         - "1"
 `
-	runKprobeObjectWriteRead(t, writeReadHook)
+	runKprobeObjectWriteRead(t, writeReadHook, fentry)
 }
 
-func TestKprobeObjectWriteReadNsOnly(t *testing.T) {
+func TestKprobeObjectWriteCapsNotIn(t *testing.T) {
+	testKprobeObjectWriteCapsNotIn(t, false)
+}
+
+func testKprobeObjectWriteReadNsOnly(t *testing.T, fentry bool) {
 	myPid := observertesthelper.GetMyPid()
 	mntns, err := namespace.GetPidNsInode(myPid, "mnt")
 	require.NoError(t, err)
@@ -394,7 +366,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -415,10 +387,14 @@ spec:
         values:
         - "1"
 `
-	runKprobeObjectWriteRead(t, writeReadHook)
+	runKprobeObjectWriteRead(t, writeReadHook, fentry)
 }
 
-func TestKprobeObjectWriteReadPidOnly(t *testing.T) {
+func TestKprobeObjectWriteReadNsOnly(t *testing.T) {
+	testKprobeObjectWriteReadNsOnly(t, false)
+}
+
+func testKprobeObjectWriteReadPidOnly(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	writeReadHook := `
 apiVersion: cilium.io/v1alpha1
@@ -435,7 +411,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -451,7 +427,11 @@ spec:
         values:
         - "1"
 `
-	runKprobeObjectWriteRead(t, writeReadHook)
+	runKprobeObjectWriteRead(t, writeReadHook, fentry)
+}
+
+func TestKprobeObjectWriteReadPidOnly(t *testing.T) {
+	testKprobeObjectWriteReadPidOnly(t, false)
 }
 
 func createTestFile(t *testing.T) (int, int, string) {
@@ -472,18 +452,14 @@ func createTestFile(t *testing.T) (int, int, string) {
 	return fd, fd2, strconv.Itoa(fd2)
 }
 
-func runKprobeObjectRead(t *testing.T, readHook string, checker ec.MultiEventChecker, fd, fd2 int) {
+func runKprobeObjectRead(t *testing.T, readHook string, checker ec.MultiEventChecker, fd, fd2 int, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	readConfigHook := []byte(readHook)
-	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, readHook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -509,7 +485,7 @@ func runKprobeObjectRead(t *testing.T, readHook string, checker ec.MultiEventChe
 	require.NoError(t, err)
 }
 
-func TestKprobeObjectRead(t *testing.T) {
+func testKprobeObjectRead(t *testing.T, fentry bool) {
 	fd, fd2, fdString := createTestFile(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := `
@@ -552,10 +528,113 @@ spec:
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
 
-	runKprobeObjectRead(t, readHook, checker, fd, fd2)
+	runKprobeObjectRead(t, readHook, checker, fd, fd2, fentry)
 }
 
-func TestKprobeObjectReadReturn(t *testing.T) {
+func TestKprobeObjectRead(t *testing.T) {
+	testKprobeObjectRead(t, false)
+}
+
+// TestKprobeObjectReadReturnCopyMaxData checks that maxData does not break
+// the parsing of a returnCopy argument, which is copied on return without it.
+func TestKprobeObjectReadReturnCopyMaxData(t *testing.T) {
+	fd, fd2, fdString := createTestFile(t)
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+	readHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "sys-read"
+spec:
+  kprobes:
+  - call: "sys_read"
+    syscall: true
+    args:
+    - index: 0
+      type: "int"
+    - index: 1
+      type: "char_buf"
+      returnCopy: true
+      maxData: true
+    - index: 2
+      type: "size_t"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "Equal"
+        values:
+        - "` + fdString + `"`
+
+	kpChecker := ec.NewProcessKprobeChecker("").
+		WithFunctionName(sm.Full(arch.AddSyscallPrefixTestHelper(t, "sys_read"))).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithOperator(lc.Ordered).
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithIntArg(int32(fd2)),
+				ec.NewKprobeArgumentChecker().WithBytesArg(bc.Full([]byte("hello world"))),
+				ec.NewKprobeArgumentChecker().WithSizeArg(100),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	runKprobeObjectRead(t, readHook, checker, fd, fd2, false)
+}
+
+func testKprobeObjectReadIdxMismatch(t *testing.T, fentry bool) {
+	fd, fd2, fdString := createTestFile(t)
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+	readHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "sys-read"
+spec:
+  kprobes:
+  - call: "sys_read"
+    syscall: true
+    args:
+    - index: 1
+      type: "char_buf"
+      returnCopy: true
+    - index: 2
+      type: "size_t"
+    - index: 0
+      type: "int"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "Equal"
+        values:
+        - "` + fdString + `"`
+
+	kpChecker := ec.NewProcessKprobeChecker("").
+		WithFunctionName(sm.Full(arch.AddSyscallPrefixTestHelper(t, "sys_read"))).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithOperator(lc.Ordered).
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithBytesArg(bc.Full([]byte("hello world"))),
+				ec.NewKprobeArgumentChecker().WithSizeArg(100),
+				ec.NewKprobeArgumentChecker().WithIntArg(int32(fd2)),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	runKprobeObjectRead(t, readHook, checker, fd, fd2, fentry)
+}
+
+func TestKprobeObjectReadIdxMismatch(t *testing.T) {
+	testKprobeObjectReadIdxMismatch(t, false)
+}
+
+func testKprobeObjectReadReturn(t *testing.T, fentry bool) {
 	fd, fd2, fdString := createTestFile(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := `
@@ -603,13 +682,17 @@ spec:
 		WithReturn(ec.NewKprobeArgumentChecker().WithSizeArg(11))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
 
-	runKprobeObjectRead(t, readHook, checker, fd, fd2)
+	runKprobeObjectRead(t, readHook, checker, fd, fd2, fentry)
+}
+
+func TestKprobeObjectReadReturn(t *testing.T) {
+	testKprobeObjectReadReturn(t, false)
 }
 
 // Differently from other tests using returnCopy,
 // this one skips index 0 element to avoid future regressions
 // like https://github.com/cilium/tetragon/issues/4488.
-func TestKprobeObjectReturnCopy(t *testing.T) {
+func testKprobeObjectReturnCopy(t *testing.T, fentry bool) {
 	fd, fd2, _ := createTestFile(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := `
@@ -645,7 +728,11 @@ spec:
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
 
-	runKprobeObjectRead(t, readHook, checker, fd, fd2)
+	runKprobeObjectRead(t, readHook, checker, fd, fd2, fentry)
+}
+
+func TestKprobeObjectReturnCopy(t *testing.T) {
+	testKprobeObjectReturnCopy(t, false)
 }
 
 // sys_openat trace
@@ -675,8 +762,8 @@ func testKprobeObjectFiltered(t *testing.T,
 	mntPath string,
 	expectFailure bool,
 	mode int,
-	perm uint32) {
-
+	perm uint32,
+	fentry bool) {
 	if useMount == true {
 		if err := syscall.Mount("tmpfs", mntPath, "tmpfs", 0, ""); err != nil {
 			t.Logf("Mount failed: %s\n", err)
@@ -705,11 +792,7 @@ func testKprobeObjectFiltered(t *testing.T,
 	}
 	syscall.Close(fd)
 
-	readConfigHook := []byte(readHook)
-	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, readHook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -777,35 +860,34 @@ func TestKprobeObjectOpen(t *testing.T) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectOpenHook(pidStr, dir, false)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, false)
 }
 
 func TestKprobeObjectOpenWithNull(t *testing.T) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectOpenHook(pidStr, dir, true)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, false)
 }
 
 func TestKprobeObjectOpenMount(t *testing.T) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectOpenHook(pidStr, dir, false)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770, false)
 }
 
 func TestKprobeObjectOpenMountWithNull(t *testing.T) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectOpenHook(pidStr, dir, true)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770, false)
 }
 
 func testKprobeStringMatch(t *testing.T,
 	readHook string,
 	checker ec.MultiEventChecker,
 	dir string) {
-
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -814,11 +896,7 @@ func testKprobeStringMatch(t *testing.T,
 
 	filePath := dir + "/testfile"
 
-	readConfigHook := []byte(readHook)
-	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, readHook)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -1118,21 +1196,29 @@ func testKprobeObjectMultiValueOpenHook(pidStr string, path string) string {
   `
 }
 
-func TestKprobeObjectMultiValueOpen(t *testing.T) {
+func testKprobeObjectMultiValueOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectMultiValueOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectMultiValueOpen(t *testing.T) {
+	testKprobeObjectMultiValueOpen(t, false)
+}
+
+func testKprobeObjectMultiValueOpenMount(t *testing.T, fentry bool) {
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+	dir := t.TempDir()
+	readHook := testKprobeObjectMultiValueOpenHook(pidStr, dir)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
 func TestKprobeObjectMultiValueOpenMount(t *testing.T) {
-	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
-	dir := t.TempDir()
-	readHook := testKprobeObjectMultiValueOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectMultiValueOpenMount(t, false)
 }
 
-func TestKprobeObjectFilterOpen(t *testing.T) {
+func testKprobeObjectFilterOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1164,10 +1250,14 @@ spec:
         values:
         - "` + dir + `/foofile"
 `
-	testKprobeObjectFiltered(t, readHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770, fentry)
 }
 
-func TestKprobeObjectMultiValueFilterOpen(t *testing.T) {
+func TestKprobeObjectFilterOpen(t *testing.T) {
+	testKprobeObjectFilterOpen(t, false)
+}
+
+func testKprobeObjectMultiValueFilterOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1200,7 +1290,11 @@ spec:
         - "` + dir + `/foo"
         - "` + dir + `/bar"
 `
-	testKprobeObjectFiltered(t, readHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectMultiValueFilterOpen(t *testing.T) {
+	testKprobeObjectMultiValueFilterOpen(t, false)
 }
 
 func testKprobeObjectFilterPrefixOpenHook(pidStr string, path string) string {
@@ -1235,14 +1329,18 @@ func testKprobeObjectFilterPrefixOpenHook(pidStr string, path string) string {
   `
 }
 
-func TestKprobeObjectFilterPrefixOpen(t *testing.T) {
+func testKprobeObjectFilterPrefixOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFilterPrefixOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
-func TestKprobeObjectFilterPrefixOpenSuperLong(t *testing.T) {
+func TestKprobeObjectFilterPrefixOpen(t *testing.T) {
+	testKprobeObjectFilterPrefixOpen(t, false)
+}
+
+func testKprobeObjectFilterPrefixOpenSuperLong(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFilterPrefixOpenHook(pidStr, dir)
@@ -1258,14 +1356,22 @@ func TestKprobeObjectFilterPrefixOpenSuperLong(t *testing.T) {
 		t.Logf("Mkdir %s failed: %s\n", longDir, err)
 		t.Skip()
 	}
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, longDir), false, longDir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, longDir), false, longDir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
-func TestKprobeObjectFilterPrefixOpenMount(t *testing.T) {
+func TestKprobeObjectFilterPrefixOpenSuperLong(t *testing.T) {
+	testKprobeObjectFilterPrefixOpenSuperLong(t, false)
+}
+
+func testKprobeObjectFilterPrefixOpenMount(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFilterPrefixOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectFilterPrefixOpenMount(t *testing.T) {
+	testKprobeObjectFilterPrefixOpenMount(t, false)
 }
 
 func testKprobeObjectFilterPrefixExactOpenHook(pidStr string, path string) string {
@@ -1300,18 +1406,26 @@ func testKprobeObjectFilterPrefixExactOpenHook(pidStr string, path string) strin
   `
 }
 
-func TestKprobeObjectFilterPrefixExactOpen(t *testing.T) {
+func testKprobeObjectFilterPrefixExactOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFilterPrefixExactOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectFilterPrefixExactOpen(t *testing.T) {
+	testKprobeObjectFilterPrefixExactOpen(t, false)
+}
+
+func testKprobeObjectFilterPrefixExactOpenMount(t *testing.T, fentry bool) {
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+	dir := t.TempDir()
+	readHook := testKprobeObjectFilterPrefixExactOpenHook(pidStr, dir)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
 func TestKprobeObjectFilterPrefixExactOpenMount(t *testing.T) {
-	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
-	dir := t.TempDir()
-	readHook := testKprobeObjectFilterPrefixExactOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFilterPrefixExactOpenMount(t, false)
 }
 
 func testKprobeObjectFilterPrefixSubdirOpenHook(pidStr string, path string) string {
@@ -1346,21 +1460,29 @@ func testKprobeObjectFilterPrefixSubdirOpenHook(pidStr string, path string) stri
   `
 }
 
-func TestKprobeObjectFilterPrefixSubdirOpen(t *testing.T) {
+func testKprobeObjectFilterPrefixSubdirOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFilterPrefixSubdirOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectFilterPrefixSubdirOpen(t *testing.T) {
+	testKprobeObjectFilterPrefixSubdirOpen(t, false)
+}
+
+func testKprobeObjectFilterPrefixSubdirOpenMount(t *testing.T, fentry bool) {
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+	dir := t.TempDir()
+	readHook := testKprobeObjectFilterPrefixSubdirOpenHook(pidStr, dir)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
 func TestKprobeObjectFilterPrefixSubdirOpenMount(t *testing.T) {
-	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
-	dir := t.TempDir()
-	readHook := testKprobeObjectFilterPrefixSubdirOpenHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFilterPrefixSubdirOpenMount(t, false)
 }
 
-func TestKprobeObjectFilterPrefixMissOpen(t *testing.T) {
+func testKprobeObjectFilterPrefixMissOpen(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1392,7 +1514,11 @@ spec:
         values:
         - "/foo/"
 `
-	testKprobeObjectFiltered(t, readHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectFilterPrefixMissOpen(t *testing.T) {
+	testKprobeObjectFilterPrefixMissOpen(t, false)
 }
 
 // String matches should not require the '\0' null character on the end.
@@ -1405,7 +1531,7 @@ func testKprobeObjectPostfixOpenFileName(withNull bool) string {
 	return `testfile`
 }
 
-func testKprobeObjectPostfixOpen(t *testing.T, withNull bool) {
+func testKprobeObjectPostfixOpen(t *testing.T, withNull, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1437,18 +1563,18 @@ spec:
         values:
         - "` + testKprobeObjectPostfixOpenFileName(withNull) + `"
 `
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, dir), false, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
 func TestKprobeObjectPostfixOpen(t *testing.T) {
-	testKprobeObjectPostfixOpen(t, false)
+	testKprobeObjectPostfixOpen(t, false, false)
 }
 
 func TestKprobeObjectPostfixOpenWithNull(t *testing.T) {
-	testKprobeObjectPostfixOpen(t, true)
+	testKprobeObjectPostfixOpen(t, true, false)
 }
 
-func TestKprobeObjectPostfixOpenSuperLong(t *testing.T) {
+func testKprobeObjectPostfixOpenSuperLong(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1489,7 +1615,11 @@ spec:
 		t.Skip()
 	}
 
-	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, longDir), false, longDir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getOpenatChecker(t, longDir), false, longDir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectPostfixOpenSuperLong(t *testing.T) {
+	testKprobeObjectPostfixOpenSuperLong(t, false)
 }
 
 func testKprobeObjectFilterModeOpenHook(pidStr string, mode int, valueFmt string) string {
@@ -1526,7 +1656,7 @@ func testKprobeObjectFilterModeOpenHook(pidStr string, mode int, valueFmt string
   `
 }
 
-func testKprobeObjectFilterModeOpenMatch(t *testing.T, valueFmt string, modeCreate, modeCheck int) {
+func testKprobeObjectFilterModeOpenMatch(t *testing.T, valueFmt string, modeCreate, modeCheck int, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 
 	checker := func(dir string) *ec.UnorderedEventChecker {
@@ -1545,26 +1675,30 @@ func testKprobeObjectFilterModeOpenMatch(t *testing.T, valueFmt string, modeCrea
 
 	dir := t.TempDir()
 	openHook := testKprobeObjectFilterModeOpenHook(pidStr, modeCheck, valueFmt)
-	testKprobeObjectFiltered(t, openHook, checker(dir), false, dir, false, modeCreate, 0x770)
+	testKprobeObjectFiltered(t, openHook, checker(dir), false, dir, false, modeCreate, 0x770, fentry)
 }
 
 func TestKprobeObjectFilterModeOpenMatchDec(t *testing.T) {
-	testKprobeObjectFilterModeOpenMatch(t, "%d", syscall.O_RDWR|syscall.O_TRUNC|syscall.O_CLOEXEC, syscall.O_TRUNC)
+	testKprobeObjectFilterModeOpenMatch(t, "%d", syscall.O_RDWR|syscall.O_TRUNC|syscall.O_CLOEXEC, syscall.O_TRUNC, false)
 }
 
 func TestKprobeObjectFilterModeOpenMatchHex(t *testing.T) {
-	testKprobeObjectFilterModeOpenMatch(t, "0x%x", syscall.O_RDWR|syscall.O_TRUNC|syscall.O_CLOEXEC, syscall.O_RDWR)
+	testKprobeObjectFilterModeOpenMatch(t, "0x%x", syscall.O_RDWR|syscall.O_TRUNC|syscall.O_CLOEXEC, syscall.O_RDWR, false)
 }
 
 func TestKprobeObjectFilterModeOpenMatchOct(t *testing.T) {
-	testKprobeObjectFilterModeOpenMatch(t, "0%o", syscall.O_RDWR|syscall.O_TRUNC|syscall.O_CLOEXEC, syscall.O_CLOEXEC)
+	testKprobeObjectFilterModeOpenMatch(t, "0%o", syscall.O_RDWR|syscall.O_TRUNC|syscall.O_CLOEXEC, syscall.O_CLOEXEC, false)
 }
 
-func TestKprobeObjectFilterModeOpenFail(t *testing.T) {
+func testKprobeObjectFilterModeOpenFail(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	openHook := testKprobeObjectFilterModeOpenHook(pidStr, syscall.O_TRUNC, "%d")
-	testKprobeObjectFiltered(t, openHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, openHook, getAnyChecker(), false, dir, true, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectFilterModeOpenFail(t *testing.T) {
+	testKprobeObjectFilterModeOpenFail(t, false)
 }
 
 func testKprobeObjectFilterReturnValueGTHook(pidStr, path string) string {
@@ -1652,18 +1786,13 @@ func testKprobeObjectFilteredReturnValue(t *testing.T,
 	checker ec.MultiEventChecker,
 	path string,
 	expectFailure bool) {
-
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	readConfigHook := []byte(hook)
-	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, hook)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -1814,7 +1943,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_iovec"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     selectors:
     - matchPIDs:
       - operator: In
@@ -1827,11 +1956,8 @@ spec:
         values:
         - "1"
 `
-	writeConfigHook := []byte(writeReadHook)
-	err := os.WriteFile(testConfigFile, writeConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+
+	createCrdFile(t, writeReadHook)
 
 	kpChecker := ec.NewProcessKprobeChecker("").
 		WithProcess(ec.NewProcessChecker().
@@ -1858,9 +1984,22 @@ spec:
 	require.NoError(t, err)
 }
 
-func getFilpOpenChecker(dir string) ec.MultiEventChecker {
+// getFilpOpenFunc returns the kernel function name for file open.
+// Recent kernels (6.x+) renamed do_filp_open to do_file_open.
+func getFilpOpenFunc(t *testing.T) string {
+	if _, err := ftrace.ReadAvailFuncs("^do_file_open$"); err == nil {
+		return "do_file_open"
+	}
+	if _, err := ftrace.ReadAvailFuncs("^do_filp_open$"); err == nil {
+		return "do_filp_open"
+	}
+	t.Skip("neither do_file_open nor do_filp_open found")
+	return ""
+}
+
+func getFilpOpenChecker(dir string, funcName string) ec.MultiEventChecker {
 	kpChecker := ec.NewProcessKprobeChecker("").
-		WithFunctionName(sm.Full("do_filp_open")).
+		WithFunctionName(sm.Full(funcName)).
 		WithArgs(ec.NewKprobeArgumentListMatcher().
 			WithOperator(lc.Ordered).
 			WithValues(
@@ -1871,7 +2010,8 @@ func getFilpOpenChecker(dir string) ec.MultiEventChecker {
 	return ec.NewUnorderedEventChecker(kpChecker)
 }
 
-func TestKprobeObjectFilenameOpen(t *testing.T) {
+func testKprobeObjectFilenameOpen(t *testing.T, fentry bool) {
+	funcName := getFilpOpenFunc(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1881,7 +2021,7 @@ metadata:
   name: "sys-read"
 spec:
   kprobes:
-  - call: "do_filp_open"
+  - call: "` + funcName + `"
     return: false
     syscall: false
     args:
@@ -1896,10 +2036,11 @@ spec:
         values:
         - ` + pidStr + `
      `
-	testKprobeObjectFiltered(t, readHook, getFilpOpenChecker(dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getFilpOpenChecker(dir, funcName), false, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
-func TestKprobeObjectReturnFilenameOpen(t *testing.T) {
+func testKprobeObjectReturnFilenameOpen(t *testing.T, fentry bool) {
+	funcName := getFilpOpenFunc(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := `
@@ -1909,7 +2050,7 @@ metadata:
   name: "sys-read"
 spec:
   kprobes:
-  - call: "do_filp_open"
+  - call: "` + funcName + `"
     return: true
     syscall: false
     args:
@@ -1927,7 +2068,11 @@ spec:
         values:
         - ` + pidStr + `
      `
-	testKprobeObjectFiltered(t, readHook, getFilpOpenChecker(dir), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getFilpOpenChecker(dir, funcName), false, dir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectReturnFilenameOpen(t *testing.T) {
+	testKprobeObjectReturnFilenameOpen(t, false)
 }
 
 func testKprobeObjectFileWriteHook(pidStr string) string {
@@ -1952,10 +2097,11 @@ func testKprobeObjectFileWriteHook(pidStr string) string {
           followForks: true
           values:
           - ` + pidStr + `
-        matchActions:
-        - action: FollowFD
-          argFd: 0
-          argName: 1
+        matchArgs:
+        - index: 1
+          operator: "Postfix"
+          values:
+          - "testfile"
     - call: "sys_write"
       syscall: true
       args:
@@ -1963,7 +2109,7 @@ func testKprobeObjectFileWriteHook(pidStr string) string {
         type: "fd"
       - index: 1
         type: "char_buf"
-        sizeArgIndex: 3
+        sizeFromArgIndex: 2
       - index: 2
         type: "size_t"
       selectors:
@@ -1971,6 +2117,11 @@ func testKprobeObjectFileWriteHook(pidStr string) string {
         - operator: In
           values:
           - ` + pidStr + `
+        matchArgs:
+        - index: 0
+          operator: "Postfix"
+          values:
+          - "testfile"
   `
 }
 
@@ -2001,10 +2152,6 @@ func testKprobeObjectFileWriteFilteredHook(pidStr string, dir string) string {
           operator: "Postfix"
           values:
           - "` + dir + `/testfile"
-        matchActions:
-        - action: FollowFD
-          argFd: 0
-          argName: 1
     - call: "sys_write"
       syscall: true
       args:
@@ -2012,7 +2159,7 @@ func testKprobeObjectFileWriteFilteredHook(pidStr string, dir string) string {
         type: "fd"
       - index: 1
         type: "char_buf"
-        sizeArgIndex: 3
+        sizeFromArgIndex: 2
       - index: 2
         type: "size_t"
       selectors:
@@ -2047,35 +2194,51 @@ func getWriteChecker(t *testing.T, path, flags string) ec.MultiEventChecker {
 	return ec.NewUnorderedEventChecker(kpChecker)
 }
 
-func TestKprobeObjectFileWrite(t *testing.T) {
+func testKprobeObjectFileWrite(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFileWriteHook(pidStr)
-	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), false, dir, false, syscall.O_RDWR, 0x770, fentry)
+}
+
+func TestKprobeObjectFileWrite(t *testing.T) {
+	testKprobeObjectFileWrite(t, false)
+}
+
+func testKprobeObjectFileWriteFiltered(t *testing.T, fentry bool) {
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+	dir := t.TempDir()
+	readHook := testKprobeObjectFileWriteFilteredHook(pidStr, dir)
+	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), false, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
 func TestKprobeObjectFileWriteFiltered(t *testing.T) {
-	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
-	dir := t.TempDir()
-	readHook := testKprobeObjectFileWriteFilteredHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), false, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFileWriteFiltered(t, false)
 }
 
-func TestKprobeObjectFileWriteMount(t *testing.T) {
+func testKprobeObjectFileWriteMount(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFileWriteHook(pidStr)
-	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), true, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
-func TestKprobeObjectFileWriteMountFiltered(t *testing.T) {
+func TestKprobeObjectFileWriteMount(t *testing.T) {
+	testKprobeObjectFileWriteMount(t, false)
+}
+
+func testKprobeObjectFileWriteMountFiltered(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	dir := t.TempDir()
 	readHook := testKprobeObjectFileWriteFilteredHook(pidStr, dir)
-	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), true, dir, false, syscall.O_RDWR, 0x770)
+	testKprobeObjectFiltered(t, readHook, getWriteChecker(t, filepath.Join(dir, "testfile"), ""), true, dir, false, syscall.O_RDWR, 0x770, fentry)
 }
 
-func corePathTest(t *testing.T, filePath string, readHook string, writeChecker ec.MultiEventChecker) {
+func TestKprobeObjectFileWriteMountFiltered(t *testing.T) {
+	testKprobeObjectFileWriteMountFiltered(t, false)
+}
+
+func corePathTest(t *testing.T, filePath string, readHook string, writeChecker ec.MultiEventChecker, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -2090,11 +2253,7 @@ func corePathTest(t *testing.T, filePath string, readHook string, writeChecker e
 	}
 	syscall.Close(fd)
 
-	readConfigHook := []byte(readHook)
-	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, readHook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -2117,7 +2276,7 @@ func corePathTest(t *testing.T, filePath string, readHook string, writeChecker e
 	require.NoError(t, err)
 }
 
-func testMultipleMountsFiltered(t *testing.T, readHook string) {
+func testMultipleMountsFilteredRun(t *testing.T, readHook string, fentry bool) {
 	var pathStack []string
 
 	// let's create /tmp2/tmp3/tmp4/tmp5 where each dir is a mount point
@@ -2153,10 +2312,10 @@ func testMultipleMountsFiltered(t *testing.T, readHook string) {
 
 	writeChecker := getWriteChecker(t, "/tmp2/tmp3/tmp4/tmp5/testfile", "")
 
-	corePathTest(t, filePath, readHook, writeChecker)
+	corePathTest(t, filePath, readHook, writeChecker, fentry)
 }
 
-func testMultiplePathComponentsFiltered(t *testing.T, readHook string) {
+func testMultiplePathComponentsFiltered(t *testing.T, readHook string, fentry bool) {
 	path := "/tmp"
 
 	// let's create /tmp/0/.. 32*8 where each dir is a directory
@@ -2180,10 +2339,10 @@ func testMultiplePathComponentsFiltered(t *testing.T, readHook string) {
 	if config.EnableLargeProgs() {
 		writeChecker = getWriteChecker(t, filePath, "")
 	}
-	corePathTest(t, filePath, readHook, writeChecker)
+	corePathTest(t, filePath, readHook, writeChecker, fentry)
 }
 
-func testMultipleMountPathFiltered(t *testing.T, readHook string) {
+func testMultipleMountPathFilteredRun(t *testing.T, readHook string, fentry bool) {
 	var pathStack []string
 	var dirStack []string
 	path := "/"
@@ -2240,37 +2399,53 @@ func testMultipleMountPathFiltered(t *testing.T, readHook string) {
 
 	filePath := path + "/testfile"
 	writeChecker := getWriteChecker(t, "/tmp2/tmp3/tmp4/tmp5/0/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/testfile", "")
-	corePathTest(t, filePath, readHook, writeChecker)
+	corePathTest(t, filePath, readHook, writeChecker, fentry)
 }
 
-func TestMultipleMountsFiltered(t *testing.T) {
+func testMultipleMountsFiltered(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := testKprobeObjectFileWriteFilteredHook(pidStr, "/tmp2/tmp3/tmp4/tmp5")
-	testMultipleMountsFiltered(t, readHook)
+	testMultipleMountsFilteredRun(t, readHook, fentry)
 }
 
-func TestMultiplePathComponents(t *testing.T) {
+func TestKprobeMultipleMountsFiltered(t *testing.T) {
+	testMultipleMountsFiltered(t, false)
+}
+
+func testMultiplePathComponents(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := testKprobeObjectFileWriteHook(pidStr)
-	testMultiplePathComponentsFiltered(t, readHook)
+	testMultiplePathComponentsFiltered(t, readHook, fentry)
 }
 
-func TestMultipleMountPath(t *testing.T) {
+func TestKprobeMultiplePathComponents(t *testing.T) {
+	testMultiplePathComponents(t, false)
+}
+
+func testMultipleMountPath(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := testKprobeObjectFileWriteHook(pidStr)
-	testMultipleMountPathFiltered(t, readHook)
+	testMultipleMountPathFilteredRun(t, readHook, fentry)
 }
 
-func TestMultipleMountPathFiltered(t *testing.T) {
+func TestKprobeMultipleMountPath(t *testing.T) {
+	testMultipleMountPath(t, false)
+}
+
+func testMultipleMountPathFiltered(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := testKprobeObjectFileWriteFilteredHook(pidStr, "/7/8/9/10/11/12/13/14/15/16")
 	if config.EnableLargeProgs() {
 		readHook = testKprobeObjectFileWriteFilteredHook(pidStr, "/tmp2/tmp3/tmp4/tmp5/0/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16")
 	}
-	testMultipleMountPathFiltered(t, readHook)
+	testMultipleMountPathFilteredRun(t, readHook, fentry)
 }
 
-func TestKprobeArgValues(t *testing.T) {
+func TestKprobeMultipleMountPathFiltered(t *testing.T) {
+	testMultipleMountPathFiltered(t, false)
+}
+
+func testKprobeArgValues(t *testing.T, fentry bool) {
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 	readHook := `
 apiVersion: cilium.io/v1alpha1
@@ -2325,11 +2500,7 @@ spec:
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	readConfigHook := []byte(readHook)
-	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, readHook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -2364,6 +2535,10 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestKprobeArgValues(t *testing.T) {
+	testKprobeArgValues(t, false)
+}
+
 // override
 
 func runKprobeOverride(t *testing.T, hook string, checker ec.MultiEventChecker,
@@ -2378,11 +2553,7 @@ func runKprobeOverride(t *testing.T, hook string, checker ec.MultiEventChecker,
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	configHook := []byte(hook)
-	err := os.WriteFile(testConfigFile, configHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, hook)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -2606,11 +2777,7 @@ func runKprobeOverrideSignal(t *testing.T, hook string, checker ec.MultiEventChe
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	configHook := []byte(hook)
-	err := os.WriteFile(testConfigFile, configHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, hook)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -2853,11 +3020,7 @@ func runKprobeOverrideMulti(t *testing.T, hook string, checker ec.MultiEventChec
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	configHook := []byte(hook)
-	err := os.WriteFile(testConfigFile, configHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, hook)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3101,18 +3264,14 @@ spec:
 }
 
 func runKprobeCharIovec(t *testing.T, configHook string,
-	checker *ec.UnorderedEventChecker, fdw, fdr int, buffer []byte) {
+	checker *ec.UnorderedEventChecker, fdw, fdr int, buffer []byte, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	testConfigHook := []byte(configHook)
-	err := os.WriteFile(testConfigFile, testConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, configHook, fentry)
 
 	b := base.GetInitialSensorTest(t)
 	obs, err := observertesthelper.GetDefaultObserverWithWatchers(t, ctx, b, observertesthelper.WithConfig(testConfigFile), observertesthelper.WithLib(tus.Conf().TetragonLib), observertesthelper.WithMyPid())
@@ -3150,7 +3309,7 @@ func runKprobeCharIovec(t *testing.T, configHook string,
 	require.NoError(t, err)
 }
 
-func TestKprobe_char_iovec(t *testing.T) {
+func testKprobe_char_iovec(t *testing.T, fentry bool) {
 	fdw, fdr, _ := createTestFile(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 
@@ -3168,7 +3327,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_iovec"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "int"
     selectors:
@@ -3201,10 +3360,14 @@ spec:
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
 
-	runKprobeCharIovec(t, configHook, checker, fdw, fdr, buffer)
+	runKprobeCharIovec(t, configHook, checker, fdw, fdr, buffer, fentry)
 }
 
-func TestKprobe_char_iovec_overflow(t *testing.T) {
+func TestKprobe_char_iovec(t *testing.T) {
+	testKprobe_char_iovec(t, false)
+}
+
+func testKprobe_char_iovec_overflow(t *testing.T, fentry bool) {
 	fdw, fdr, _ := createTestFile(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 
@@ -3222,7 +3385,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_iovec"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "int"
     selectors:
@@ -3255,10 +3418,14 @@ spec:
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
 
-	runKprobeCharIovec(t, configHook, checker, fdw, fdr, buffer)
+	runKprobeCharIovec(t, configHook, checker, fdw, fdr, buffer, fentry)
 }
 
-func TestKprobe_char_iovec_returnCopy(t *testing.T) {
+func TestKprobe_char_iovec_overflow(t *testing.T) {
+	testKprobe_char_iovec_overflow(t, false)
+}
+
+func testKprobe_char_iovec_returnCopy(t *testing.T, fentry bool) {
 	fdw, fdr, _ := createTestFile(t)
 	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
 
@@ -3277,7 +3444,7 @@ spec:
     - index: 1
       type: "char_iovec"
       returnCopy: true
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -3310,7 +3477,11 @@ spec:
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
 
-	runKprobeCharIovec(t, configHook, checker, fdw, fdr, buffer)
+	runKprobeCharIovec(t, configHook, checker, fdw, fdr, buffer, fentry)
+}
+
+func TestKprobe_char_iovec_returnCopy(t *testing.T) {
+	testKprobe_char_iovec_returnCopy(t, false)
 }
 
 func getMatchArgsFileCrd(opStr string, vals []string) string {
@@ -3335,7 +3506,7 @@ spec:
         operator: "` + opStr + `"
         values: `)
 	for i := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", vals[i]))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", vals[i])
 	}
 	return configHook.String()
 }
@@ -3362,13 +3533,10 @@ spec:
         operator: "` + opStr + `"
         values: `)
 	for i := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", vals[i]))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", vals[i])
 	}
 	configHook.WriteString("\n")
-	configHook.WriteString(`      matchActions:
-      - action: FollowFD
-        argFd: 0
-        argName: 1
+	configHook.WriteString(`
   - call: "sys_close"
     syscall: true
     args:
@@ -3380,13 +3548,10 @@ spec:
         operator: "` + opStr + `"
         values: `)
 	for i := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", vals[i]))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", vals[i])
 	}
 	configHook.WriteString("\n")
-	configHook.WriteString(`      matchActions:
-      - action: UnfollowFD
-        argFd: 0
-        argName: 0
+	configHook.WriteString(`
   - call: "sys_read"
     syscall: true
     args:
@@ -3403,7 +3568,7 @@ spec:
         operator: "` + opStr + `"
         values: `)
 	for i := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", vals[i]))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", vals[i])
 	}
 	return configHook.String()
 }
@@ -3466,12 +3631,19 @@ func createReadChecker(t *testing.T, filename string) *ec.ProcessKprobeChecker {
 	return kpChecker
 }
 
-func createCrdFile(t *testing.T, readHook string) {
+func createCrdFileFlag(t *testing.T, readHook string, fentry bool) {
+	if fentry {
+		readHook = strings.ReplaceAll(readHook, "kprobes:", "fentries:")
+	}
 	readConfigHook := []byte(readHook)
 	err := os.WriteFile(testConfigFile, readConfigHook, 0644)
 	if err != nil {
 		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
 	}
+}
+
+func createCrdFile(t *testing.T, readHook string) {
+	createCrdFileFlag(t, readHook, false)
 }
 
 func getNumValues() int {
@@ -3481,7 +3653,7 @@ func getNumValues() int {
 	return 2
 }
 
-func TestKprobeMatchArgsFileEqual(t *testing.T) {
+func testKprobeMatchArgsFileEqual(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -3497,7 +3669,51 @@ func TestKprobeMatchArgsFileEqual(t *testing.T) {
 		argVals[3] = "/etc/shadow"
 	}
 
-	createCrdFile(t, getMatchArgsFileCrd("Equal", argVals[:]))
+	createCrdFileFlag(t, getMatchArgsFileCrd("Equal", argVals[:]), fentry)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	if err != nil {
+		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
+	}
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	fds := make([]int, numValues)
+	for i := range numValues {
+		fds[i] = openFile(t, allFiles[i])
+	}
+
+	kpCheckers := make([]ec.EventChecker, numValues)
+	for i, fd := range fds {
+		kpCheckers[i] = createFdInstallChecker(fd, allFiles[i])
+	}
+
+	checker := ec.NewUnorderedEventChecker(kpCheckers...)
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeMatchArgsFileEqual(t *testing.T) {
+	testKprobeMatchArgsFileEqual(t, false)
+}
+
+func testKprobeMatchArgsFilePostfix(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	numValues := getNumValues()
+	argVals := make([]string, numValues)
+	argVals[0] = "passwd"
+	argVals[1] = "group"
+	if config.EnableLargeProgs() {
+		argVals[2] = "hostname"
+		argVals[3] = "shadow"
+	}
+
+	createCrdFileFlag(t, getMatchArgsFileCrd("Postfix", argVals[:]), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3522,6 +3738,10 @@ func TestKprobeMatchArgsFileEqual(t *testing.T) {
 }
 
 func TestKprobeMatchArgsFilePostfix(t *testing.T) {
+	testKprobeMatchArgsFilePostfix(t, false)
+}
+
+func testKprobeMatchArgsFilePrefix(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -3530,14 +3750,14 @@ func TestKprobeMatchArgsFilePostfix(t *testing.T) {
 
 	numValues := getNumValues()
 	argVals := make([]string, numValues)
-	argVals[0] = "passwd"
-	argVals[1] = "group"
+	argVals[0] = "/etc/p"
+	argVals[1] = "/etc/g"
 	if config.EnableLargeProgs() {
-		argVals[2] = "hostname"
-		argVals[3] = "shadow"
+		argVals[2] = "/etc/h"
+		argVals[3] = "/etc/s"
 	}
 
-	createCrdFile(t, getMatchArgsFileCrd("Postfix", argVals[:]))
+	createCrdFileFlag(t, getMatchArgsFileCrd("Prefix", argVals[:]), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3562,46 +3782,10 @@ func TestKprobeMatchArgsFilePostfix(t *testing.T) {
 }
 
 func TestKprobeMatchArgsFilePrefix(t *testing.T) {
-	var doneWG, readyWG sync.WaitGroup
-	defer doneWG.Wait()
-
-	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
-	defer cancel()
-
-	numValues := getNumValues()
-	argVals := make([]string, numValues)
-	argVals[0] = "/etc/p"
-	argVals[1] = "/etc/g"
-	if config.EnableLargeProgs() {
-		argVals[2] = "/etc/h"
-		argVals[3] = "/etc/s"
-	}
-
-	createCrdFile(t, getMatchArgsFileCrd("Prefix", argVals[:]))
-
-	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
-	readyWG.Wait()
-
-	fds := make([]int, numValues)
-	for i := range numValues {
-		fds[i] = openFile(t, allFiles[i])
-	}
-
-	kpCheckers := make([]ec.EventChecker, numValues)
-	for i, fd := range fds {
-		kpCheckers[i] = createFdInstallChecker(fd, allFiles[i])
-	}
-
-	checker := ec.NewUnorderedEventChecker(kpCheckers...)
-	err = jsonchecker.JsonTestCheck(t, checker)
-	require.NoError(t, err)
+	testKprobeMatchArgsFilePrefix(t, false)
 }
 
-func TestKprobeMatchArgsFdEqual(t *testing.T) {
+func testKprobeMatchArgsFdEqual(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -3617,7 +3801,47 @@ func TestKprobeMatchArgsFdEqual(t *testing.T) {
 		argVals[3] = "/etc/shadow"
 	}
 
-	createCrdFile(t, getMatchArgsFdCrd("Equal", argVals[:]))
+	createCrdFileFlag(t, getMatchArgsFdCrd("Equal", argVals[:]), fentry)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	if err != nil {
+		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
+	}
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	kpCheckers := make([]ec.EventChecker, numValues)
+	for i := range numValues {
+		readFile(t, allFiles[i])
+		kpCheckers[i] = createReadChecker(t, allFiles[i])
+	}
+
+	checker := ec.NewUnorderedEventChecker(kpCheckers...)
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeMatchArgsFdEqual(t *testing.T) {
+	testKprobeMatchArgsFdEqual(t, false)
+}
+
+func testKprobeMatchArgsFdPostfix(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	numValues := getNumValues()
+	argVals := make([]string, numValues)
+	argVals[0] = "passwd"
+	argVals[1] = "group"
+	if config.EnableLargeProgs() {
+		argVals[2] = "hostname"
+		argVals[3] = "shadow"
+	}
+
+	createCrdFileFlag(t, getMatchArgsFdCrd("Postfix", argVals[:]), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3638,42 +3862,10 @@ func TestKprobeMatchArgsFdEqual(t *testing.T) {
 }
 
 func TestKprobeMatchArgsFdPostfix(t *testing.T) {
-	var doneWG, readyWG sync.WaitGroup
-	defer doneWG.Wait()
-
-	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
-	defer cancel()
-
-	numValues := getNumValues()
-	argVals := make([]string, numValues)
-	argVals[0] = "passwd"
-	argVals[1] = "group"
-	if config.EnableLargeProgs() {
-		argVals[2] = "hostname"
-		argVals[3] = "shadow"
-	}
-
-	createCrdFile(t, getMatchArgsFdCrd("Postfix", argVals[:]))
-
-	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
-	readyWG.Wait()
-
-	kpCheckers := make([]ec.EventChecker, numValues)
-	for i := range numValues {
-		readFile(t, allFiles[i])
-		kpCheckers[i] = createReadChecker(t, allFiles[i])
-	}
-
-	checker := ec.NewUnorderedEventChecker(kpCheckers...)
-	err = jsonchecker.JsonTestCheck(t, checker)
-	require.NoError(t, err)
+	testKprobeMatchArgsFdPostfix(t, false)
 }
 
-func TestKprobeMatchArgsFdPrefix(t *testing.T) {
+func testKprobeMatchArgsFdPrefix(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -3689,7 +3881,7 @@ func TestKprobeMatchArgsFdPrefix(t *testing.T) {
 		argVals[3] = "/etc/s"
 	}
 
-	createCrdFile(t, getMatchArgsFdCrd("Prefix", argVals[:]))
+	createCrdFileFlag(t, getMatchArgsFdCrd("Prefix", argVals[:]), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3716,6 +3908,10 @@ func TestKprobeMatchArgsFdPrefix(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestKprobeMatchArgsFdPrefix(t *testing.T) {
+	testKprobeMatchArgsFdPrefix(t, false)
+}
+
 func getMatchArgsFileFIMCrd(vals []string) string {
 	var configHook strings.Builder
 	configHook.WriteString(`apiVersion: cilium.io/v1alpha1
@@ -3738,19 +3934,19 @@ spec:
         operator: "Prefix"
         values: `)
 	for _, f := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", f))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", f)
 	}
 	return configHook.String()
 }
 
-func TestKprobeMatchArgsFileMonitoringPrefix(t *testing.T) {
+func testKprobeMatchArgsFileMonitoringPrefix(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	createCrdFile(t, getMatchArgsFileFIMCrd([]string{"/etc/"}))
+	createCrdFileFlag(t, getMatchArgsFileFIMCrd([]string{"/etc/"}), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3777,7 +3973,11 @@ func TestKprobeMatchArgsFileMonitoringPrefix(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestKprobeMatchArgsNonPrefix(t *testing.T) {
+func TestKprobeMatchArgsFileMonitoringPrefix(t *testing.T) {
+	testKprobeMatchArgsFileMonitoringPrefix(t, false)
+}
+
+func testKprobeMatchArgsNonPrefix(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip()
 	}
@@ -3814,7 +4014,7 @@ spec:
         - "/etc/passwd"
         - "/etc/group"`
 
-	createCrdFile(t, configHook)
+	createCrdFileFlag(t, configHook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3864,6 +4064,10 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestKprobeMatchArgsNonPrefix(t *testing.T) {
+	testKprobeMatchArgsNonPrefix(t, false)
+}
+
 func getMatchParentBinariesCrd(opStr string, vals []string) string {
 	var configHook strings.Builder
 	configHook.WriteString(`apiVersion: cilium.io/v1alpha1
@@ -3885,7 +4089,7 @@ spec:
       - operator: "` + opStr + `"
         values: `)
 	for i := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", vals[i]))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", vals[i])
 	}
 	return configHook.String()
 }
@@ -3898,14 +4102,14 @@ func createParentsChecker(parent, binary string) *ec.ProcessKprobeChecker {
 	return kpChecker
 }
 
-func matchParentBinariesTest(t *testing.T, operator string, values []string, kpChecker *ec.ProcessKprobeChecker, newProcess bool) {
+func matchParentBinariesTest(t *testing.T, operator string, values []string, kpChecker *ec.ProcessKprobeChecker, newProcess, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	createCrdFile(t, getMatchParentBinariesCrd(operator, values))
+	createCrdFileFlag(t, getMatchParentBinariesCrd(operator, values), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -3939,7 +4143,7 @@ func matchParentBinariesTest(t *testing.T, operator string, values []string, kpC
 
 const skipMatchParentBinaries = "kernels without large progs do not support matchParentBinaries selector"
 
-func TestKprobeMatchParentBinaries(t *testing.T) {
+func testKprobeMatchParentBinaries(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip(skipMatchParentBinaries)
 	}
@@ -4040,9 +4244,13 @@ func TestKprobeMatchParentBinaries(t *testing.T) {
 	option.Config.ParentsMapEnabled = true
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			matchParentBinariesTest(t, test.operator, test.values, createParentsChecker(test.expectedParent, test.binary), test.parentCreatesNewProcess)
+			matchParentBinariesTest(t, test.operator, test.values, createParentsChecker(test.expectedParent, test.binary), test.parentCreatesNewProcess, fentry)
 		})
 	}
+}
+
+func TestKprobeMatchParentBinaries(t *testing.T) {
+	testKprobeMatchParentBinaries(t, false)
 }
 
 func getMatchBinariesCrd(opStr string, vals []string) string {
@@ -4066,7 +4274,7 @@ spec:
       - operator: "` + opStr + `"
         values: `)
 	for i := range vals {
-		configHook.WriteString(fmt.Sprintf("\n        - \"%s\"", vals[i]))
+		fmt.Fprintf(&configHook, "\n        - \"%s\"", vals[i])
 	}
 	return configHook.String()
 }
@@ -4083,14 +4291,14 @@ func createBinariesChecker(binary, filename string) *ec.ProcessKprobeChecker {
 	return kpChecker
 }
 
-func matchBinariesTest(t *testing.T, operator string, values []string, kpChecker *ec.ProcessKprobeChecker) {
+func matchBinariesTest(t *testing.T, operator string, values []string, kpChecker *ec.ProcessKprobeChecker, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	createCrdFile(t, getMatchBinariesCrd(operator, values))
+	createCrdFileFlag(t, getMatchBinariesCrd(operator, values), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -4114,48 +4322,51 @@ func matchBinariesTest(t *testing.T, operator string, values []string, kpChecker
 
 const skipMatchBinaries = "kernels without large progs do not support matchBinaries Prefix/NotPrefix/Postfix/NotPostfix"
 
-func TestKprobeMatchBinaries(t *testing.T) {
+func testKprobeMatchBinaries(t *testing.T, fentry bool) {
 	t.Run("In", func(t *testing.T) {
-		matchBinariesTest(t, "In", []string{"/usr/bin/tail"}, createBinariesChecker("/usr/bin/tail", "/etc/passwd"))
+		matchBinariesTest(t, "In", []string{"/usr/bin/tail"}, createBinariesChecker("/usr/bin/tail", "/etc/passwd"), fentry)
 	})
 	t.Run("NotIn", func(t *testing.T) {
-		matchBinariesTest(t, "NotIn", []string{"/usr/bin/tail"}, createBinariesChecker("/usr/bin/head", "/etc/passwd"))
+		matchBinariesTest(t, "NotIn", []string{"/usr/bin/tail"}, createBinariesChecker("/usr/bin/head", "/etc/passwd"), fentry)
 	})
 	t.Run("Prefix", func(t *testing.T) {
 		if !config.EnableLargeProgs() {
 			t.Skip(skipMatchBinaries)
 		}
-		matchBinariesTest(t, "Prefix", []string{"/usr/bin/t"}, createBinariesChecker("/usr/bin/tail", "/etc/passwd"))
+		matchBinariesTest(t, "Prefix", []string{"/usr/bin/t"}, createBinariesChecker("/usr/bin/tail", "/etc/passwd"), fentry)
 	})
 	t.Run("NotPrefix", func(t *testing.T) {
 		if !config.EnableLargeProgs() {
 			t.Skip(skipMatchBinaries)
 		}
-		matchBinariesTest(t, "NotPrefix", []string{"/usr/bin/t"}, createBinariesChecker("/usr/bin/head", "/etc/passwd"))
+		matchBinariesTest(t, "NotPrefix", []string{"/usr/bin/t"}, createBinariesChecker("/usr/bin/head", "/etc/passwd"), fentry)
 	})
 	t.Run("Postfix", func(t *testing.T) {
 		if !config.EnableLargeProgs() {
 			t.Skip(skipMatchBinaries)
 		}
-		matchBinariesTest(t, "Postfix", []string{"bin/tail"}, createBinariesChecker("/usr/bin/tail", "/etc/passwd"))
+		matchBinariesTest(t, "Postfix", []string{"bin/tail"}, createBinariesChecker("/usr/bin/tail", "/etc/passwd"), fentry)
 	})
 	t.Run("NotPostfix", func(t *testing.T) {
 		if !config.EnableLargeProgs() {
 			t.Skip(skipMatchBinaries)
 		}
-		matchBinariesTest(t, "NotPostfix", []string{"bin/tail"}, createBinariesChecker("/usr/bin/head", "/etc/passwd"))
+		matchBinariesTest(t, "NotPostfix", []string{"bin/tail"}, createBinariesChecker("/usr/bin/head", "/etc/passwd"), fentry)
 	})
 }
 
-func matchBinariesLargePathTest(t *testing.T, operator string, values []string, binary string) {
+func TestKprobeMatchBinaries(t *testing.T) {
+	testKprobeMatchBinaries(t, false)
+}
 
+func matchBinariesLargePathTest(t *testing.T, operator string, values []string, binary string, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	createCrdFile(t, getMatchBinariesCrd(operator, values))
+	createCrdFileFlag(t, getMatchBinariesCrd(operator, values), fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -4175,7 +4386,7 @@ func matchBinariesLargePathTest(t *testing.T, operator string, values []string, 
 	require.NoError(t, err)
 
 }
-func TestKprobeMatchBinariesLargePath(t *testing.T) {
+func testKprobeMatchBinariesLargePath(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip()
 	}
@@ -4199,16 +4410,20 @@ func TestKprobeMatchBinariesLargePath(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("Prefix", func(t *testing.T) {
-		matchBinariesLargePathTest(t, "Prefix", []string{tmpDir}, targetBinLargePath)
+		matchBinariesLargePathTest(t, "Prefix", []string{tmpDir}, targetBinLargePath, fentry)
 	})
 	t.Run("Postfix", func(t *testing.T) {
-		matchBinariesLargePathTest(t, "Postfix", []string{"/true"}, targetBinLargePath)
+		matchBinariesLargePathTest(t, "Postfix", []string{"/true"}, targetBinLargePath, fentry)
 	})
+}
+
+func TestKprobeMatchBinariesLargePath(t *testing.T) {
+	testKprobeMatchBinariesLargePath(t, false)
 }
 
 // matchBinariesPerfringTest checks that the matchBinaries do correctly
 // filter the events i.e. it checks that no other events appear.
-func matchBinariesPerfringTest(t *testing.T, operator string, values []string) {
+func matchBinariesPerfringTest(t *testing.T, operator string, values []string, fentry bool) {
 	testutils.CaptureLog(t, logger.GetLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
@@ -4245,10 +4460,15 @@ func matchBinariesPerfringTest(t *testing.T, operator string, values []string) {
 		},
 	}
 
+	if fentry {
+		matchBinariesTracingPolicy.Spec.Fentries = matchBinariesTracingPolicy.Spec.KProbes
+		matchBinariesTracingPolicy.Spec.KProbes = []v1alpha1.KProbeSpec{}
+	}
+
 	err := sm.Manager.AddTracingPolicy(ctx, &matchBinariesTracingPolicy)
 	if assert.NoError(t, err) {
 		t.Cleanup(func() {
-			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries", "")
+			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries", "", matchBinariesTracingPolicy.TpDomain())
 		})
 	}
 
@@ -4289,27 +4509,34 @@ func matchBinariesPerfringTest(t *testing.T, operator string, values []string) {
 	}
 }
 
-func TestKprobeMatchBinariesPerfring(t *testing.T) {
+func testKprobeMatchBinariesPerfring(t *testing.T, fentry bool) {
 	t.Run("In", func(t *testing.T) {
-		matchBinariesPerfringTest(t, "In", []string{"/usr/bin/tail"})
+		matchBinariesPerfringTest(t, "In", []string{"/usr/bin/tail"}, fentry)
+	})
+	t.Run("NotIn", func(t *testing.T) {
+		matchBinariesNotInPerfringTest(t, []string{"/usr/bin/tail"})
 	})
 	t.Run("Prefix", func(t *testing.T) {
 		if !config.EnableLargeProgs() {
 			t.Skip(skipMatchBinaries)
 		}
-		matchBinariesPerfringTest(t, "Prefix", []string{"/usr/bin/t"})
+		matchBinariesPerfringTest(t, "Prefix", []string{"/usr/bin/t"}, fentry)
 	})
 	t.Run("Postfix", func(t *testing.T) {
 		if !config.EnableLargeProgs() {
 			t.Skip(skipMatchBinaries)
 		}
-		matchBinariesPerfringTest(t, "Postfix", []string{"tail"})
+		matchBinariesPerfringTest(t, "Postfix", []string{"tail"}, fentry)
 	})
+}
+
+func TestKprobeMatchBinariesPerfring(t *testing.T) {
+	testKprobeMatchBinariesPerfring(t, false)
 }
 
 // TestKprobeMatchBinariesEarlyExec checks that the matchBinaries can filter
 // events triggered by process started before Tetragon.
-func TestKprobeMatchBinariesEarlyExec(t *testing.T) {
+func testKprobeMatchBinariesEarlyExec(t *testing.T, fentry bool) {
 	testutils.CaptureLog(t, logger.GetLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
@@ -4360,10 +4587,15 @@ func TestKprobeMatchBinariesEarlyExec(t *testing.T) {
 		},
 	}
 
+	if fentry {
+		matchBinariesTracingPolicy.Spec.Fentries = matchBinariesTracingPolicy.Spec.KProbes
+		matchBinariesTracingPolicy.Spec.KProbes = []v1alpha1.KProbeSpec{}
+	}
+
 	err = sm.Manager.AddTracingPolicy(ctx, &matchBinariesTracingPolicy)
 	if assert.NoError(t, err) {
 		t.Cleanup(func() {
-			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries", "")
+			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries", "", matchBinariesTracingPolicy.TpDomain())
 		})
 	}
 
@@ -4382,10 +4614,252 @@ func TestKprobeMatchBinariesEarlyExec(t *testing.T) {
 	t.Error("events triggered by process executed before Tetragon should not be ignored because of matchBinaries")
 }
 
-// TestKprobeMatchBinariesPrefixMatchArgs makes sure that the prefix of
+// matchBinariesNotInPerfringTest checks that the matchBinaries NotIn operator
+// correctly filters events. For NotIn, events from binaries in the values list
+// should be filtered out, while events from other binaries should be allowed.
+func matchBinariesNotInPerfringTest(t *testing.T, values []string) {
+	testutils.CaptureLog(t, logger.GetLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	if err := observer.InitDataCache(1024); err != nil {
+		t.Fatalf("observertesthelper.InitDataCache: %s", err)
+	}
+
+	option.Config.HubbleLib = tus.Conf().TetragonLib
+	tus.LoadInitialSensor(t)
+	tus.LoadSensor(t, testsensor.GetTestSensor())
+	sm := tuo.GetTestSensorManager(t)
+
+	matchBinariesTracingPolicy := tracingpolicy.GenericTracingPolicy{
+		Metadata: v1.ObjectMeta{
+			Name: "match-binaries-notin",
+		},
+		Spec: v1alpha1.TracingPolicySpec{
+			KProbes: []v1alpha1.KProbeSpec{
+				{
+					Call: "fd_install",
+					Selectors: []v1alpha1.KProbeSelector{
+						{
+							MatchBinaries: []v1alpha1.BinarySelector{
+								{
+									Operator: "NotIn",
+									Values:   values,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	err := sm.Manager.AddTracingPolicy(ctx, &matchBinariesTracingPolicy)
+	if assert.NoError(t, err) {
+		t.Cleanup(func() {
+			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries-notin", "", matchBinariesTracingPolicy.TpDomain())
+		})
+	}
+
+	// Use tail -f so the process stays alive through event validation
+	// and its PID can't be recycled by an unrelated process (which could
+	// produce a spurious fd_install event attributed to tailPID).
+	var tailCmd *exec.Cmd
+	var tailPID, headPID int
+	t.Cleanup(func() {
+		if tailCmd != nil && tailCmd.Process != nil {
+			tailCmd.Process.Kill()
+			tailCmd.Wait()
+		}
+	})
+
+	ops := func() {
+		tailCmd = exec.Command("/usr/bin/tail", "-f", "/dev/null")
+		err := tailCmd.Start()
+		require.NoError(t, err)
+		tailPID = tailCmd.Process.Pid
+
+		headCmd := exec.Command("/usr/bin/head", "/etc/passwd")
+		err = headCmd.Start()
+		require.NoError(t, err)
+		headPID = headCmd.Process.Pid
+		err = headCmd.Wait()
+		require.NoError(t, err)
+	}
+	events := perfring.RunTestEvents(t, ctx, ops)
+
+	// For NotIn with values=["/usr/bin/tail"]:
+	// - Events from /usr/bin/tail should be FILTERED OUT (not present)
+	// - Events from /usr/bin/head should be ALLOWED (present)
+	headEventExist := false
+	for _, ev := range events {
+		if kprobe, ok := ev.(*tracing.MsgGenericKprobeUnix); ok {
+			if int(kprobe.Msg.ProcessKey.Pid) == headPID {
+				headEventExist = true
+				continue
+			}
+			if int(kprobe.Msg.ProcessKey.Pid) == tailPID {
+				t.Error("kprobe event triggered by /usr/bin/tail should be filtered by the matchBinaries NotIn selector")
+				break
+			}
+		}
+	}
+	if !headEventExist {
+		t.Error("kprobe event triggered by /usr/bin/head should be present, unfiltered by the matchBinaries NotIn selector")
+	}
+}
+
+// TestKprobeMatchBinariesEarlyExecNotIn checks that the matchBinaries NotIn
+// operator filters events triggered by processes started before Tetragon.
+func TestKprobeMatchBinariesEarlyExecNotIn(t *testing.T) {
+	testutils.CaptureLog(t, logger.GetLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	t.Cleanup(cancel)
+
+	// create temporary files for tail and cat commands
+	tailFile, err := os.CreateTemp("/tmp", fmt.Sprintf("tetragon.%s.tail.", t.Name()))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		tailFile.Close()
+		os.Remove(tailFile.Name())
+	})
+
+	catRead, catWrite, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		catRead.Close()
+		catWrite.Close()
+	})
+
+	// execute commands before Tetragon starts
+	// tail is in the NotIn list, so its events should be filtered out
+	tailCommand := exec.CommandContext(ctx, "/usr/bin/tail", "-f", tailFile.Name())
+	tailPipes, err := testutils.NewCmdBufferedPipes(tailCommand)
+	require.NoError(t, err)
+	t.Cleanup(tailPipes.Close)
+	err = tailCommand.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		tailCommand.Process.Kill()
+		tailCommand.Wait()
+	})
+
+	// cat is NOT in the NotIn list, so its events should be allowed
+	catCommand := exec.Command("/usr/bin/cat")
+	catCommand.Stdin = catRead
+	err = catCommand.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		catCommand.Process.Kill()
+	})
+	catRead.Close()
+
+	if err := observer.InitDataCache(1024); err != nil {
+		t.Fatalf("observertesthelper.InitDataCache: %s", err)
+	}
+
+	option.Config.HubbleLib = tus.Conf().TetragonLib
+	tus.LoadInitialSensor(t)
+	tus.LoadSensor(t, testsensor.GetTestSensor())
+	sm := tuo.GetTestSensorManager(t)
+
+	// NotIn with ["/usr/bin/tail"] means:
+	// - Events from /usr/bin/tail should be FILTERED OUT
+	// - Events from /usr/bin/cat should be ALLOWED
+	matchBinariesTracingPolicy := tracingpolicy.GenericTracingPolicy{
+		Metadata: v1.ObjectMeta{
+			Name: "match-binaries-notin-early",
+		},
+		Spec: v1alpha1.TracingPolicySpec{
+			KProbes: []v1alpha1.KProbeSpec{
+				{
+					Call:    "sys_read",
+					Syscall: true,
+					Selectors: []v1alpha1.KProbeSelector{
+						{
+							MatchBinaries: []v1alpha1.BinarySelector{
+								{
+									Operator: "NotIn",
+									Values:   []string{"/usr/bin/tail"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	err = sm.Manager.AddTracingPolicy(ctx, &matchBinariesTracingPolicy)
+	if assert.NoError(t, err) {
+		t.Cleanup(func() {
+			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries-notin-early", "", matchBinariesTracingPolicy.TpDomain())
+		})
+	}
+
+	ops := func() error {
+		// Trigger read events for both processes and wait until they are
+		// calling sys_read again.
+		_, err := tailFile.WriteString("trigger tail!\n")
+		if err != nil {
+			return fmt.Errorf("writing tail input: %w", err)
+		}
+		tailOutput, err := tailPipes.StdoutRd.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("reading tail output: %w", err)
+		}
+		if tailOutput != "trigger tail!\n" {
+			return fmt.Errorf("unexpected tail output: got %q, want %q", tailOutput, "trigger tail!\n")
+		}
+
+		_, err = catWrite.WriteString("trigger cat!\n")
+		if err != nil {
+			return fmt.Errorf("writing cat input: %w", err)
+		}
+		if err := catWrite.Close(); err != nil {
+			return fmt.Errorf("closing cat input: %w", err)
+		}
+		if err := catCommand.Wait(); err != nil {
+			return fmt.Errorf("waiting for cat: %w", err)
+		}
+		return nil
+	}
+	opsErr := make(chan error, 1)
+	events := perfring.RunTestEvents(t, ctx, func() {
+		opsErr <- ops()
+	})
+	require.NoError(t, <-opsErr)
+
+	catEventExist := false
+	syscallName := arch.AddSyscallPrefixTestHelper(t, "sys_read")
+	for _, ev := range events {
+		if kprobe, ok := ev.(*tracing.MsgGenericKprobeUnix); ok {
+			if kprobe.FuncName != syscallName {
+				continue
+			}
+			if int(kprobe.Msg.ProcessKey.Pid) == catCommand.Process.Pid {
+				catEventExist = true
+				continue
+			}
+			if int(kprobe.Msg.ProcessKey.Pid) == tailCommand.Process.Pid {
+				t.Error("kprobe event triggered by /usr/bin/tail (started before Tetragon) should be filtered by the matchBinaries NotIn selector")
+				break
+			}
+		}
+	}
+	if !catEventExist {
+		t.Error("kprobe event triggered by /usr/bin/cat (started before Tetragon) should be present, unfiltered by the matchBinaries NotIn selector")
+	}
+}
+
+func TestKprobeMatchBinariesEarlyExec(t *testing.T) {
+	testKprobeMatchBinariesEarlyExec(t, false)
+}
+
+// testKprobeMatchBinariesPrefixMatchArgs makes sure that the prefix of
 // matchBinaries works well with the prefix of matchArgs since its reusing some
 // of its machinery.
-func TestKprobeMatchBinariesPrefixMatchArgs(t *testing.T) {
+func testKprobeMatchBinariesPrefixMatchArgs(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip(skipMatchBinaries)
 	}
@@ -4440,10 +4914,15 @@ func TestKprobeMatchBinariesPrefixMatchArgs(t *testing.T) {
 		},
 	}
 
+	if fentry {
+		matchBinariesTracingPolicy.Spec.Fentries = matchBinariesTracingPolicy.Spec.KProbes
+		matchBinariesTracingPolicy.Spec.KProbes = []v1alpha1.KProbeSpec{}
+	}
+
 	err := sm.Manager.AddTracingPolicy(ctx, &matchBinariesTracingPolicy)
 	if assert.NoError(t, err) {
 		t.Cleanup(func() {
-			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries", "")
+			sm.Manager.DeleteTracingPolicy(ctx, "match-binaries", "", matchBinariesTracingPolicy.TpDomain())
 		})
 	}
 
@@ -4494,6 +4973,10 @@ func TestKprobeMatchBinariesPrefixMatchArgs(t *testing.T) {
 	}
 }
 
+func TestKprobeMatchBinariesPrefixMatchArgs(t *testing.T) {
+	testKprobeMatchBinariesPrefixMatchArgs(t, false)
+}
+
 func loadTestCrd() error {
 	testHook := `apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
@@ -4510,18 +4993,25 @@ spec:
 		return nil
 	}
 
-	sens, err := sensors.GetMergedSensorFromParserPolicy(tp)
+	sens, err := sensors.SensorsFromPolicy(tp, policyfilter.NoFilterID)
 	if err != nil {
 		return err
 	}
-	err = sens.Load(option.Config.BpfDir)
+
+	// There's only single sensor expected from the crd above.
+	if len(sens) != 1 {
+		return errors.New("expoected just single sensor")
+	}
+	s := sens[0]
+
+	err = s.Load(option.Config.BpfDir)
 	if err != nil {
 		return err
 	}
-	return sens.Unload(true)
+	return s.Destroy(true)
 }
 
-func TestKprobeBpfAttr(t *testing.T) {
+func testKprobeBpfAttr(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -4540,7 +5030,7 @@ spec:
    - index: 1
      type: "bpf_attr"
 `
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -4570,195 +5060,8 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestLoadKprobeSensor(t *testing.T) {
-	var sensorProgs []tus.SensorProg
-	var sensorMaps []tus.SensorMap
-
-	if config.EnableV61Progs() {
-		sensorProgs = []tus.SensorProg{
-			// kprobe
-			0: {Name: "generic_kprobe_event", Type: ebpf.Kprobe},
-			1: {Name: "generic_kprobe_setup_event", Type: ebpf.Kprobe},
-			2: {Name: "generic_kprobe_process_event", Type: ebpf.Kprobe},
-			3: {Name: "generic_kprobe_filter_arg", Type: ebpf.Kprobe},
-			4: {Name: "generic_kprobe_process_filter", Type: ebpf.Kprobe},
-			5: {Name: "generic_kprobe_actions", Type: ebpf.Kprobe},
-			6: {Name: "generic_kprobe_output", Type: ebpf.Kprobe},
-			// retkprobe
-			7:  {Name: "generic_retkprobe_event", Type: ebpf.Kprobe},
-			8:  {Name: "generic_retkprobe_filter_arg", Type: ebpf.Kprobe},
-			9:  {Name: "generic_retkprobe_actions", Type: ebpf.Kprobe},
-			10: {Name: "generic_retkprobe_output", Type: ebpf.Kprobe},
-		}
-		sensorMaps = []tus.SensorMap{
-			// all kprobe programs
-			{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}},
-
-			// all but generic_kprobe_output
-			{Name: "kprobe_calls", Progs: []uint{0, 1, 2, 3, 4, 5}},
-
-			// generic_retkprobe_event
-			{Name: "retkprobe_calls", Progs: []uint{7, 8, 9}},
-
-			// generic_kprobe_process_filter,generic_kprobe_filter_arg,
-			// generic_kprobe_actions,generic_kprobe_output
-			{Name: "filter_map", Progs: []uint{3, 4, 5}},
-
-			// generic_kprobe_actions
-			{Name: "override_tasks", Progs: []uint{5}},
-
-			// all kprobe but generic_kprobe_process_filter,generic_retkprobe_event
-			{Name: "config_map", Progs: []uint{0, 1, 2}},
-
-			// generic_kprobe_event
-			{Name: "tg_conf_map", Progs: []uint{0, 2, 6, 10}},
-
-			// shared with base sensor
-			{Name: "execve_map", Progs: []uint{4, 5, 6, 7, 9}},
-
-			// generic_kprobe_process_event*,generic_kprobe_output,generic_retkprobe_output
-			{Name: "tcpmon_map", Progs: []uint{2, 6, 10}},
-
-			// generic_kprobe_process_event*,generic_kprobe_output,generic_retkprobe_output
-			{Name: "tg_rb_events", Progs: []uint{2, 6, 10}},
-
-			// generic_kprobe_process_event*,generic_kprobe_actions,retkprobe
-			{Name: "socktrack_map", Progs: []uint{2, 5, 7, 9}},
-		}
-
-	} else {
-		sensorProgs = []tus.SensorProg{
-			// kprobe
-			0: {Name: "generic_kprobe_event", Type: ebpf.Kprobe},
-			1: {Name: "generic_kprobe_setup_event", Type: ebpf.Kprobe},
-			2: {Name: "generic_kprobe_process_event", Type: ebpf.Kprobe},
-			3: {Name: "generic_kprobe_filter_arg", Type: ebpf.Kprobe},
-			4: {Name: "generic_kprobe_process_filter", Type: ebpf.Kprobe},
-			5: {Name: "generic_kprobe_actions", Type: ebpf.Kprobe},
-			6: {Name: "generic_kprobe_output", Type: ebpf.Kprobe},
-			7: {Name: "generic_kprobe_path", Type: ebpf.Kprobe},
-			// retkprobe
-			8:  {Name: "generic_retkprobe_event", Type: ebpf.Kprobe},
-			9:  {Name: "generic_retkprobe_filter_arg", Type: ebpf.Kprobe},
-			10: {Name: "generic_retkprobe_actions", Type: ebpf.Kprobe},
-			11: {Name: "generic_retkprobe_output", Type: ebpf.Kprobe},
-		}
-
-		sensorMaps = []tus.SensorMap{
-			// generic_kprobe_actions
-			{Name: "override_tasks", Progs: []uint{5}},
-		}
-
-		if config.EnableLargeProgs() {
-			// all kprobe programs
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}})
-
-			// all but generic_kprobe_output
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "kprobe_calls", Progs: []uint{0, 1, 2, 3, 4, 5, 7}})
-
-			// all kprobe but generic_kprobe_process_filter,generic_retkprobe_event
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "config_map", Progs: []uint{0, 1, 2}})
-
-			// shared with base sensor
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "execve_map", Progs: []uint{4, 5, 6, 8, 10}})
-
-			// generic_kprobe_process_event*,generic_kprobe_output,generic_retkprobe_output
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tcpmon_map", Progs: []uint{2, 6, 11}})
-
-			// generic_kprobe_process_event*,generic_kprobe_actions,retkprobe
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "socktrack_map", Progs: []uint{2, 5, 8, 10}})
-
-			// generic_retkprobe_event
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "retkprobe_calls", Progs: []uint{8, 9, 10}})
-
-			// generic_kprobe_process_filter,generic_kprobe_filter_arg,
-			// generic_kprobe_actions,generic_kprobe_output
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "filter_map", Progs: []uint{3, 4, 5}})
-
-			if config.EnableV511Progs() {
-				// generic_kprobe_process_event*,generic_kprobe_output,generic_retkprobe_output
-				sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_rb_events", Progs: []uint{2, 6, 11}})
-
-				// generic_kprobe_event
-				sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0, 2, 6, 11}})
-			} else {
-				// generic_kprobe_event
-				sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0}})
-			}
-		} else {
-			sensorProgs = append(sensorProgs, tus.SensorProg{Name: "generic_kprobe_process_event_2", Type: ebpf.Kprobe})
-			sensorProgs = append(sensorProgs, tus.SensorProg{Name: "generic_kprobe_filter_arg_2", Type: ebpf.Kprobe})
-			sensorProgs = append(sensorProgs, tus.SensorProg{Name: "generic_retkprobe_filter_arg_2", Type: ebpf.Kprobe})
-
-			// all kprobe programs
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}})
-
-			// all but generic_kprobe_output
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "kprobe_calls", Progs: []uint{0, 1, 2, 3, 4, 5, 7, 12, 13}})
-
-			// all kprobe but generic_kprobe_process_filter,generic_retkprobe_event
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "config_map", Progs: []uint{0, 1, 2, 12}})
-
-			// shared with base sensor
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "execve_map", Progs: []uint{4, 8}})
-
-			// generic_kprobe_output,generic_retkprobe_output
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tcpmon_map", Progs: []uint{6, 11}})
-
-			// generic_kprobe_event
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0}})
-
-			// generic_retkprobe_event
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "retkprobe_calls", Progs: []uint{8, 9, 10, 14}})
-
-			// generic_kprobe_process_filter,generic_kprobe_filter_arg,
-			// generic_kprobe_actions,generic_kprobe_output
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "filter_map", Progs: []uint{3, 4, 5, 13}})
-		}
-	}
-
-	readHook := `
-apiVersion: cilium.io/v1alpha1
-kind: TracingPolicy
-metadata:
-  name: "sys-read"
-spec:
-  kprobes:
-  - call: "sys_read"
-    syscall: true
-    return: true
-    args:
-    - index: 0
-      type: "int"
-    - index: 1
-      type: "char_buf"
-      returnCopy: true
-    - index: 2
-      type: "size_t"
-    returnArg:
-      index: 0
-      type: "size_t"
-`
-
-	var err error
-	readConfigHook := []byte(readHook)
-	err = os.WriteFile(testConfigFile, readConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
-	sens, err := observertesthelper.GetDefaultSensorsWithFile(t, testConfigFile, tus.Conf().TetragonLib,
-		observertesthelper.WithMyPid(), observertesthelper.WithKeepCollection())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-
-	tus.CheckSensorLoad(sens, sensorMaps, sensorProgs, t)
-
-	sensi := make([]sensors.SensorIface, 0, len(sens))
-	for _, s := range sens {
-		sensi = append(sensi, s)
-	}
-	sensors.UnloadSensors(sensi)
+func TestKprobeBpfAttr(t *testing.T) {
+	testKprobeBpfAttr(t, false)
 }
 
 func TestFakeSyscallError(t *testing.T) {
@@ -4782,25 +5085,21 @@ spec:
 	require.NoError(t, err)
 	require.NotNil(t, tp)
 
-	sens, err := sensors.GetMergedSensorFromParserPolicy(tp)
+	sens, err := sensors.SensorsFromPolicy(tp, policyfilter.NoFilterID)
 	require.Error(t, err)
 	require.Nil(t, sens)
 
 	t.Logf("got error (as expected): %s", err)
 }
 
-func testMaxData(t *testing.T, data []byte, checker *ec.UnorderedEventChecker, configHook string, fd int) {
+func testMaxData(t *testing.T, data []byte, checker *ec.UnorderedEventChecker, configHook string, fd int, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	writeConfigHook := []byte(configHook)
-	err := os.WriteFile(testConfigFile, writeConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, configHook, fentry)
 
 	option.Config.RBSize = 1024 * 1024
 
@@ -4817,7 +5116,7 @@ func testMaxData(t *testing.T, data []byte, checker *ec.UnorderedEventChecker, c
 	require.NoError(t, err)
 }
 
-func TestKprobeWriteMaxDataTrunc(t *testing.T) {
+func testKprobeWriteMaxDataTrunc(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.3.0") {
 		t.Skip("TestCopyFd requires at least 5.3.0 version")
 	}
@@ -4839,7 +5138,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
     - index: 2
       type: "size_t"
     selectors:
@@ -4877,10 +5176,14 @@ spec:
 				ec.NewKprobeArgumentChecker().WithSizeArg(uint64(len(data))),
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
-	testMaxData(t, data, checker, writeHook, fd2)
+	testMaxData(t, data, checker, writeHook, fd2, fentry)
 }
 
-func TestKprobeWriteMaxData(t *testing.T) {
+func TestKprobeWriteMaxDataTrunc(t *testing.T) {
+	testKprobeWriteMaxDataTrunc(t, false)
+}
+
+func testKprobeWriteMaxData(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.3.0") {
 		t.Skip("TestCopyFd requires at least 5.3.0 version")
 	}
@@ -4902,7 +5205,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
       maxData: true
     - index: 2
       type: "size_t"
@@ -4936,10 +5239,14 @@ spec:
 				ec.NewKprobeArgumentChecker().WithSizeArg(uint64(len(data))),
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
-	testMaxData(t, data, checker, writeHook, fd2)
+	testMaxData(t, data, checker, writeHook, fd2, fentry)
 }
 
-func TestKprobeWriteMaxDataFull(t *testing.T) {
+func TestKprobeWriteMaxData(t *testing.T) {
+	testKprobeWriteMaxData(t, false)
+}
+
+func testKprobeWriteMaxDataFull(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.3.0") {
 		t.Skip("TestCopyFd requires at least 5.3.0 version")
 	}
@@ -4961,7 +5268,7 @@ spec:
       type: "int"
     - index: 1
       type: "char_buf"
-      sizeArgIndex: 3
+      sizeFromArgIndex: 2
       maxData: true
     - index: 2
       type: "size_t"
@@ -4996,10 +5303,16 @@ spec:
 				ec.NewKprobeArgumentChecker().WithSizeArg(uint64(len(data))),
 			))
 	checker := ec.NewUnorderedEventChecker(kpChecker)
-	testMaxData(t, data, checker, writeHook, fd2)
+	testMaxData(t, data, checker, writeHook, fd2, fentry)
 }
 
-func testKprobeRateLimit(t *testing.T, rateLimit bool) {
+func TestKprobeWriteMaxDataFull(t *testing.T) {
+	testKprobeWriteMaxDataFull(t, false)
+}
+
+// testKprobeRateLimit sends 5 datagrams through ip_send_skb. An empty
+// rateLimit posts all 5. Any other value must post exactly 1.
+func testKprobeRateLimit(t *testing.T, rateLimit string, fentry bool) {
 	testutils.CaptureLog(t, logger.GetLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
@@ -5032,11 +5345,11 @@ spec:
         - "IPPROTO_UDP"
 `
 
-	if rateLimit {
+	if rateLimit != "" {
 		hook += `
       matchActions:
       - action: Post
-        rateLimit: "5"
+        rateLimit: "` + rateLimit + `"
         rateLimitScope: "global"
 `
 	}
@@ -5055,10 +5368,15 @@ spec:
 		t.Fatalf("failed to decode yaml: %s", err)
 	}
 
+	if fentry {
+		tp.TpSpec().Fentries = tp.TpSpec().KProbes
+		tp.TpSpec().KProbes = []v1alpha1.KProbeSpec{}
+	}
+
 	err = sm.Manager.AddTracingPolicy(ctx, tp)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		sm.Manager.DeleteTracingPolicy(ctx, "datagram", "")
+		sm.Manager.DeleteTracingPolicy(ctx, "datagram", "", tp.TpDomain())
 	})
 
 	ops := func() {
@@ -5103,8 +5421,8 @@ spec:
 
 	actualCount := eventCounts["ip_send_skb_event"]
 
-	if rateLimit {
-		// With rate limit of 5, we should have exactly 1 event (first one passes, rest are rate limited)
+	if rateLimit != "" {
+		// With a rate limit, we should have exactly 1 event (first one passes, rest are rate limited)
 		require.Equal(t, 1, actualCount, "With rate limit enabled, expected exactly 1 event, got %d", actualCount)
 	} else {
 		// Without rate limit, we should have exactly 5 events (one for each UDP packet)
@@ -5117,7 +5435,7 @@ func TestKprobeNoRateLimit(t *testing.T) {
 		t.Skip("Test requires kernel 5.4")
 	}
 
-	testKprobeRateLimit(t, false)
+	testKprobeRateLimit(t, "", false)
 }
 
 func TestKprobeRateLimit(t *testing.T) {
@@ -5125,10 +5443,21 @@ func TestKprobeRateLimit(t *testing.T) {
 		t.Skip("Test requires kernel 5.4")
 	}
 
-	testKprobeRateLimit(t, true)
+	testKprobeRateLimit(t, "5", false)
 }
 
-func TestKprobeListSyscallDupsRange(t *testing.T) {
+// The rate-limit clock counts from boot. An interval longer than the uptime
+// used to wrap the comparison and post every event. About 49 days is the
+// largest interval, so this covers any test VM booted since then.
+func TestKprobeRateLimitLongerThanUptime(t *testing.T) {
+	if !config.EnableLargeProgs() {
+		t.Skip("Test requires kernel 5.4")
+	}
+
+	testKprobeRateLimit(t, "1193h", false)
+}
+
+func testKprobeListSyscallDupsRange(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.3.0") {
 		t.Skip("TestCopyFd requires at least 5.3.0 version")
 	}
@@ -5177,12 +5506,16 @@ spec:
 		checker.AddChecks(kpCheckerDup)
 	}
 
-	testListSyscallsDupsRange(t, checker, configHook)
+	testListSyscallsDupsRange(t, checker, configHook, fentry)
+}
+
+func TestKprobeListSyscallDupsRange(t *testing.T) {
+	testKprobeListSyscallDupsRange(t, false)
 }
 
 // This just tests if the hooks that we are using in our
 // trace kernel module examples are stable enough
-func TestTraceKernelModuleCallsStability(t *testing.T) {
+func testTraceKernelModuleCallsStability(t *testing.T, fentry bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
@@ -5203,7 +5536,7 @@ spec:
     - index: 0
       type: "module"
 `
-	createCrdFile(t, hookFull)
+	createCrdFileFlag(t, hookFull, fentry)
 
 	_, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -5211,7 +5544,11 @@ spec:
 	}
 }
 
-func TestLinuxBinprmExtractPath(t *testing.T) {
+func TestTraceKernelModuleCallsStability(t *testing.T) {
+	testTraceKernelModuleCallsStability(t, false)
+}
+
+func testLinuxBinprmExtractPath(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip("Older kernels do not support matchArgs with linux_binprm")
 	}
@@ -5265,10 +5602,15 @@ func TestLinuxBinprmExtractPath(t *testing.T) {
 		},
 	}
 
+	if fentry {
+		bprmTracingPolicy.TpSpec().Fentries = bprmTracingPolicy.TpSpec().KProbes
+		bprmTracingPolicy.TpSpec().KProbes = []v1alpha1.KProbeSpec{}
+	}
+
 	err := sm.Manager.AddTracingPolicy(ctx, &bprmTracingPolicy)
 	if assert.NoError(t, err) {
 		t.Cleanup(func() {
-			sm.Manager.DeleteTracingPolicy(ctx, "bprm-extract-path", "")
+			sm.Manager.DeleteTracingPolicy(ctx, "bprm-extract-path", "", bprmTracingPolicy.TpDomain())
 		})
 	}
 
@@ -5304,8 +5646,60 @@ func TestLinuxBinprmExtractPath(t *testing.T) {
 	}
 }
 
+func TestLinuxBinprmExtractPath(t *testing.T) {
+	testLinuxBinprmExtractPath(t, false)
+}
+
+func TestSubStringLinuxBinprm(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-linux-binprm", map[string]any{
+		"Hook": "kprobes",
+	})
+}
+
+func TestSubStringFile(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-file", map[string]any{
+		"Hook": "kprobes",
+	})
+}
+
+func TestSubStringFileTwoFiltersMulti(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-file-two-filters", map[string]any{
+		"AttachMode": "multi",
+	})
+}
+
+func TestSubStringFileTwoFiltersSingle(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-file-two-filters", map[string]any{
+		"AttachMode": "single",
+	})
+}
+
+func TestSubStringPath(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-path", map[string]any{
+		"Hook": "kprobes",
+	})
+}
+
+func TestSubStringSharedMapMulti(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-shared-map", map[string]any{
+		"AttachMode": "multi",
+	})
+}
+
+func TestSubStringSharedMapSingle(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-substring-shared-map", map[string]any{
+		"AttachMode": "single",
+	})
+}
+
+func TestFdRetrival(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-fd-arg", map[string]any{
+		"Hook": "kprobes",
+	})
+}
+
 // Test module loading/unloading on Ubuntu
-func TestTraceKernelModule(t *testing.T) {
+func testTraceKernelModule(t *testing.T, fentry bool) {
 	_, err := ftrace.ReadAvailFuncs("^find_module_sections$")
 	if err != nil {
 		t.Skip("Skipping test: could not find find_module_sections")
@@ -5341,6 +5735,7 @@ spec:
         operator: "Equal"
         values:
         - "2"  # READING_MODULE
+        - "7"  # READING_MODULE_COMPRESSED, kernel 6.19+ with MODULE_INIT_COMPRESSED_FILE
   - call: "find_module_sections"
     # On some kernels find_module_sections is inlined, if so this kprobe will fail.
     syscall: false
@@ -5381,7 +5776,7 @@ spec:
 		t.Skip("Skipping test: could not determin if this is an Ubuntu machine")
 	}
 
-	createCrdFile(t, hookFull)
+	createCrdFileFlag(t, hookFull, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -5423,16 +5818,21 @@ spec:
 	process := ec.NewProcessChecker().
 		WithBinary(sm.Suffix("modprobe"))
 
-	kpChecker1 := ec.NewProcessKprobeChecker("").WithProcess(process).
-		WithFunctionName(sm.Full("security_kernel_read_file")).
-		WithArgs(ec.NewKprobeArgumentListMatcher().
-			WithValues(
-				ec.NewKprobeArgumentChecker().WithFileArg(
-					ec.NewKprobeFileChecker().
-						WithPath(sm.Contains(module+".ko"))),
-				ec.NewKprobeArgumentChecker().WithIntArg(2),
-			),
-		)
+	// Kernels 6.19+ pass READING_MODULE_COMPRESSED (7) instead of
+	// READING_MODULE (2) when modprobe loads a compressed module.
+	readFileChecker := func(id int32) ec.EventChecker {
+		return ec.NewProcessKprobeChecker("").WithProcess(process).
+			WithFunctionName(sm.Full("security_kernel_read_file")).
+			WithArgs(ec.NewKprobeArgumentListMatcher().
+				WithValues(
+					ec.NewKprobeArgumentChecker().WithFileArg(
+						ec.NewKprobeFileChecker().
+							WithPath(sm.Contains(module+".ko"))),
+					ec.NewKprobeArgumentChecker().WithIntArg(id),
+				),
+			)
+	}
+	kpChecker1 := ec.NewAnyEventChecker(readFileChecker(2), readFileChecker(7))
 
 	kpChecker2 := ec.NewProcessKprobeChecker("").WithProcess(process).
 		WithFunctionName(sm.Full("find_module_sections")).
@@ -5468,7 +5868,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeKernelStackTrace(t *testing.T) {
+func TestTraceKernelModule(t *testing.T) {
+	testTraceKernelModule(t, false)
+}
+
+func testKprobeKernelStackTrace(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -5496,7 +5900,7 @@ spec: ` + disableKprobeMulti + `
         - action: Post
           kernelStackTrace: true`
 
-	createCrdFile(t, tracingPolicy)
+	createCrdFileFlag(t, tracingPolicy, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -5555,7 +5959,12 @@ spec: ` + disableKprobeMulti + `
 	err = jsonchecker.JsonTestCheck(t, checker)
 	require.NoError(t, err)
 }
-func TestKprobeUserStackTrace(t *testing.T) {
+
+func TestKprobeKernelStackTrace(t *testing.T) {
+	testKprobeKernelStackTrace(t, false)
+}
+
+func testKprobeUserStackTrace(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -5586,7 +5995,7 @@ spec: ` + disableKprobeMulti + `
       - action: Post
         userStackTrace: true`
 
-	createCrdFile(t, tracingPolicy)
+	createCrdFileFlag(t, tracingPolicy, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -5631,7 +6040,11 @@ spec: ` + disableKprobeMulti + `
 	require.NoError(t, err)
 }
 
-func TestKprobeMultiMatcArgs(t *testing.T) {
+func TestKprobeUserStackTrace(t *testing.T) {
+	testKprobeUserStackTrace(t, false)
+}
+
+func testKprobeMultiMatcArgs(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip("Older kernels do not support matchArgs for more than one arguments")
 	}
@@ -5656,7 +6069,6 @@ spec:
     returnArg:
       index: 0
       type: "int"
-    returnArgAction: "Post"
     selectors:
     - matchArgs:
       - index: 0
@@ -5682,7 +6094,6 @@ spec:
     returnArg:
       index: 0
       type: "int"
-    returnArgAction: "Post"
     selectors:
     - matchArgs:      
       - index: 0
@@ -5701,7 +6112,7 @@ spec:
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	createCrdFile(t, tracingPolicy)
+	createCrdFileFlag(t, tracingPolicy, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -5743,6 +6154,10 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestKprobeMultiMatcArgs(t *testing.T) {
+	testKprobeMultiMatcArgs(t, false)
+}
+
 func trigger(t *testing.T) {
 	ins := asm.Instructions{
 		// Return SK_DROP
@@ -5774,7 +6189,7 @@ func trigger(t *testing.T) {
 	}
 }
 
-func TestKprobeArgs(t *testing.T) {
+func testKprobeArgs(t *testing.T, fentry bool) {
 	_, err := ftrace.ReadAvailFuncs("^bpf_fentry_test1$")
 	if err != nil {
 		t.Skip("Skipping test: could not find bpf_fentry_test1")
@@ -5878,7 +6293,7 @@ spec:
         - ` + pidStr + `
 `
 
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -5945,8 +6360,12 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestKprobeArgs(t *testing.T) {
+	testKprobeArgs(t, false)
+}
+
 // Detect changing capabilities
-func TestProcessSetCap(t *testing.T) {
+func testProcessSetCap(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -5989,7 +6408,7 @@ spec:
         - "0"
 `
 
-	createCrdFile(t, tracingPolicy)
+	createCrdFileFlag(t, tracingPolicy, fentry)
 
 	fullSet := caps.GetCapsFullSet()
 	firstChange := fullSet&0xffffffff00000000 | uint64(0xffdfffff)  // Removes CAP_SYS_ADMIN
@@ -6073,6 +6492,10 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestProcessSetCap(t *testing.T) {
+	testProcessSetCap(t, false)
+}
+
 func TestMissedProgStatsKprobeMulti(t *testing.T) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
@@ -6094,7 +6517,7 @@ func TestMissedProgStatsKprobeMulti(t *testing.T) {
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
-  name: "syswritefollowfdpsswd"
+  name: "syswritepsswd"
 spec:
   kprobes:
   - call: "sys_read"
@@ -6127,9 +6550,9 @@ spec:
 	expected := strings.NewReader(` # HELP tetragon_missed_prog_probes_total The total number of Tetragon probe missed by program.
 # TYPE tetragon_missed_prog_probes_total counter
 tetragon_missed_prog_probes_total{attach="acct_process",policy="__base__"} 0
-tetragon_missed_prog_probes_total{attach="kprobe_multi (2 functions)",policy="syswritefollowfdpsswd"} 1
+tetragon_missed_prog_probes_total{attach="kprobe_multi (2 functions)",policy="syswritepsswd"} 1
 tetragon_missed_prog_probes_total{attach="sched/sched_process_exec",policy="__base__"} 0
-tetragon_missed_prog_probes_total{attach="seccomp",policy="__base__"} 0
+tetragon_missed_prog_probes_total{attach="socket",policy="__base__"} 0
 tetragon_missed_prog_probes_total{attach="security_bprm_committing_creds",policy="__base__"} 0
 tetragon_missed_prog_probes_total{attach="wake_up_new_task",policy="__base__"} 0
 `)
@@ -6139,7 +6562,7 @@ tetragon_missed_prog_probes_total{attach="wake_up_new_task",policy="__base__"} 0
 
 }
 
-func TestKprobeBpfCmd(t *testing.T) {
+func testKprobeBpfCmd(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6158,7 +6581,7 @@ spec:
    - index: 0
      type: "bpf_cmd"
 `
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -6203,7 +6626,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeMultiSymbolInstancesOk(t *testing.T) {
+func TestKprobeBpfCmd(t *testing.T) {
+	testKprobeBpfCmd(t, false)
+}
+
+func testKprobeMultiSymbolInstancesOk(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6244,7 +6671,7 @@ spec:
     syscall: true
     tags: [ "prctl_8888" ]
 `
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -6267,9 +6694,13 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestKprobeMultiSymbolInstancesOk(t *testing.T) {
+	testKprobeMultiSymbolInstancesOk(t, false)
+}
+
 // TestLongPath could be split into a test checking for long args from kprobe
 // events and a test checking for long cwd
-func TestLongPath(t *testing.T) {
+func testLongPath(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6302,7 +6733,7 @@ spec:
     - index: 1
       type: "file"`
 
-	createCrdFile(t, fdinstallHook)
+	createCrdFileFlag(t, fdinstallHook, fentry)
 
 	kprobeLongFileArgChecker := ec.NewProcessKprobeChecker("longFile").
 		WithFunctionName(sm.Full("fd_install")).
@@ -6344,7 +6775,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestMaxPath(t *testing.T) {
+func TestLongPath(t *testing.T) {
+	testLongPath(t, false)
+}
+
+func testMaxPath(t *testing.T, fentry bool) {
 	// depending on temp dir, this should generate a path of ~1500 chars
 	// we can increase this to reach ~4000 for kernel supporting more than 11 dentry walk
 	tmp := t.TempDir()
@@ -6401,7 +6836,7 @@ spec:
     - index: 1
       type: "file"`
 
-		createCrdFile(t, spec)
+		createCrdFileFlag(t, spec, fentry)
 
 		kprobeCheck := ec.NewProcessKprobeChecker("file").
 			WithFunctionName(sm.Full("fd_install")).
@@ -6437,7 +6872,47 @@ spec:
 		ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 		defer cancel()
 
-		spec := `
+		// security_path_truncate was refactored in Linux 6.2 and
+		// security_file_truncate was introduced. On some kernels/configs
+		// with >= 6.2, security_path_truncate may be inlined and
+		// unavailable for kprobes. On kernels < 6.2,
+		// security_path_truncate is always available.
+		//
+		// unix.Truncate (path-based) triggers security_path_truncate,
+		// while os.File.Truncate (fd-based) triggers security_file_truncate.
+		useFileTruncate := false
+		if kernels.MinKernelVersion("6.2") {
+			ks, err := ksyms.KernelSymbols()
+			require.NoError(t, err)
+			useFileTruncate = !ks.IsAvailable("security_path_truncate")
+		}
+
+		var spec string
+		var kprobeChecker *ec.ProcessKprobeChecker
+		if useFileTruncate {
+			spec = `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "fdinstall"
+spec:
+  kprobes:
+  - call: "security_file_truncate"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"`
+
+			kprobeChecker = ec.NewProcessKprobeChecker("path").
+				WithFunctionName(sm.Full("security_file_truncate")).
+				WithArgs(ec.NewKprobeArgumentListMatcher().WithValues(
+					ec.NewKprobeArgumentChecker().WithFileArg(ec.NewKprobeFileChecker().
+						WithPath(sm.Full(pathCheck)).
+						WithPermission(sm.Full(pathPerm)),
+					),
+				))
+		} else {
+			spec = `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
@@ -6450,16 +6925,17 @@ spec:
     - index: 0
       type: "path"`
 
-		createCrdFile(t, spec)
+			kprobeChecker = ec.NewProcessKprobeChecker("path").
+				WithFunctionName(sm.Full("security_path_truncate")).
+				WithArgs(ec.NewKprobeArgumentListMatcher().WithValues(
+					ec.NewKprobeArgumentChecker().WithPathArg(ec.NewKprobePathChecker().
+						WithPath(sm.Full(pathCheck)).
+						WithPermission(sm.Full(pathPerm)),
+					),
+				))
+		}
 
-		kprobeChecker := ec.NewProcessKprobeChecker("path").
-			WithFunctionName(sm.Full("security_path_truncate")).
-			WithArgs(ec.NewKprobeArgumentListMatcher().WithValues(
-				ec.NewKprobeArgumentChecker().WithPathArg(ec.NewKprobePathChecker().
-					WithPath(sm.Full(pathCheck)).
-					WithPermission(sm.Full(pathPerm)),
-				),
-			))
+		createCrdFileFlag(t, spec, fentry)
 
 		obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 		if err != nil {
@@ -6469,7 +6945,16 @@ spec:
 		readyWG.Wait()
 
 		// generate an event by truncating the file
-		unix.Truncate(pathFull, 0)
+		if useFileTruncate {
+			// security_file_truncate is triggered by fd-based truncation
+			f, err := os.OpenFile(pathFull, os.O_WRONLY, 0)
+			require.NoError(t, err)
+			require.NoError(t, f.Truncate(0))
+			require.NoError(t, f.Close())
+		} else {
+			// security_path_truncate is triggered by path-based truncation
+			unix.Truncate(pathFull, 0)
+		}
 
 		checker := ec.NewUnorderedEventChecker(kprobeChecker)
 		err = jsonchecker.JsonTestCheck(t, checker)
@@ -6477,7 +6962,6 @@ spec:
 	})
 
 	t.Run("dentry", func(t *testing.T) {
-
 		var doneWG, readyWG sync.WaitGroup
 		defer doneWG.Wait()
 
@@ -6533,7 +7017,7 @@ spec:
     - index: 1
       type: "dentry"`
 
-		createCrdFile(t, hook)
+		createCrdFileFlag(t, hook, fentry)
 
 		t.Logf("Removing file %s, check %s\n", pathRemoved, pathRemovedCheck)
 
@@ -6566,7 +7050,11 @@ spec:
 	})
 }
 
-func TestKprobeDentryPath(t *testing.T) {
+func TestMaxPath(t *testing.T) {
+	testMaxPath(t, false)
+}
+
+func testKprobeDentryPath(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6626,7 +7114,7 @@ spec:
         values:
         - "` + check1 + `"
 `
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	t.Logf("Removing file 1 %s, check %s\n", file1.Name(), check1)
 	t.Logf("Removing file 2 %s, check %s\n", file2.Name(), check2)
@@ -6666,7 +7154,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeResolvePid(t *testing.T) {
+func TestKprobeDentryPath(t *testing.T) {
+	testKprobeDentryPath(t, false)
+}
+
+func testKprobeResolvePid(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.4") {
 		t.Skip("Test requires kernel 5.4+")
 	}
@@ -6691,7 +7183,7 @@ spec:
       resolve: "mm.owner.pid"
 `
 
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -6720,7 +7212,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeArgsReverse(t *testing.T) {
+func TestKprobeResolvePid(t *testing.T) {
+	testKprobeResolvePid(t, false)
+}
+
+func testKprobeArgsReverse(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6758,11 +7254,7 @@ spec:
         values:
         - ` + pidStr
 
-	lseekConfigHook := []byte(lseekConfigHook_)
-	err := os.WriteFile(testConfigFile, lseekConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, lseekConfigHook_, fentry)
 
 	kpChecker := ec.NewProcessKprobeChecker("lseek-checker").
 		WithFunctionName(sm.Suffix("sys_lseek")).
@@ -6787,7 +7279,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeResolveSecondArg(t *testing.T) {
+func TestKprobeArgsReverse(t *testing.T) {
+	testKprobeArgsReverse(t, false)
+}
+
+func testKprobeResolveSecondArg(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.4") {
 		t.Skip("Test requires kernel 5.4+")
 	}
@@ -6812,7 +7308,7 @@ spec:
       resolve: "sa_family"
 `
 
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -6840,7 +7336,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeIgnore(t *testing.T) {
+func TestKprobeResolveSecondArg(t *testing.T) {
+	testKprobeResolveSecondArg(t, false)
+}
+
+func testKprobeIgnore(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6875,11 +7375,7 @@ spec:
         values:
         - ` + pidStr
 
-	lseekConfigHook := []byte(lseekConfigHook_)
-	err := os.WriteFile(testConfigFile, lseekConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, lseekConfigHook_, fentry)
 
 	kpChecker := ec.NewProcessKprobeChecker("lseek-checker").
 		WithFunctionName(sm.Suffix("sys_lseek"))
@@ -6897,7 +7393,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeArgsMulti(t *testing.T) {
+func TestKprobeIgnore(t *testing.T) {
+	testKprobeIgnore(t, false)
+}
+
+func testKprobeArgsMulti(t *testing.T, fentry bool) {
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
@@ -6941,11 +7441,7 @@ spec:
         values:
         - ` + pidStr
 
-	lseekConfigHook := []byte(lseekConfigHook_)
-	err := os.WriteFile(testConfigFile, lseekConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, lseekConfigHook_, fentry)
 
 	kpChecker := ec.NewProcessKprobeChecker("lseek-checker").
 		WithFunctionName(sm.Suffix("sys_lseek")).
@@ -6972,7 +7468,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeArgsMultiResolve(t *testing.T) {
+func TestKprobeArgsMulti(t *testing.T) {
+	testKprobeArgsMulti(t, false)
+}
+
+func testKprobeArgsMultiResolve(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.4") {
 		t.Skip("Test requires kernel 5.4+")
 	}
@@ -7000,7 +7500,7 @@ spec:
       resolve: "mm.owner.mm.owner.pid"
 `
 
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -7030,7 +7530,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestKprobeArgsFilter(t *testing.T) {
+func TestKprobeArgsMultiResolve(t *testing.T) {
+	testKprobeArgsMultiResolve(t, false)
+}
+
+func testKprobeArgsFilter(t *testing.T, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skip("Older kernels do not support more than 1 selector argument")
 	}
@@ -7099,11 +7603,7 @@ spec:
         - "0"
 `
 
-	lseekConfigHook := []byte(lseekConfigHook_)
-	err := os.WriteFile(testConfigFile, lseekConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFileFlag(t, lseekConfigHook_, fentry)
 
 	kpChecker := ec.NewProcessKprobeChecker("lseek-checker").
 		WithFunctionName(sm.Suffix("sys_lseek")).
@@ -7130,7 +7630,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func TestCapabilitiesGained(t *testing.T) {
+func TestKprobeArgsFilter(t *testing.T) {
+	testKprobeArgsFilter(t, false)
+}
+
+func testCapabilitiesGained(t *testing.T, fentry bool) {
 	testutils.CaptureLog(t, logger.GetLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
@@ -7168,6 +7672,11 @@ func TestCapabilitiesGained(t *testing.T) {
 				}},
 			}},
 		}},
+	}
+
+	if fentry {
+		spec.Fentries = spec.KProbes
+		spec.KProbes = []v1alpha1.KProbeSpec{}
 	}
 
 	loadGenericSensorTest(t, spec)
@@ -7209,7 +7718,11 @@ func TestCapabilitiesGained(t *testing.T) {
 	require.Equal(t, 1, countEvents, "expected single event")
 }
 
-func TestKprobeResolveCurrent(t *testing.T) {
+func TestCapabilitiesGained(t *testing.T) {
+	testCapabilitiesGained(t, false)
+}
+
+func testKprobeResolveCurrent(t *testing.T, fentry bool) {
 	if !kernels.MinKernelVersion("5.4") {
 		t.Skip("Test requires kernel 5.4+")
 	}
@@ -7266,7 +7779,7 @@ spec:
         - "` + strconv.Itoa(pid) + `"
 `
 
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -7299,8 +7812,11 @@ spec:
 	require.NoError(t, err)
 }
 
-func testKprobeRangeOp(t *testing.T, in bool) {
+func TestKprobeResolveCurrent(t *testing.T) {
+	testKprobeResolveCurrent(t, false)
+}
 
+func testKprobeRangeOp(t *testing.T, in, fentry bool) {
 	if !config.EnableLargeProgs() {
 		t.Skipf("Skipping test since it needs kernel >= 5.3")
 	}
@@ -7338,7 +7854,7 @@ spec:
         - 0xffffe:0xfffff
 `
 
-	createCrdFile(t, hook)
+	createCrdFileFlag(t, hook, fentry)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
 	if err != nil {
@@ -7385,9 +7901,687 @@ spec:
 }
 
 func TestKprobeRangeIn(t *testing.T) {
-	testKprobeRangeOp(t, true)
+	testKprobeRangeOp(t, true, false)
 }
 
 func TestKprobeRangeNotIn(t *testing.T) {
-	testKprobeRangeOp(t, false)
+	testKprobeRangeOp(t, false, false)
+}
+
+func testKprobeGT(t *testing.T, value uint64, fail, fentry bool) {
+	if !config.EnableLargeProgs() {
+		t.Skipf("Skipping test since it needs kernel >= 5.3")
+	}
+
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	hook := `apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "gt"
+spec:
+  kprobes:
+  - call: "sys_prctl"
+    syscall: true
+    args:
+    - index: 1
+      type: "uint64"
+    selectors:
+    - matchArgs:
+      - args:
+        - 0
+        operator: "GT"
+        values:
+        - "0xffff0"
+`
+
+	createCrdFileFlag(t, hook, fentry)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
+	if err != nil {
+		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
+	}
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	unix.Prctl(0xffff0, uintptr(value), 0, 0, 0)
+
+	kpChecker := ec.NewProcessKprobeChecker("").
+		WithFunctionName(sm.Full(arch.AddSyscallPrefixTestHelper(t, "sys_prctl"))).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithOperator(lc.Ordered).
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithSizeArg(value),
+			)).
+		WithProcess(ec.NewProcessChecker().
+			WithBinary(sm.Suffix(tus.Conf().SelfBinary)))
+
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	err = jsonchecker.JsonTestCheckExpect(t, checker, fail)
+	require.NoError(t, err)
+}
+
+func TestKprobeGTOk(t *testing.T) {
+	testKprobeGT(t, 0xffff1, false, false)
+}
+
+func TestKprobeGTFail(t *testing.T) {
+	testKprobeGT(t, 0xfffef, true, false)
+}
+
+func testKprobeFileTypeFilterRegular(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+
+	tmpFile := filepath.Join(t.TempDir(), "tetragon-filetype-test")
+	f, err := os.Create(tmpFile)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		f.Close()
+	})
+
+	fileTypeHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "filetype-regular-test"
+spec:
+  kprobes:
+  - call: "vfs_write"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "FileType"
+        values:
+        - "reg"
+`
+
+	createCrdFileFlag(t, fileTypeHook, fentry)
+
+	kpChecker := ec.NewProcessKprobeChecker("filetype-regular-checker").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPath(sm.Suffix("tetragon-filetype-test")),
+				),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	fd := int(f.Fd())
+	_, err = unix.Write(fd, []byte("test data for regular file"))
+	require.NoError(t, err)
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeFileTypeFilterRegular(t *testing.T) {
+	testKprobeFileTypeFilterRegular(t, false)
+}
+
+func testKprobeFileTypeFilterPipe(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+
+	fileTypeHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "filetype-pipe-test"
+spec:
+  kprobes:
+  - call: "vfs_write"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "FileType"
+        values:
+        - "pipe"
+`
+
+	createCrdFileFlag(t, fileTypeHook, fentry)
+
+	kpChecker := ec.NewProcessKprobeChecker("filetype-pipe-checker").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPermission(sm.Prefix("p")),
+				),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	pipeR, pipeW, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeR.Close()
+	defer pipeW.Close()
+
+	pipeFd := int(pipeW.Fd())
+	_, err = unix.Write(pipeFd, []byte("test data for pipe"))
+	require.NoError(t, err)
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeFileTypeFilterPipe(t *testing.T) {
+	testKprobeFileTypeFilterPipe(t, false)
+}
+
+func testKprobeFileTypeFilterNotRegular(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+
+	tmpFile := filepath.Join(t.TempDir(), "tetragon-filetype-notreg")
+	f, err := os.Create(tmpFile)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		f.Close()
+	})
+
+	fileTypeHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "filetype-notreg-test"
+spec:
+  kprobes:
+  - call: "vfs_write"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "NotFileType"
+        values:
+        - "reg"
+`
+
+	createCrdFileFlag(t, fileTypeHook, fentry)
+
+	kpChecker := ec.NewProcessKprobeChecker("filetype-notreg-checker").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPermission(sm.Prefix("p")),
+				),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	fd := int(f.Fd())
+	_, err = unix.Write(fd, []byte("test data for regular file"))
+	require.NoError(t, err)
+
+	pipeR, pipeW, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeR.Close()
+	defer pipeW.Close()
+
+	pipeFd := int(pipeW.Fd())
+	_, err = unix.Write(pipeFd, []byte("test data for pipe"))
+	require.NoError(t, err)
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeFileTypeFilterNotRegular(t *testing.T) {
+	testKprobeFileTypeFilterNotRegular(t, false)
+}
+
+func testKprobeFileTypeFilterSocket(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+
+	fileTypeHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "filetype-socket-test"
+spec:
+  kprobes:
+  - call: "vfs_write"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "FileType"
+        values:
+        - "socket"
+`
+
+	createCrdFileFlag(t, fileTypeHook, fentry)
+
+	kpChecker := ec.NewProcessKprobeChecker("filetype-socket-checker").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPermission(sm.Prefix("s")),
+				),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	socketPath := filepath.Join(t.TempDir(), "tetragon-socket-test")
+
+	server, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	defer server.Close()
+	defer os.Remove(socketPath)
+
+	go func() {
+		conn, err := server.Accept()
+		if err == nil {
+			buf := make([]byte, 1024)
+			conn.Read(buf)
+			conn.Close()
+		}
+	}()
+
+	conn, err := net.Dial("unix", socketPath)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	unixConn, ok := conn.(*net.UnixConn)
+	require.True(t, ok)
+	rawConn, err := unixConn.SyscallConn()
+	require.NoError(t, err)
+
+	err = rawConn.Control(func(fd uintptr) {
+		_, err = unix.Write(int(fd), []byte("test data for socket"))
+		require.NoError(t, err)
+	})
+	require.NoError(t, err)
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeFileTypeFilterSocket(t *testing.T) {
+	testKprobeFileTypeFilterSocket(t, false)
+}
+
+func testKprobeFileTypeFilterNotPipe(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+
+	tmpFile := filepath.Join(t.TempDir(), "tetragon-filetype-notpipe")
+	f, err := os.Create(tmpFile)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		f.Close()
+	})
+
+	fileTypeHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "filetype-notpipe-test"
+spec:
+  kprobes:
+  - call: "vfs_write"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "NotFileType"
+        values:
+        - "pipe"
+`
+
+	createCrdFileFlag(t, fileTypeHook, fentry)
+
+	kpChecker := ec.NewProcessKprobeChecker("filetype-notpipe-checker").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPath(sm.Suffix("tetragon-filetype-notpipe")),
+				),
+			))
+	checker := ec.NewUnorderedEventChecker(kpChecker)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	pipeR, pipeW, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeR.Close()
+	defer pipeW.Close()
+
+	pipeFd := int(pipeW.Fd())
+	_, err = unix.Write(pipeFd, []byte("test data for pipe"))
+	require.NoError(t, err)
+
+	fd := int(f.Fd())
+	_, err = unix.Write(fd, []byte("test data for regular file"))
+	require.NoError(t, err)
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeFileTypeFilterNotPipe(t *testing.T) {
+	testKprobeFileTypeFilterNotPipe(t, false)
+}
+
+func testKprobeFileTypeFilterMultiple(t *testing.T, fentry bool) {
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	pidStr := strconv.Itoa(int(observertesthelper.GetMyPid()))
+
+	tmpFile := filepath.Join(t.TempDir(), "tetragon-filetype-multireg")
+	f, err := os.Create(tmpFile)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		f.Close()
+	})
+
+	fileTypeHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "filetype-multi-test"
+spec:
+  kprobes:
+  - call: "vfs_write"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchPIDs:
+      - operator: In
+        followForks: true
+        values:
+        - ` + pidStr + `
+      matchArgs:
+      - index: 0
+        operator: "FileType"
+        values:
+        - "reg"
+        - "pipe"
+`
+
+	createCrdFileFlag(t, fileTypeHook, fentry)
+
+	kpCheckerReg := ec.NewProcessKprobeChecker("filetype-multi-checker-reg").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPath(sm.Suffix("tetragon-filetype-multireg")),
+				),
+			))
+	kpCheckerPipe := ec.NewProcessKprobeChecker("filetype-multi-checker-pipe").
+		WithFunctionName(sm.Full("vfs_write")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithFileArg(
+					ec.NewKprobeFileChecker().WithPermission(sm.Prefix("p")),
+				),
+			))
+	checker := ec.NewUnorderedEventChecker(kpCheckerReg, kpCheckerPipe)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	fd := int(f.Fd())
+	_, err = unix.Write(fd, []byte("test data for regular file"))
+	require.NoError(t, err)
+
+	pipeR, pipeW, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeR.Close()
+	defer pipeW.Close()
+	pipeFd := int(pipeW.Fd())
+	_, err = unix.Write(pipeFd, []byte("test data for pipe"))
+	require.NoError(t, err)
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
+func TestKprobeFileTypeFilterMultiple(t *testing.T) {
+	testKprobeFileTypeFilterMultiple(t, false)
+}
+
+func testKprobeNotEqualMultipleValues(t *testing.T, fentry bool) {
+	if !kernels.MinKernelVersion("5.0") {
+		t.Skip("Test fails on older kernels (like 4.19) due to missing BTF resolution for f_inode.i_sb.s_magic")
+	}
+
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	tracingPolicy := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "test-notequal-multiple"
+spec:
+  kprobes:
+  - call: security_file_permission
+    syscall: false
+    args:
+    - index: 1
+      type: int
+    selectors:
+    - matchActions:
+      - action: Post
+      matchArgs:
+      - index: 1
+        operator: NotEqual
+        # curl naturally triggers security_file_permission with MAY_READ (4).
+        # We filter out MAY_WRITE (2) and MAY_READ|MAY_WRITE (6) to verify NotEqual allows 4.
+        values:
+        - "2"
+        - "6"
+      matchBinaries:
+      - operator: Postfix
+        values:
+        - curl
+`
+	createCrdFileFlag(t, tracingPolicy, fentry)
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib)
+	if err != nil {
+		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
+	}
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	cmd := exec.CommandContext(ctx, "curl", "-s", "127.0.0.1")
+	cmd.Run()
+
+	kpChecker := ec.NewProcessKprobeChecker("").
+		WithFunctionName(sm.Full("security_file_permission"))
+
+	err = jsonchecker.JsonTestCheck(t, ec.NewUnorderedEventChecker(kpChecker))
+	require.NoError(t, err)
+}
+
+func TestKprobeNotEqualMultipleValues(t *testing.T) {
+	testKprobeNotEqualMultipleValues(t, false)
+}
+
+func TestKprobeNULLStringAndReturnArg(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "kprobe-null-string", nil)
+}
+
+func TestKprobeAllSelectorsNoRewriteConstants(t *testing.T) {
+	if !config.EnableLargeProgs() {
+		t.Skip("selector constants require large BPF programs")
+	}
+
+	testutils.CaptureLog(t, logger.GetLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	require.NoError(t, observer.InitDataCache(1024))
+	tus.LoadInitialSensor(t)
+	tus.LoadSensor(t, testsensor.GetTestSensor())
+
+	filePath := filepath.Join(t.TempDir(), "test-file")
+	require.NoError(t, os.WriteFile(filePath, nil, 0600))
+
+	tp := &tracingpolicy.GenericTracingPolicy{
+		Metadata: v1.ObjectMeta{Name: "kprobe-all-selectors"},
+		Spec: v1alpha1.TracingPolicySpec{
+			KProbes: []v1alpha1.KProbeSpec{{
+				Call: "security_file_open",
+				Args: []v1alpha1.KProbeArg{{Index: 0, Type: "file"}},
+				Selectors: []v1alpha1.KProbeSelector{{
+					MatchPIDs: []v1alpha1.PIDSelector{{
+						Operator: "In",
+						Values:   []uint32{observertesthelper.GetMyPid()},
+					}},
+					MatchArgs: []v1alpha1.ArgSelector{{
+						Index:    0,
+						Operator: "Equal",
+						Values:   []string{filePath},
+					}},
+				}},
+			}},
+		},
+	}
+	sens, err := sensors.SensorsFromPolicy(tp, policyfilter.NoFilterID)
+	require.NoError(t, err)
+	require.Len(t, sens, 1)
+	sensor := sens[0].(*sensors.Sensor)
+	require.Len(t, sensor.Progs, 1)
+	load := sensor.Progs[0]
+	require.Equal(t, "generic_kprobe", load.Type)
+	load.RewriteConstants = nil // Do not override selector constants.
+	tus.LoadSensor(t, sensor)
+	require.Nil(t, load.RewriteConstants)
+
+	var events int
+	ops := func() {
+		f, err := os.Open(filePath)
+		if assert.NoError(t, err) {
+			assert.NoError(t, f.Close())
+		}
+	}
+	handler := func(ev notify.Message) error {
+		if kp, ok := ev.(*tracing.MsgGenericKprobeUnix); ok {
+			require.Equal(t, "security_file_open", kp.FuncName)
+			require.Len(t, kp.Args, 1)
+			require.Equal(t, filePath, kp.Args[0].(tracingapi.MsgGenericKprobeArgFile).Value)
+			events++
+		}
+		return nil
+	}
+	perfring.RunTest(t, ctx, ops, handler)
+	require.Equal(t, 1, events)
 }

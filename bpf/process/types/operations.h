@@ -46,6 +46,14 @@ enum {
 	// range
 	op_in_range = 31,
 	op_notin_range = 32,
+	// match substring
+	op_substring = 33,
+	op_substring_igncase = 34,
+	// CEL expression
+	op_cel_expr = 35,
+	// file type
+	op_filter_file_type = 36,
+	op_filter_not_file_type = 37,
 };
 
 #endif // __OPERATIONS_H__

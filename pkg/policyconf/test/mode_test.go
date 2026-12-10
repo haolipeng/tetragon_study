@@ -16,6 +16,7 @@ import (
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/build"
 	"github.com/cilium/tetragon/pkg/grpc/tracing"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
 	"github.com/cilium/tetragon/pkg/logger"
@@ -37,6 +38,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestModeSigKill(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
 	if !bpf.HasSignalHelper() {
 		t.Skip("skipping test, bpf_send_signal helper not available")
 	}
@@ -134,6 +136,8 @@ func TestModeSigKill(t *testing.T) {
 }
 
 func TestModeEnforcer(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
+
 	// NB: the policy below checks for both enforcer and override at the same time, which is why
 	// we need both (and, also, why fmod_ret is not enough)
 	if !bpf.HasSignalHelper() {
@@ -210,7 +214,7 @@ func TestModeEnforcer(t *testing.T) {
 		statsChecker.Check()
 		require.NoError(t, cmdErr)
 		require.Equal(t, 1, cnt[1], "count=%v", cnt)
-		enfDump, enfDumpErr := stracing.DumpEnforcerMap(polName, polNamespace)
+		enfDump, enfDumpErr := stracing.DumpEnforcerMap(polName, polNamespace, tp.TpDomain())
 		require.NoError(t, enfDumpErr)
 		require.Len(t, enfDump, 1)
 		require.Contains(t, cmdOut, "operation not permitted")
@@ -222,7 +226,7 @@ func TestModeEnforcer(t *testing.T) {
 	}
 
 	resetEnforcerMap := func() {
-		err := stracing.ResetEnforcerMap(t, polName, polNamespace)
+		err := stracing.ResetEnforcerMap(t, polName, polNamespace, tp.TpDomain())
 		require.NoError(t, err)
 	}
 
@@ -247,7 +251,7 @@ func TestModeEnforcer(t *testing.T) {
 		require.NoError(t, cmdErr)
 		require.Equal(t, 1, cnt[1], "count=%v", cnt)
 		require.NotContains(t, cmdOut, "operation not permitted")
-		enfDump, enfDumpErr := stracing.DumpEnforcerMap(polName, polNamespace)
+		enfDump, enfDumpErr := stracing.DumpEnforcerMap(polName, polNamespace, tp.TpDomain())
 		require.NoError(t, enfDumpErr)
 		require.Empty(t, enfDump)
 	}
@@ -263,6 +267,8 @@ func TestModeEnforcer(t *testing.T) {
 }
 
 func TestModeMonitorOnly(t *testing.T) {
+	build.SkipIfK8sDisabled(t)
+
 	testutils.CaptureLog(t, logger.GetLogger())
 
 	ctx := t.Context()
@@ -301,6 +307,7 @@ func TestModeMonitorOnly(t *testing.T) {
 		Name:      polName,
 		Namespace: polNamespace,
 		Mode:      &newMode,
+		Domain:    tp.TpDomain(),
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "unexpected mode")
@@ -315,6 +322,7 @@ func TestModeMonitorOnly(t *testing.T) {
 		Name:      polName,
 		Namespace: polNamespace,
 		Mode:      &newMode,
+		Domain:    tp.TpDomain(),
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "monitor only")
@@ -329,6 +337,7 @@ func TestModeMonitorOnly(t *testing.T) {
 		Name:      polName,
 		Namespace: polNamespace,
 		Mode:      &newMode,
+		Domain:    tp.TpDomain(),
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "monitor only")

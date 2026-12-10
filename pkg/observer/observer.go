@@ -4,19 +4,18 @@
 package observer
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/ops"
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/logger"
@@ -31,14 +30,14 @@ import (
 )
 
 var (
-	eventHandler = make(map[uint8]func(r *bytes.Reader) ([]Event, error))
+	eventHandler = make(map[uint8]func(r *api.BPFReader) ([]Event, error))
 
 	observerList []*Observer
 )
 
 type Event notify.Message
 
-func RegisterEventHandlerAtInit(ev uint8, handler func(r *bytes.Reader) ([]Event, error)) {
+func RegisterEventHandlerAtInit(ev uint8, handler func(r *api.BPFReader) ([]Event, error)) {
 	eventHandler[ev] = handler
 }
 
@@ -95,7 +94,7 @@ func HandlePerfData(data []byte) (byte, []Event, *HandlePerfError) {
 		}
 	}
 	op := data[0]
-	r := bytes.NewReader(data)
+	r := api.NewBPFReader(data)
 	// These ops handlers are registered by RegisterEventHandlerAtInit().
 	handler, ok := eventHandler[op]
 	if !ok {
@@ -124,7 +123,13 @@ func (k *Observer) receiveEvent(data []byte) {
 	}
 
 	op, events, err := HandlePerfData(data)
-	opcodemetrics.OpTotalInc(ops.OpCode(op))
+
+	metricsEnabled := option.Config.MetricsServer != ""
+
+	if metricsEnabled {
+		opcodemetrics.OpTotalInc(ops.OpCode(op))
+	}
+
 	if err != nil {
 		errormetrics.HandlerErrorsInc(ops.OpCode(op), err.kind)
 		switch err.kind {
@@ -137,8 +142,8 @@ func (k *Observer) receiveEvent(data []byte) {
 	for _, event := range events {
 		k.observerListeners(event)
 	}
-	if option.Config.EnableMsgHandlingLatency {
-		opcodemetrics.LatencyStats.WithLabelValues(strconv.FormatUint(uint64(op), 10)).Observe(float64(time.Since(timer).Microseconds()))
+	if metricsEnabled && option.Config.EnableMsgHandlingLatency {
+		opcodemetrics.GetLatencyStats(ops.OpCode(op)).Observe(float64(time.Since(timer).Microseconds()))
 	}
 }
 

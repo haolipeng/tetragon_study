@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"uuid"
 
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/cgroups"
@@ -29,7 +30,6 @@ import (
 	tus "github.com/cilium/tetragon/pkg/testutils/sensors"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -98,7 +98,7 @@ func (pft *Tester) AddPolicy(t *testing.T, ctx context.Context, tp *tracingpolic
 	require.NoError(t, err)
 	err = pft.Pfstate.AddPodContainer(
 		policyfilter.PodID(uuid.New()),
-		tracingpolicy.Namespace(tp), "workload", "kind", nil,
+		tp.TpNamespace(), nil,
 		"pod-container", policyfilter.CgroupID(pft.CgID), podhelpers.ContainerInfo{Name: "container-name", Repo: "container-repo"})
 	require.NoError(t, err)
 
@@ -113,6 +113,6 @@ func (pft *Tester) AddPolicy(t *testing.T, ctx context.Context, tp *tracingpolic
 	}
 
 	t.Cleanup(func() {
-		pft.SensorMgr.DeleteTracingPolicy(ctx, tp.TpName(), tracingpolicy.Namespace(tp))
+		pft.SensorMgr.DeleteTracingPolicy(ctx, tp.TpName(), tp.TpNamespace(), tp.TpDomain())
 	})
 }

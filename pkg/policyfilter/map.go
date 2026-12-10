@@ -14,6 +14,7 @@ import (
 
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/config"
+	"github.com/cilium/tetragon/pkg/sensors/program"
 )
 
 const (
@@ -23,14 +24,17 @@ const (
 
 // map operations used by policyfilter.
 
-// PfMap is a simple wrapper for ebpf.Map so that we can write methods for it
+// PfMap wraps policy filter maps using program.Map for consistent map lifecycle
+// management and integration with Tetragon's sensor loading infrastructure.
 type PfMap struct {
-	policyMap *ebpf.Map // policy_filter_maps
-	cgroupMap *ebpf.Map // policy_filter_cgroup_maps
+	policyMap *program.Map // policy_filter_maps
+	cgroupMap *program.Map // policy_filter_cgroup_maps
 }
 
-func openMap(spec *ebpf.CollectionSpec, mapName string, innerMaxEntries uint32) (*ebpf.Map, error) {
-	policyMapSpec, ok := spec.Maps[mapName]
+// openMap creates a program.Map from the given spec and pins it to bpffs.
+// It uses program.LoadOrCreatePinnedMap for consistent map lifecycle management.
+func openMap(spec *ebpf.CollectionSpec, mapName string, innerMaxEntries uint32) (*program.Map, error) {
+	mapSpec, ok := spec.Maps[mapName]
 	if !ok {
 		return nil, fmt.Errorf("%s not found in object file", mapName)
 	}
@@ -38,30 +42,41 @@ func openMap(spec *ebpf.CollectionSpec, mapName string, innerMaxEntries uint32) 
 	// bpf-side sets max_entries to 1. Later kernels (5.10) can deal with
 	// inserting a different size of inner-map, but for older kernels, we
 	// fix the spec here.
-	policyMapSpec.InnerMap.MaxEntries = innerMaxEntries
-
-	ret, err := ebpf.NewMap(policyMapSpec)
-	if err != nil {
-		return nil, err
-	}
+	mapSpec.InnerMap.MaxEntries = innerMaxEntries
 
 	mapDir := bpf.MapPrefixPath()
 	pinPath := filepath.Join(mapDir, mapName)
-	os.Remove(pinPath)
-	os.Mkdir(mapDir, os.ModeDir)
 
-	if err := ret.Pin(pinPath); err != nil {
-		ret.Close()
-		return nil, fmt.Errorf("failed to pin policy filter map in %s: %w", pinPath, err)
+	// Remove any existing pinned map to ensure we create a fresh one
+	os.Remove(pinPath)
+	os.MkdirAll(mapDir, 0755)
+
+	// Create the program.Map wrapper
+	m := &program.Map{
+		Name:     mapName,
+		PinPath:  pinPath,
+		Type:     program.MapTypeGlobal,
+		Owner:    true,
+		PinState: program.Idle(),
 	}
 
-	return ret, nil
+	// Set inner max entries for hash-of-hashes maps
+	m.SetInnerMaxEntries(int(innerMaxEntries))
+
+	// Use LoadOrCreatePinnedMap for consistent map handling
+	if err := m.LoadOrCreatePinnedMap(pinPath, mapSpec); err != nil {
+		return nil, fmt.Errorf("failed to load or create pinned map %s: %w", mapName, err)
+	}
+
+	// Register as global map for memory accounting exclusion
+	program.AddGlobalMap(mapName)
+
+	return m, nil
 }
 
-// newMap returns a new policy filter map.
+// newPfMap returns a new policy filter map using program.Map abstraction.
 func newPfMap(enableCgroupMap bool) (PfMap, error) {
 	// use the generic kprobe program, to find the policy filter map spec
-
 	objName, _ := config.GenericKprobeObjs(false)
 	objPath, err := config.FindProgramFile(objName)
 	if err != nil {
@@ -79,37 +94,50 @@ func newPfMap(enableCgroupMap bool) (PfMap, error) {
 
 	if enableCgroupMap {
 		if ret.cgroupMap, err = openMap(spec, CgroupMapName, polMaxPolicies); err != nil {
-			releaseMap(ret.policyMap)
-			return PfMap{}, fmt.Errorf("opening cgroup map %s failed: %w", MapName, err)
+			ret.policyMap.Unload(true)
+			return PfMap{}, fmt.Errorf("opening cgroup map %s failed: %w", CgroupMapName, err)
 		}
+	}
+
+	// Create the reserved entry once at initialization time.
+	allPodsMap, err := ret.newPolicyMap(AllPodsID, nil)
+	if err != nil {
+		ret.release()
+		return PfMap{}, fmt.Errorf("opening all-pods policy map failed: %w", err)
+	}
+
+	// We just initialized allPodsMap but we don't want that now so let's close that.
+	if err := allPodsMap.Inner.Close(); err != nil {
+		ret.release()
+		return PfMap{}, fmt.Errorf("closing all-pods policy map handle failed: %w", err)
 	}
 
 	return ret, nil
 }
 
-func releaseMap(m *ebpf.Map) error {
+// releaseProgramMap releases a program.Map by unloading and unpinning it.
+func releaseProgramMap(m *program.Map) error {
 	// this may happen in the case where the cgroup map is not enabled
 	if m == nil {
 		return nil
 	}
 
-	if err := m.Close(); err != nil {
+	// Unload with unpin=true to remove the bpffs file
+	if err := m.Unload(true); err != nil {
 		return err
 	}
 
-	// nolint:revive // ignore "if-return: redundant if just return error" for clarity
-	if err := m.Unpin(); err != nil {
-		return err
-	}
+	// Remove from global maps registry
+	program.DeleteGlobMap(m.Name)
 
 	return nil
 }
 
-// release closes the policy filter bpf map and remove (unpin) the bpffs file
+// release closes the policy filter bpf maps and removes (unpins) the bpffs files
 func (m PfMap) release() error {
 	return errors.Join(
-		releaseMap(m.policyMap),
-		releaseMap(m.cgroupMap),
+		releaseProgramMap(m.policyMap),
+		releaseProgramMap(m.cgroupMap),
 	)
 }
 
@@ -174,7 +202,23 @@ func addPolicyIDMapping(m *ebpf.Map, polID PolicyID, cgID CgroupID) error {
 	return nil
 }
 
-// addPolicyMap adds and initializes a new policy map
+// policyMapHandle returns the underlying ebpf.Map handle for the policy map.
+func (m PfMap) policyMapHandle() *ebpf.Map {
+	if m.policyMap == nil {
+		return nil
+	}
+	return m.policyMap.MapHandle
+}
+
+// cgroupMapHandle returns the underlying ebpf.Map handle for the cgroup map, or nil if not enabled.
+func (m PfMap) cgroupMapHandle() *ebpf.Map {
+	if m.cgroupMap == nil {
+		return nil
+	}
+	return m.cgroupMap.MapHandle
+}
+
+// newPolicyMap adds and initializes a new policy map
 func (m PfMap) newPolicyMap(polID PolicyID, cgIDs []CgroupID) (polMap, error) {
 	name := fmt.Sprintf("policy_%d_map", polID)
 	innerSpec := &ebpf.MapSpec{
@@ -193,7 +237,7 @@ func (m PfMap) newPolicyMap(polID PolicyID, cgIDs []CgroupID) (polMap, error) {
 	// update inner map with ids
 	ret := polMap{
 		Inner:     inner,
-		cgroupMap: m.cgroupMap,
+		cgroupMap: m.cgroupMapHandle(),
 	}
 	if err := ret.addCgroupIDs(cgIDs); err != nil {
 		ret.Inner.Close()
@@ -202,19 +246,62 @@ func (m PfMap) newPolicyMap(polID PolicyID, cgIDs []CgroupID) (polMap, error) {
 
 	// update outer map
 	// NB(kkourt): use UpdateNoExist because we expect only a single policy with a given id
-	if err := m.policyMap.Update(polID, uint32(ret.Inner.FD()), ebpf.UpdateNoExist); err != nil {
+	if err := m.policyMap.MapHandle.Update(polID, uint32(ret.Inner.FD()), ebpf.UpdateNoExist); err != nil {
 		ret.Inner.Close()
 		return polMap{}, fmt.Errorf("failed to insert inner policy (id=%d) map: %w", polID, err)
 	}
 
 	// update cgroup map
 	for _, cgID := range cgIDs {
-		if err := addPolicyIDMapping(m.cgroupMap, polID, cgID); err != nil {
+		if err := addPolicyIDMapping(m.cgroupMapHandle(), polID, cgID); err != nil {
 			return polMap{}, fmt.Errorf("failed to update cgroup map: %w", err)
 		}
 	}
 
 	return ret, nil
+}
+
+func (m PfMap) openPolicyMap(polID PolicyID) (polMap, error) {
+	// Reopen an inner policy map from the shared outer map on demand instead of
+	// caching a dedicated handle in PfMap.
+	var innerID uint32
+	if err := m.policyMap.MapHandle.Lookup(&polID, &innerID); err != nil {
+		return polMap{}, fmt.Errorf("failed to lookup policy id %d: %w", polID, err)
+	}
+
+	inner, err := ebpf.NewMapFromID(ebpf.MapID(innerID))
+	if err != nil {
+		return polMap{}, fmt.Errorf("error opening inner map: %w", err)
+	}
+
+	return polMap{
+		Inner:     inner,
+		cgroupMap: m.cgroupMapHandle(),
+	}, nil
+}
+
+func (m PfMap) addCgroupIDsToPolicyMap(polID PolicyID, cgIDs []CgroupID) error {
+	polMap, err := m.openPolicyMap(polID)
+	if err != nil {
+		return err
+	}
+	defer polMap.Inner.Close()
+
+	if err := polMap.addCgroupIDs(cgIDs); err != nil {
+		return err
+	}
+
+	return polMap.addPolicyIDs(polID, cgIDs)
+}
+
+func (m PfMap) delCgroupIDsFromPolicyMap(polID PolicyID, cgIDs []CgroupID) error {
+	polMap, err := m.openPolicyMap(polID)
+	if err != nil {
+		return err
+	}
+	defer polMap.Inner.Close()
+
+	return polMap.delCgroupIDs(polID, cgIDs)
 }
 
 func getMapSize(m *ebpf.Map) (uint32, error) {
@@ -236,7 +323,8 @@ func getMapSize(m *ebpf.Map) (uint32, error) {
 
 func (m PfMap) deletePolicyIDInCgroupMap(polID PolicyID) error {
 	// cgroup map does not exist, so nothing to do here
-	if m.cgroupMap == nil {
+	cgMap := m.cgroupMapHandle()
+	if cgMap == nil {
 		return nil
 	}
 
@@ -244,13 +332,12 @@ func (m PfMap) deletePolicyIDInCgroupMap(polID PolicyID) error {
 	var id uint32
 
 	cgIDs := []CgroupID{}
-	iter := m.cgroupMap.Iterate()
+	iter := cgMap.Iterate()
 	for iter.Next(&key, &id) {
 		inMap, err := ebpf.NewMapFromID(ebpf.MapID(id))
 		if err != nil {
 			return fmt.Errorf("error opening inner map: %w", err)
 		}
-		defer inMap.Close()
 
 		// We don't know if this exists if this does not exist this
 		// will return an error, but this is fine.
@@ -259,6 +346,7 @@ func (m PfMap) deletePolicyIDInCgroupMap(polID PolicyID) error {
 		// now we need to check the size of the inner map
 		// if this is 0 we should also remove the outer entry
 		mapSize, err := getMapSize(inMap)
+		inMap.Close()
 		if err != nil {
 			return fmt.Errorf("error getting inner map size: %w", err)
 		}
@@ -273,7 +361,7 @@ func (m PfMap) deletePolicyIDInCgroupMap(polID PolicyID) error {
 
 	// delete empty outer maps
 	for _, cgID := range cgIDs {
-		if err := m.cgroupMap.Delete(cgID); err != nil {
+		if err := cgMap.Delete(cgID); err != nil {
 			return fmt.Errorf("error deleting outer map entry: %w", err)
 		}
 	}
@@ -332,14 +420,14 @@ func readAll[K PolicyID | CgroupID, V PolicyID | CgroupID](m *ebpf.Map) (map[K]m
 }
 
 func (m PfMap) readAll() (PfMapDump, error) {
-	d, err := readAll[PolicyID, CgroupID](m.policyMap)
+	d, err := readAll[PolicyID, CgroupID](m.policyMap.MapHandle)
 	if err != nil {
 		return PfMapDump{}, fmt.Errorf("error reading direct map: %w", err)
 	}
 
 	var r map[CgroupID]map[PolicyID]struct{}
 	if m.cgroupMap != nil {
-		r, err = readAll[CgroupID, PolicyID](m.cgroupMap)
+		r, err = readAll[CgroupID, PolicyID](m.cgroupMap.MapHandle)
 		if err != nil {
 			return PfMapDump{}, fmt.Errorf("error reading cgroup map: %w", err)
 		}
@@ -387,11 +475,6 @@ func (m polMap) addCgroupIDs(cgIDs []CgroupID) error {
 // delCgroupIDs delete cgroups ids from the policy map
 // todo: use batch operations when supported
 func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
-	// cgroup map does not exist, so nothing to do here
-	if m.cgroupMap == nil {
-		return nil
-	}
-
 	rmRevCgIDs := []CgroupID{}
 	for i, cgID := range cgIDs {
 		if err := m.Inner.Delete(&cgID); err != nil {
@@ -401,6 +484,11 @@ func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
 			}
 		}
 		rmRevCgIDs = append(rmRevCgIDs, cgID)
+	}
+
+	// Without the reverse cgroup map, deleting from the policy map is enough.
+	if m.cgroupMap == nil {
+		return nil
 	}
 
 	// update cgroup map
@@ -414,10 +502,10 @@ func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
 		if err != nil {
 			return fmt.Errorf("error opening inner map: %w", err)
 		}
-		defer inMap.Close()
 
 		var zero uint8
 		if err := inMap.Lookup(polID, &zero); err != nil {
+			inMap.Close()
 			continue
 		}
 
@@ -426,6 +514,7 @@ func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
 
 		// get the inner map size
 		sz, err := getMapSize(inMap)
+		inMap.Close()
 		if err != nil {
 			return fmt.Errorf("error getting inner map size: %w", err)
 		}
@@ -439,6 +528,8 @@ func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
 	return nil
 }
 
+// OpenMap opens an existing pinned policy filter map for read-only access.
+// This is used by CLI tools like `tetra policyfilter dump`.
 func OpenMap(fname string) (PfMap, error) {
 	base := filepath.Base(fname)
 	if base != MapName {
@@ -448,9 +539,18 @@ func OpenMap(fname string) (PfMap, error) {
 	d, err := ebpf.LoadPinnedMap(fname, &ebpf.LoadPinOptions{
 		ReadOnly: true,
 	})
-
 	if err != nil {
 		return PfMap{}, err
+	}
+
+	// Wrap in program.Map for consistent interface
+	policyProgMap := &program.Map{
+		Name:      MapName,
+		PinPath:   fname,
+		MapHandle: d,
+		Type:      program.MapTypeGlobal,
+		Owner:     false, // Read-only, not owner
+		PinState:  program.Idle(),
 	}
 
 	dir := filepath.Dir(fname)
@@ -459,22 +559,33 @@ func OpenMap(fname string) (PfMap, error) {
 	// check if the cgroup map exists
 	// the cgroup map may not exist in the case where
 	// enable-policy-filter-cgroup-map is false
-	var r *ebpf.Map
+	var cgroupProgMap *program.Map
 	if _, err := os.Stat(cgroupMapPath); err == nil {
-		r, err = ebpf.LoadPinnedMap(cgroupMapPath, &ebpf.LoadPinOptions{
+		r, err := ebpf.LoadPinnedMap(cgroupMapPath, &ebpf.LoadPinOptions{
 			ReadOnly: true,
 		})
 		if err != nil {
 			d.Close()
 			return PfMap{}, err
 		}
+		cgroupProgMap = &program.Map{
+			Name:      CgroupMapName,
+			PinPath:   cgroupMapPath,
+			MapHandle: r,
+			Type:      program.MapTypeGlobal,
+			Owner:     false, // Read-only, not owner
+			PinState:  program.Idle(),
+		}
 	}
 
-	return PfMap{policyMap: d, cgroupMap: r}, err
+	return PfMap{policyMap: policyProgMap, cgroupMap: cgroupProgMap}, nil
 }
 
+// Close closes the policy filter maps.
 func (m PfMap) Close() {
-	m.policyMap.Close()
+	if m.policyMap != nil {
+		m.policyMap.Close()
+	}
 	if m.cgroupMap != nil {
 		m.cgroupMap.Close()
 	}
@@ -488,7 +599,7 @@ func (m PfMap) AddCgroup(polID PolicyID, cgID CgroupID) error {
 	// direct map update
 	var innerID uint32
 
-	if err := m.policyMap.Lookup(&polID, &innerID); err != nil {
+	if err := m.policyMap.MapHandle.Lookup(&polID, &innerID); err != nil {
 		return fmt.Errorf("failed to lookup policy id %d: %w", polID, err)
 	}
 
@@ -498,13 +609,12 @@ func (m PfMap) AddCgroup(polID PolicyID, cgID CgroupID) error {
 	}
 	defer inMap.Close()
 
-	val := uint8(0)
-	if err := inMap.Update(&cgID, &val, ebpf.UpdateAny); err != nil {
+	if err := inMap.Update(&cgID, new(uint8(0)), ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("error updating inner map: %w", err)
 	}
 
 	// cgroup map update
-	if err := addPolicyIDMapping(m.cgroupMap, polID, cgID); err != nil {
+	if err := addPolicyIDMapping(m.cgroupMapHandle(), polID, cgID); err != nil {
 		return fmt.Errorf("error updating cgroup map: %w", err)
 	}
 

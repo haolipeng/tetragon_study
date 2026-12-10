@@ -7,26 +7,30 @@ package tracing
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"strings"
 
 	"github.com/cilium/ebpf"
+	ciliumbtf "github.com/cilium/ebpf/btf"
 
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
 
+	tetragonapi "github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/ops"
 	"github.com/cilium/tetragon/pkg/api/processapi"
 	api "github.com/cilium/tetragon/pkg/api/tracingapi"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/btf"
 	"github.com/cilium/tetragon/pkg/cgtracker"
 	"github.com/cilium/tetragon/pkg/config"
 	gt "github.com/cilium/tetragon/pkg/generictypes"
 	"github.com/cilium/tetragon/pkg/grpc/tracing"
 	"github.com/cilium/tetragon/pkg/idtable"
-	"github.com/cilium/tetragon/pkg/kernels"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
 	"github.com/cilium/tetragon/pkg/observer"
@@ -37,6 +41,8 @@ import (
 	"github.com/cilium/tetragon/pkg/sensors/base"
 	"github.com/cilium/tetragon/pkg/sensors/program"
 )
+
+const lsmCoreLabel = "lsm/generic_lsm_core"
 
 type observerLsmSensor struct {
 	name string
@@ -71,10 +77,24 @@ type genericLsm struct {
 	tags []string
 	// is IMA hash collector program needed to load
 	imaProgLoad bool
+	// is the ratelimit map needed
+	hasRateLimit bool
+	// does any selector use the Override action
+	hasOverride bool
+	// instance identifier to mitigate duplicate hooks at same location
+	instance InstanceID
 }
 
 func (g *genericLsm) SetID(id idtable.EntryID) {
 	g.tableId = id
+}
+
+func (g *genericLsm) LogAttrs(level slog.Level, msg string, attrs ...slog.Attr) {
+	attrs = append(attrs,
+		slog.Attr{Key: "policy_name", Value: slog.StringValue(g.policyName)},
+		slog.Attr{Key: "hook", Value: slog.StringValue(g.hook)},
+	)
+	logger.GetLogger().LogAttrs(context.Background(), level, msg, attrs...)
 }
 
 func genericLsmTableGet(id idtable.EntryID) (*genericLsm, error) {
@@ -95,7 +115,9 @@ func (k *observerLsmSensor) LoadProbe(args sensors.LoadProbeArgs) error {
 		if err != nil {
 			return err
 		}
-		args.Load.MapLoad = append(args.Load.MapLoad, selectorsMaploads(gl.selectors, 0)...)
+		if args.Load.Label == lsmCoreLabel {
+			args.Load.MapLoad = append(args.Load.MapLoad, selectorsMaploads(args.Load, gl.selectors, 0, gl.tableId.ID)...)
+		}
 		var configData bytes.Buffer
 		binary.Write(&configData, binary.LittleEndian, gl.config)
 		config := &program.MapLoad{
@@ -118,9 +140,9 @@ func (k *observerLsmSensor) LoadProbe(args sensors.LoadProbeArgs) error {
 	return nil
 }
 
-func handleGenericLsm(r *bytes.Reader) ([]observer.Event, error) {
+func handleGenericLsm(r *tetragonapi.BPFReader) ([]observer.Event, error) {
 	m := api.MsgGenericKprobe{}
-	err := binary.Read(r, binary.LittleEndian, &m)
+	err := tetragonapi.ReadBPFStruct(r, &m)
 	if err != nil {
 		logger.GetLogger().Warn("Failed to read process call msg", logfields.Error, err)
 		return nil, errors.New("failed to read process call msg")
@@ -143,7 +165,7 @@ func handleGenericLsm(r *bytes.Reader) ([]observer.Event, error) {
 
 	// Get argument objects for specific printers/types
 	for _, a := range printers {
-		arg := getArg(r, a)
+		arg := getArg(gl, r, a)
 		// nop or unknown type (already logged)
 		if arg == nil {
 			continue
@@ -153,26 +175,24 @@ func handleGenericLsm(r *bytes.Reader) ([]observer.Event, error) {
 
 	// Get file hashes calculated using IMA
 	if m.Common.Flags&processapi.MSG_COMMON_FLAG_IMA_HASH != 0 {
-		var state int8
-		err := binary.Read(r, binary.LittleEndian, &state)
+		state, err := tetragonapi.ReadIntegerLE[int8](r)
 		if err != nil {
-			logger.GetLogger().Warn("Failed to read IMA hash state", logfields.Error, err)
+			gl.LogAttrs(slog.LevelWarn, "failed to read IMA hash state", slog.Any(logfields.Error, err))
 			return nil, errors.New("failed to read IMA hash state")
 		}
 		if state != 2 {
-			logger.GetLogger().Warn("LSM bpf program chain is violated", logfields.Error, err)
+			gl.LogAttrs(slog.LevelWarn, "LSM bpf program chain is violated", slog.Any(logfields.Error, err))
 			return nil, errors.New("LSM bpf program chain is violated")
 		}
-		var algo int8
-		err = binary.Read(r, binary.LittleEndian, &algo)
+		algo, err := tetragonapi.ReadIntegerLE[int8](r)
 		if err != nil {
-			logger.GetLogger().Warn("Failed to read IMA hash algorithm", logfields.Error, err)
+			gl.LogAttrs(slog.LevelWarn, "failed to read IMA hash algorithm", slog.Any(logfields.Error, err))
 			return nil, errors.New("failed to read IMA hash algorithm")
 		}
 		unix.ImaHash.Algo = int32(algo)
-		err = binary.Read(r, binary.LittleEndian, &unix.ImaHash.Hash)
+		err = tetragonapi.ReadBPFStruct(r, &unix.ImaHash.Hash)
 		if err != nil {
-			logger.GetLogger().Warn("Failed to read IMA hash value", logfields.Error, err)
+			gl.LogAttrs(slog.LevelWarn, "failed to read IMA hash value", slog.Any(logfields.Error, err))
 			return nil, errors.New("failed to read IMA hash value")
 		}
 	}
@@ -181,10 +201,10 @@ func handleGenericLsm(r *bytes.Reader) ([]observer.Event, error) {
 }
 
 func isValidLsmSelectors(selectors []v1alpha1.KProbeSelector) error {
+	if err := validateNoReturnSelectors(selectors, "lsm hooks"); err != nil {
+		return err
+	}
 	for _, s := range selectors {
-		if len(s.MatchReturnArgs) > 0 {
-			return errors.New("MatchReturnArgs selector is not supported")
-		}
 		if len(s.MatchActions) > 0 {
 			for _, a := range s.MatchActions {
 				switch strings.ToLower(a.Action) {
@@ -192,6 +212,7 @@ func isValidLsmSelectors(selectors []v1alpha1.KProbeSelector) error {
 				case "signal":
 				case "nopost":
 				case "override":
+				case "updatestate":
 					continue
 				case "post":
 					if a.KernelStackTrace || a.UserStackTrace {
@@ -206,14 +227,81 @@ func isValidLsmSelectors(selectors []v1alpha1.KProbeSelector) error {
 	return nil
 }
 
-type addLsmIn struct {
-	sensorPath string
-	policyName string
-	policyID   policyfilter.PolicyID
-	selMaps    *selectors.KernelSelectorMaps
+func validateLsmArg(j int, a *v1alpha1.KProbeArg) error {
+	if a.Index >= api.MaxAccessibleArgs {
+		return fmt.Errorf("args[%d]: arg type %s index %d out of bounds",
+			j, a.Type, a.Index)
+	}
+
+	argType := gt.GenericTypeFromString(a.Type)
+	if argType == gt.GenericInvalidType && a.Resolve == "" {
+		return fmt.Errorf("args[%d]: type '%s' unsupported", j, a.Type)
+	}
+	return nil
 }
 
-func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err error) {
+func lsmHookBTFName(hook string) string {
+	return "bpf_lsm_" + hook
+}
+
+// preValidateLsm pre-validates a single LSM hook spec by checking
+// that the hook exists in BTF and that arguments and selectors are valid.
+func preValidateLsm(f *v1alpha1.LsmHookSpec) error {
+	if f.Hook == "" {
+		return errors.New("lsm hook name is empty")
+	}
+
+	// Validate selectors
+	if err := isValidLsmSelectors(f.Selectors); err != nil {
+		return fmt.Errorf("invalid selectors: %w", err)
+	}
+
+	// Validate the hook exists in BTF by looking up bpf_lsm_<hook>
+	btfFunc := lsmHookBTFName(f.Hook)
+	spec, err := btf.NewBTF()
+	if err != nil {
+		return fmt.Errorf("failed to load BTF: %w", err)
+	}
+
+	var fn *ciliumbtf.Func
+	if err := spec.TypeByName(btfFunc, &fn); err != nil {
+		return fmt.Errorf("lsm hook %q not found in BTF (looked up %q): %w, "+
+			"please check if the hook exists or if your kernel supports BTF for lsm hooks, "+
+			"as an alternative, consider switching to kprobes", f.Hook, btfFunc, err)
+	}
+
+	// Validate argument indices and types
+	for j, a := range f.Args {
+		if err := validateLsmArg(j, &a); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// preValidateLsmHooks pre-validates the semantics of LSM hook specs.
+// It checks that the kernel supports BPF LSM, that each hook exists in BTF,
+// and that arguments and selectors are valid.
+func preValidateLsmHooks(lsmHooks []v1alpha1.LsmHookSpec) error {
+	for i := range lsmHooks {
+		if err := preValidateLsm(&lsmHooks[i]); err != nil {
+			return fmt.Errorf("error in spec.lsmHooks[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+type addLsmIn struct {
+	sensorPath        string
+	policyName        string
+	policyID          policyfilter.PolicyID
+	stateIDs          map[string]uint32
+	selMaps           *selectors.KernelSelectorMaps
+	selectorStatsBase uint32
+}
+
+func addLsm(f *v1alpha1.LsmHookSpec, instance InstanceID, in *addLsmIn) (id idtable.EntryID, err error) {
 	var argSigPrinters []argPrinter
 	var argsBTFSet [api.MaxArgsSupported]bool
 	var allBTFArgs [api.EventConfigMaxArgs][api.MaxBTFArgDepth]api.ConfigBTFArg
@@ -228,6 +316,7 @@ func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err erro
 
 	eventConfig := initEventConfig()
 	eventConfig.PolicyID = uint32(in.policyID)
+	eventConfig.SelStatsBase = in.selectorStatsBase
 
 	msgField, err := getPolicyMessage(f.Message)
 	if errors.Is(err, ErrMsgSyntaxShort) || errors.Is(err, ErrMsgSyntaxEscape) {
@@ -249,7 +338,7 @@ func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err erro
 			if !bpf.HasProgramLargeSize() {
 				return errFn(errors.New("error: Resolve flag can't be used for your kernel version. Please update to version 5.4 or higher or disable Resolve flag"))
 			}
-			lastBTFType, btfArg, err := resolveBTFArg("bpf_lsm_"+f.Hook, &a, false)
+			lastBTFType, btfArg, err := resolveBTFArg(lsmHookBTFName(f.Hook), &a, false)
 			if err != nil {
 				return errFn(fmt.Errorf("error on hook %q for index %d : %w", f.Hook, a.Index, err))
 			}
@@ -257,8 +346,8 @@ func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err erro
 			argType = findTypeFromBTFType(&a, lastBTFType)
 		}
 
-		if argType == gt.GenericInvalidType {
-			return errFn(fmt.Errorf("Arg(%d) type '%s' unsupported", j, a.Type))
+		if err := validateLsmArg(j, &a); err != nil {
+			return errFn(err)
 		}
 
 		if a.MaxData {
@@ -273,10 +362,7 @@ func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err erro
 		if err != nil {
 			return errFn(err)
 		}
-		if a.Index > 4 {
-			return errFn(fmt.Errorf("error add arg: ArgType %s Index %d out of bounds",
-				a.Type, int(a.Index)))
-		}
+		// argument index is already validated by validateLsmArg above
 		eventConfig.ArgType[j] = int32(argType)
 		eventConfig.ArgMeta[j] = uint32(argMValue)
 		eventConfig.ArgIndex[j] = int32(a.Index)
@@ -304,7 +390,10 @@ func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err erro
 		message:     msgField,
 		tags:        tagsField,
 		imaProgLoad: false,
+		instance:    instance,
 	}
+	lsmEntry.hasRateLimit = selectors.HasRateLimit(f.Selectors)
+	lsmEntry.hasOverride = selectors.HasOverride(f.Selectors)
 
 	for _, sel := range f.Selectors {
 		for _, action := range sel.MatchActions {
@@ -321,6 +410,7 @@ func addLsm(f *v1alpha1.LsmHookSpec, in *addLsmIn) (id idtable.EntryID, err erro
 		Args:      f.Args,
 		Data:      []v1alpha1.KProbeArg{},
 		Maps:      in.selMaps,
+		StateIDs:  in.stateIDs,
 	})
 	if err != nil {
 		return errFn(err)
@@ -355,11 +445,24 @@ func createGenericLsmSensor(
 		sensorPath: name,
 		policyID:   polInfo.policyID,
 		policyName: polInfo.name,
+		stateIDs:   polInfo.stateIDs,
 		selMaps:    selMaps,
 	}
 
+	var selectorStatsBase uint32
+	dups := NewDupInstance()
 	for _, hook := range lsmHooks {
-		id, err := addLsm(&hook, &in)
+		if err := appendMacrosSelectors(hook.Selectors, spec.SelectorsMacros); err != nil {
+			return nil, fmt.Errorf("append macros selectors: %w", err)
+		}
+		if err := validateSubStringSelectorFeatures(hook.Selectors); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+
+		in.selectorStatsBase = selectorStatsBase
+		selectorStatsBase += uint32(len(hook.Selectors))
+
+		id, err := addLsm(&hook, dups.GetID(hook.Hook), &in)
 		if err != nil {
 			return nil, err
 		}
@@ -384,9 +487,12 @@ func createGenericLsmSensor(
 	}
 
 	return &sensors.Sensor{
-		Name:  name,
-		Progs: progs,
-		Maps:  maps,
+		Name:      name,
+		Progs:     progs,
+		Maps:      maps,
+		Policy:    polInfo.name,
+		Namespace: polInfo.namespace,
+		Domain:    polInfo.domain,
 		DestroyHook: func() error {
 			var errs error
 			for _, id := range ids {
@@ -407,8 +513,6 @@ func createGenericLsmSensor(
 			}
 			return errs
 		},
-		Policy:    polInfo.name,
-		Namespace: polInfo.namespace,
 	}, nil
 }
 
@@ -452,8 +556,8 @@ func imaProgName(lsmEntry *genericLsm) (string, string) {
 
 func createLsmSensorFromEntry(polInfo *policyInfo, lsmEntry *genericLsm,
 	progs []*program.Program, maps []*program.Map) ([]*program.Program, []*program.Map) {
-
 	loadProgCoreName, loadProgOutputName := config.GenericLsmObjs()
+	pinName := lsmEntry.instance.PinProg(lsmEntry.hook)
 
 	/* We need to load LSM programs in the following order:
 	   1. bpf_generic_lsm_output
@@ -464,7 +568,7 @@ func createLsmSensorFromEntry(polInfo *policyInfo, lsmEntry *genericLsm,
 		path.Join(option.Config.HubbleLib, loadProgOutputName),
 		lsmEntry.hook,
 		"lsm/generic_lsm_output",
-		lsmEntry.hook,
+		pinName+"_out",
 		"generic_lsm").
 		SetLoaderData(lsmEntry.tableId).
 		SetPolicy(lsmEntry.policyName)
@@ -473,8 +577,8 @@ func createLsmSensorFromEntry(polInfo *policyInfo, lsmEntry *genericLsm,
 	load := program.Builder(
 		path.Join(option.Config.HubbleLib, loadProgCoreName),
 		lsmEntry.hook,
-		"lsm/generic_lsm_core",
-		lsmEntry.hook,
+		lsmCoreLabel,
+		pinName+"_core",
 		"generic_lsm").
 		SetLoaderData(lsmEntry.tableId).
 		SetPolicy(lsmEntry.policyName)
@@ -488,17 +592,13 @@ func createLsmSensorFromEntry(polInfo *policyInfo, lsmEntry *genericLsm,
 				path.Join(option.Config.HubbleLib, loadProgImaName),
 				lsmEntry.hook,
 				"lsm.s/generic_lsm_ima_"+loadProgImaType,
-				lsmEntry.hook,
+				pinName+"_ima",
 				"generic_lsm").
 				SetLoaderData(lsmEntry.tableId).
 				SetPolicy(lsmEntry.policyName)
 			progs = append(progs, loadIma)
-			imaHashMap := program.MapBuilderProgram("ima_hash_map", loadIma)
+			imaHashMap := program.MapBuilderSensor("ima_hash_map", loadIma, load, loadOutput)
 			maps = append(maps, imaHashMap)
-			imaHashMapOutput := program.MapBuilderProgram("ima_hash_map", loadOutput)
-			maps = append(maps, imaHashMapOutput)
-			imaHashMapCore := program.MapBuilderProgram("ima_hash_map", load)
-			maps = append(maps, imaHashMapCore)
 		} else {
 			logger.GetLogger().
 				Warn("IMA hash calculation is not supported for this hook: " + lsmEntry.hook)
@@ -516,30 +616,34 @@ func createLsmSensorFromEntry(polInfo *policyInfo, lsmEntry *genericLsm,
 	filterMap := program.MapBuilderProgram("filter_map", load)
 	maps = append(maps, filterMap)
 
-	maps = append(maps, filterMapsForLsm(load, lsmEntry)...)
+	workloadsMap := program.MapBuilderProgram("workloads_map", load)
+	maps = append(maps, workloadsMap)
 
-	callHeap := program.MapBuilderProgram("process_call_heap", load)
-	maps = append(maps, callHeap)
-	callHeapOutput := program.MapBuilderProgram("process_call_heap", loadOutput)
-	maps = append(maps, callHeapOutput)
+	maps = append(maps, createSelectorMaps(load, lsmEntry.selectors, len(lsmEntry.selectors.SubStrings()), matchBinariesMaxEntries(lsmEntry.selectors))...)
 
-	selMatchBinariesMap := program.MapBuilderProgram("tg_mb_sel_opts", load)
-	maps = append(maps, selMatchBinariesMap)
-
-	matchBinariesPaths := program.MapBuilderProgram("tg_mb_paths", load)
-	if !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		matchBinariesPaths.SetInnerMaxEntries(lsmEntry.selectors.MatchBinariesPathsMaxEntries())
+	ratelimitMap := program.MapBuilderProgram("ratelimit_map", load)
+	if lsmEntry.hasRateLimit {
+		ratelimitMap.SetMaxEntries(ratelimitMapMaxEntries)
 	}
-	maps = append(maps, matchBinariesPaths)
+	maps = append(maps, ratelimitMap)
 
-	overrideTasksMap := program.MapBuilderProgram("override_tasks", load)
+	maps = append(maps, getHeapMaps("lsm_", option.Config.LsmHeapSize, polInfo.specOpts.LsmHeapSize, load, loadOutput)...)
+
+	// The core program stores the override error and the output program
+	// consumes it, so both use one map. It holds one entry per task with a
+	// pending override and must be sized like the kprobe one.
+	overrideTasksMap := program.MapBuilderProgram("override_tasks", load, loadOutput)
+	if lsmEntry.hasOverride {
+		overrideTasksMap.SetMaxEntries(overrideMapMaxEntries)
+	}
 	maps = append(maps, overrideTasksMap)
-	overrideTasksMapOutput := program.MapBuilderProgram("override_tasks", loadOutput)
-	maps = append(maps, overrideTasksMapOutput)
 
-	maps = append(maps, polInfo.policyConfMap(load), polInfo.policyStatsMap(load))
+	maps = append(maps, polInfo.policyConfMap(load), polInfo.selectorStatsMap(load))
+	// The output program counts posted events in the selector stats.
+	maps = append(maps, polInfo.selectorStatsMap(loadOutput))
+	if len(polInfo.stateIDs) != 0 {
+		maps = append(maps, polInfo.policyStateMap(load))
+	}
 
 	if option.Config.EnableCgTrackerID {
 		maps = append(maps, program.MapUser(cgtracker.MapName, load))
@@ -548,72 +652,4 @@ func createLsmSensorFromEntry(polInfo *policyInfo, lsmEntry *genericLsm,
 	logger.GetLogger().
 		Info(fmt.Sprintf("Added generic lsm sensor: %s -> %s", load.Name, load.Attach))
 	return progs, maps
-}
-
-func filterMapsForLsm(load *program.Program, lsmEntry *genericLsm) []*program.Map {
-	var maps []*program.Map
-
-	argFilterMaps := program.MapBuilderProgram("argfilter_maps", load)
-	if !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := lsmEntry.selectors.ValueMapsMaxEntries()
-		argFilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, argFilterMaps)
-
-	addr4FilterMaps := program.MapBuilderProgram("addr4lpm_maps", load)
-	if !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := lsmEntry.selectors.Addr4MapsMaxEntries()
-		addr4FilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, addr4FilterMaps)
-
-	addr6FilterMaps := program.MapBuilderProgram("addr6lpm_maps", load)
-	if !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := lsmEntry.selectors.Addr6MapsMaxEntries()
-		addr6FilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, addr6FilterMaps)
-
-	var stringFilterMap [selectors.StringMapsNumSubMaps]*program.Map
-	numSubMaps := selectors.StringMapsNumSubMaps
-	if !kernels.MinKernelVersion("5.11") {
-		numSubMaps = selectors.StringMapsNumSubMapsSmall
-	}
-
-	for stringMapIndex := range numSubMaps {
-		stringFilterMap[stringMapIndex] = program.MapBuilderProgram(fmt.Sprintf("string_maps_%d", stringMapIndex), load)
-		if !kernels.MinKernelVersion("5.9") {
-			// Versions before 5.9 do not allow inner maps to have different sizes.
-			// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-			maxEntries := lsmEntry.selectors.StringMapsMaxEntries(stringMapIndex)
-			stringFilterMap[stringMapIndex].SetInnerMaxEntries(maxEntries)
-		}
-		maps = append(maps, stringFilterMap[stringMapIndex])
-	}
-
-	stringPrefixFilterMaps := program.MapBuilderProgram("string_prefix_maps", load)
-	if !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := lsmEntry.selectors.StringPrefixMapsMaxEntries()
-		stringPrefixFilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, stringPrefixFilterMaps)
-
-	stringPostfixFilterMaps := program.MapBuilderProgram("string_postfix_maps", load)
-	if !kernels.MinKernelVersion("5.9") {
-		// Versions before 5.9 do not allow inner maps to have different sizes.
-		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
-		maxEntries := lsmEntry.selectors.StringPostfixMapsMaxEntries()
-		stringPostfixFilterMaps.SetInnerMaxEntries(maxEntries)
-	}
-	maps = append(maps, stringPostfixFilterMaps)
-
-	return maps
 }

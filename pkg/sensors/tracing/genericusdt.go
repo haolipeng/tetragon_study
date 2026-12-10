@@ -7,10 +7,14 @@ package tracing
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"path"
+	"path/filepath"
 
 	"github.com/cilium/ebpf"
 
@@ -18,6 +22,7 @@ import (
 
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
 
+	tetragonapi "github.com/cilium/tetragon/pkg/api"
 	"github.com/cilium/tetragon/pkg/api/ops"
 	api "github.com/cilium/tetragon/pkg/api/tracingapi"
 	"github.com/cilium/tetragon/pkg/bpf"
@@ -30,6 +35,7 @@ import (
 	"github.com/cilium/tetragon/pkg/logger/logfields"
 	"github.com/cilium/tetragon/pkg/observer"
 	"github.com/cilium/tetragon/pkg/option"
+	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/selectors"
 	"github.com/cilium/tetragon/pkg/sensors"
 	"github.com/cilium/tetragon/pkg/sensors/base"
@@ -38,6 +44,13 @@ import (
 
 type observerUsdtSensor struct {
 	name string
+}
+
+type usdtHas struct {
+	sleepableOffload bool
+	sleepablePreload bool
+	uprobeHeapSize   int
+	rateLimit        bool
 }
 
 var (
@@ -65,6 +78,14 @@ func (g *genericUsdt) SetID(id idtable.EntryID) {
 	g.tableId = id
 }
 
+func (g *genericUsdt) LogAttrs(level slog.Level, msg string, attrs ...slog.Attr) {
+	attrs = append(attrs,
+		slog.Attr{Key: "policy_name", Value: slog.StringValue(g.policyName)},
+		slog.Attr{Key: "path", Value: slog.StringValue(g.path)},
+	)
+	logger.GetLogger().LogAttrs(context.Background(), level, msg, attrs...)
+}
+
 func init() {
 	usdt := &observerUsdtSensor{
 		name: "usdt sensor",
@@ -86,45 +107,109 @@ func genericUsdtTableGet(id idtable.EntryID) (*genericUsdt, error) {
 }
 
 type addUsdtIn struct {
-	sensorPath string
-	policyName string
-	useMulti   bool
+	sensorPath        string
+	policyName        string
+	policyID          policyfilter.PolicyID
+	stateIDs          map[string]uint32
+	useMulti          bool
+	selMaps           *selectors.KernelSelectorMaps
+	selectorStatsBase uint32
+}
+
+func cleanupUsdtEntries(ids []idtable.EntryID) error {
+	var errs error
+
+	for _, id := range ids {
+		usdtEntry, err := genericUsdtTableGet(id)
+		if err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		if err = selectors.CleanupKernelSelectorState(usdtEntry.selectors); err != nil {
+			errs = errors.Join(errs, err)
+		}
+
+		_, err = usdtTable.RemoveEntry(id)
+		if err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+
+	return errs
 }
 
 func createGenericUsdtSensor(
 	spec *v1alpha1.TracingPolicySpec,
 	name string,
 	polInfo *policyInfo,
-) (*sensors.Sensor, error) {
+) (retSensor *sensors.Sensor, retError error) {
 	var (
 		progs []*program.Program
 		maps  []*program.Map
 		ids   []idtable.EntryID
 		err   error
+		has   usdtHas
 	)
 
 	in := addUsdtIn{
 		sensorPath: name,
 		policyName: polInfo.name,
+		policyID:   polInfo.policyID,
+		stateIDs:   polInfo.stateIDs,
 		useMulti:   !polInfo.specOpts.DisableUprobeMulti && bpf.HasUprobeMulti(),
 	}
+	if in.useMulti {
+		in.selMaps = &selectors.KernelSelectorMaps{}
+	}
+
+	// user process_call_heap override
+	has.uprobeHeapSize = polInfo.specOpts.UprobeHeapSize
 
 	hasSetAction := false
 
+	defer func() {
+		if retError != nil {
+			if cleanupErr := cleanupUsdtEntries(ids); cleanupErr != nil {
+				retError = errors.Join(retError, cleanupErr)
+			}
+		}
+	}()
+
+	var selectorStatsBase uint32
 	for _, usdt := range spec.Usdts {
-		ids, err = addUsdt(&usdt, &in, ids)
+		if err = appendMacrosSelectors(usdt.Selectors, spec.SelectorsMacros); err != nil {
+			return nil, fmt.Errorf("append macros selectors: %w", err)
+		}
+		if err = validateSubStringSelectorFeatures(usdt.Selectors); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+		if err = validateNoReturnSelectors(usdt.Selectors, "usdts"); err != nil {
+			return nil, fmt.Errorf("validate selectors: %w", err)
+		}
+
+		in.selectorStatsBase = selectorStatsBase
+		selectorStatsBase += uint32(len(usdt.Selectors))
+
+		absPath, err := filepath.Abs(usdt.Path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve absolute path for %q: %w", usdt.Path, err)
+		}
+		usdt.Path = absPath
+
+		ids, err = addUsdt(&usdt, &in, ids, &has)
 		if err != nil {
 			return nil, err
 		}
-		hasSetAction = hasSetAction || selectors.HasSet(&usdt)
+		hasSetAction = hasSetAction || selectors.HasSet(usdt.Selectors)
+		has.rateLimit = has.rateLimit || selectors.HasRateLimit(usdt.Selectors)
 	}
 
-	hasSleepableOffload := hasSetAction && config.EnableV61Progs()
+	has.sleepableOffload = hasSetAction && config.EnableV61Progs()
 
 	if in.useMulti {
-		progs, maps, err = createMultiUsdtSensor(ids, polInfo.name, hasSleepableOffload)
+		progs, maps, err = createMultiUsdtSensor(polInfo, ids, has)
 	} else {
-		progs, maps, err = createSingleUsdtSensor(ids, hasSleepableOffload)
+		progs, maps, err = createSingleUsdtSensor(polInfo, ids, has)
 	}
 
 	if err != nil {
@@ -146,12 +231,26 @@ func createGenericUsdtSensor(
 		Maps:      maps,
 		Policy:    polInfo.name,
 		Namespace: polInfo.namespace,
+		Domain:    polInfo.domain,
+		DestroyHook: func() error {
+			return cleanupUsdtEntries(ids)
+		},
 	}, nil
 }
 
-func createMultiUsdtSensor(multiIDs []idtable.EntryID, policyName string, hasSleepableOffload bool) ([]*program.Program, []*program.Map, error) {
+func createMultiUsdtSensor(
+	polInfo *policyInfo, multiIDs []idtable.EntryID, has usdtHas,
+) ([]*program.Program, []*program.Map, error) {
 	var progs []*program.Program
 	var maps []*program.Map
+	var substringMapEntries int
+	if len(multiIDs) > 0 {
+		entry, err := genericUsdtTableGet(multiIDs[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		substringMapEntries = len(entry.selectors.SubStrings())
+	}
 
 	loadProgName := config.GenericUsdtObjs(true)
 
@@ -162,35 +261,66 @@ func createMultiUsdtSensor(multiIDs []idtable.EntryID, policyName string, hasSle
 		"multi_usdt",
 		"generic_usdt").
 		SetLoaderData(multiIDs).
-		SetPolicy(policyName)
+		SetPolicy(polInfo.name)
 
-	load.SleepableOffload = hasSleepableOffload
+	load.SleepableOffload = has.sleepableOffload
+	load.SleepablePreload = has.sleepablePreload
 
 	progs = append(progs, load)
 
 	configMap := program.MapBuilderProgram("config_map", load)
 	tailCalls := program.MapBuilderProgram("usdt_calls", load)
 	filterMap := program.MapBuilderProgram("filter_map", load)
+	workloadsMap := program.MapBuilderProgram("workloads_map", load)
 
-	maps = append(maps, configMap, tailCalls, filterMap)
+	maps = append(maps, getHeapMaps("uprobe_", option.Config.UprobeHeapSize, has.uprobeHeapSize, load)...)
+	maps = append(maps, configMap, tailCalls, filterMap, workloadsMap)
 
 	filterMap.SetMaxEntries(len(multiIDs))
 	configMap.SetMaxEntries(len(multiIDs))
 
-	if hasSleepableOffload {
-		sleepableOffloadMap := program.MapBuilderProgram("write_offload", load)
-		sleepableOffloadMap.SetMaxEntries(sleepableOffloadMaxEntries)
+	entryStates := make([]*selectors.KernelSelectorState, 0, len(multiIDs))
+	for _, id := range multiIDs {
+		entry, err := genericUsdtTableGet(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		entryStates = append(entryStates, entry.selectors)
+	}
+	mbEntries := matchBinariesMaxEntries(entryStates...)
+	maps = append(maps, createSelectorMaps(load, nil, substringMapEntries, mbEntries)...)
+
+	ratelimitMap := program.MapBuilderSensor("ratelimit_map", load)
+	if has.rateLimit {
+		ratelimitMap.SetMaxEntries(ratelimitMapMaxEntries)
+	}
+	maps = append(maps, ratelimitMap)
+
+	if has.sleepableOffload {
+		sleepableOffloadMap := program.MapShared("write_offload", load)
+		sleepableOffloadMap.SetMaxEntries(option.Config.SleepableOffloadSize)
 		maps = append(maps, sleepableOffloadMap)
+	}
+
+	if has.sleepablePreload {
+		sleepablePreloadMap := program.MapShared("sleepable_preload", load)
+		sleepablePreloadMap.SetMaxEntries(option.Config.SleepablePreloadSize)
+		maps = append(maps, sleepablePreloadMap)
 	}
 
 	if option.Config.EnableCgTrackerID {
 		maps = append(maps, program.MapUser(cgtracker.MapName, load))
 	}
 
+	maps = append(maps, polInfo.policyConfMap(load), polInfo.selectorStatsMap(load))
+	if len(polInfo.stateIDs) != 0 {
+		maps = append(maps, polInfo.policyStateMap(load))
+	}
+
 	return progs, maps, nil
 }
 
-func createSingleUsdtSensor(ids []idtable.EntryID, hasSleepableOffload bool) ([]*program.Program, []*program.Map, error) {
+func createSingleUsdtSensor(polInfo *policyInfo, ids []idtable.EntryID, has usdtHas) ([]*program.Program, []*program.Map, error) {
 	var progs []*program.Program
 	var maps []*program.Map
 
@@ -199,15 +329,14 @@ func createSingleUsdtSensor(ids []idtable.EntryID, hasSleepableOffload bool) ([]
 		if err != nil {
 			return nil, nil, err
 		}
-		progs, maps = createUsdtSensorFromEntry(usdtEntry, progs, maps, hasSleepableOffload)
+		progs, maps = createUsdtSensorFromEntry(polInfo, usdtEntry, progs, maps, has)
 	}
 
 	return progs, maps, nil
 }
 
-func createUsdtSensorFromEntry(usdtEntry *genericUsdt,
-	progs []*program.Program, maps []*program.Map, hasSleepableOffload bool) ([]*program.Program, []*program.Map) {
-
+func createUsdtSensorFromEntry(polInfo *policyInfo, usdtEntry *genericUsdt,
+	progs []*program.Program, maps []*program.Map, has usdtHas) ([]*program.Program, []*program.Map) {
 	loadProgName := config.GenericUsdtObjs(false)
 
 	attachData := &program.UprobeAttachData{
@@ -226,7 +355,8 @@ func createUsdtSensorFromEntry(usdtEntry *genericUsdt,
 		SetLoaderData(usdtEntry).
 		SetPolicy(usdtEntry.policyName)
 
-	load.SleepableOffload = hasSleepableOffload
+	load.SleepableOffload = has.sleepableOffload
+	load.SleepablePreload = has.sleepablePreload
 
 	progs = append(progs, load)
 
@@ -234,108 +364,155 @@ func createUsdtSensorFromEntry(usdtEntry *genericUsdt,
 	tailCalls := program.MapBuilderProgram("usdt_calls", load)
 	filterMap := program.MapBuilderProgram("filter_map", load)
 
-	selMatchBinariesMap := program.MapBuilderProgram("tg_mb_sel_opts", load)
-	maps = append(maps, configMap, tailCalls, filterMap, selMatchBinariesMap)
+	maps = append(maps, configMap, tailCalls, filterMap)
+	maps = append(maps, getHeapMaps("uprobe_", option.Config.UprobeHeapSize, has.uprobeHeapSize, load)...)
 
-	if hasSleepableOffload {
-		sleepableOffloadMap := program.MapBuilderProgram("write_offload", load)
-		sleepableOffloadMap.SetMaxEntries(sleepableOffloadMaxEntries)
+	maps = append(maps, createSelectorMaps(load, usdtEntry.selectors, len(usdtEntry.selectors.SubStrings()), matchBinariesMaxEntries(usdtEntry.selectors))...)
+
+	ratelimitMap := program.MapBuilderSensor("ratelimit_map", load)
+	if has.rateLimit {
+		ratelimitMap.SetMaxEntries(ratelimitMapMaxEntries)
+	}
+	maps = append(maps, ratelimitMap)
+
+	if has.sleepableOffload {
+		sleepableOffloadMap := program.MapShared("write_offload", load)
+		sleepableOffloadMap.SetMaxEntries(option.Config.SleepableOffloadSize)
 		maps = append(maps, sleepableOffloadMap)
+	}
+
+	if has.sleepablePreload {
+		sleepablePreloadMap := program.MapShared("sleepable_preload", load)
+		sleepablePreloadMap.SetMaxEntries(option.Config.SleepablePreloadSize)
+		maps = append(maps, sleepablePreloadMap)
 	}
 
 	if option.Config.EnableCgTrackerID {
 		maps = append(maps, program.MapUser(cgtracker.MapName, load))
 	}
 
+	maps = append(maps, polInfo.policyConfMap(load), polInfo.selectorStatsMap(load))
+	if len(polInfo.stateIDs) != 0 {
+		maps = append(maps, polInfo.policyStateMap(load))
+	}
+
 	return progs, maps
 }
 
-func addUsdt(spec *v1alpha1.UsdtSpec, in *addUsdtIn, ids []idtable.EntryID) ([]idtable.EntryID, error) {
+func addUsdt(spec *v1alpha1.UsdtSpec, in *addUsdtIn, ids []idtable.EntryID, has *usdtHas) (retIDs []idtable.EntryID, retErr error) {
+	var state *selectors.KernelSelectorState
+
+	defer func() {
+		if retErr != nil {
+			if cleanupErr := selectors.CleanupKernelSelectorState(state); cleanupErr != nil {
+				retErr = errors.Join(retErr, cleanupErr)
+			}
+		}
+	}()
+
 	se, err := elf.OpenSafeELFFile(spec.Path)
 	if err != nil {
-		return nil, err
+		return ids, err
 	}
 
 	targets, err := se.UsdtTargets()
 	if err != nil {
-		return nil, err
+		return ids, err
 	}
 
 	tagsField, err := GetPolicyTags(spec.Tags)
 	if err != nil {
-		return nil, err
+		return ids, err
 	}
 
 	msgField, err := getPolicyMessage(spec.Message)
 	if errors.Is(err, ErrMsgSyntaxShort) || errors.Is(err, ErrMsgSyntaxEscape) {
-		return nil, err
+		return ids, err
 	} else if errors.Is(err, ErrMsgSyntaxLong) {
 		logger.GetLogger().Warn(fmt.Sprintf("TracingPolicy 'message' field too long, truncated to %d characters", TpMaxMessageLen),
 			"policy-name", in.policyName)
 	}
 
-	var (
-		argPrinters []argPrinter
-		found       bool
-	)
+	if selectors.HasGetUrlOrDnsLookup(spec.Selectors) {
+		return ids, fmt.Errorf("failed to configure usdt '%s/%s', GetUrl and DnsLookup actions not supported", spec.Provider, spec.Name)
+	}
+
+	if selectors.HasEnforcerAction(spec.Selectors) {
+		return ids, fmt.Errorf("failed to configure usdt '%s/%s', enforcer actions are not supported", spec.Provider, spec.Name)
+	}
+
+	// Parse Filters into kernel filter logic
+	state, err = selectors.InitKernelSelectorState(&selectors.KernelSelectorArgs{
+		Selectors:  spec.Selectors,
+		Args:       spec.Args,
+		Data:       []v1alpha1.KProbeArg{},
+		BinaryPath: spec.Path,
+		Maps:       in.selMaps,
+		StateIDs:   in.stateIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var found bool
+	var preloadArgsCounter int
 
 	for _, target := range targets {
 		if spec.Provider != target.Spec.Provider || spec.Name != target.Spec.Name {
 			continue
 		}
 
+		var argPrinters []argPrinter
 		config := &api.EventConfig{}
+		config.PolicyID = uint32(in.policyID)
+		config.SelStatsBase = in.selectorStatsBase
 		found = true
 
 		if len(spec.Args) > api.EventConfigMaxArgs {
-			return nil, fmt.Errorf("failed to configure usdt '%s/%s', too many arguments (%d) allowed %d",
+			return ids, fmt.Errorf("failed to configure usdt '%s/%s', too many arguments (%d) allowed %d",
 				spec.Provider, spec.Name, len(spec.Args), api.EventConfigMaxArgs)
 		}
 
-		// Parse Filters into kernel filter logic
-		state, err := selectors.InitKernelSelectorState(&selectors.KernelSelectorArgs{
-			Selectors: spec.Selectors,
-			Args:      spec.Args,
-			Data:      []v1alpha1.KProbeArg{},
-		})
-		if err != nil {
-			return nil, err
-		}
-
 		// Validate argument for set action
-		if ok, idx := selectors.HasSetArgIndex(spec); ok {
+		if ok, idx, value := selectors.HasSetArgIndexValue(spec.Selectors); ok {
 			// argument index is within usdt args in spec
-			if idx > uint32(len(spec.Args)) {
-				return nil, fmt.Errorf("failed to configure usdt '%s/%s', set action argument spec index %d out of bounds",
+			if idx >= uint32(len(spec.Args)) {
+				return ids, fmt.Errorf("failed to configure usdt '%s/%s', set action argument spec index %d out of bounds",
 					spec.Provider, spec.Name, idx)
+			}
+
+			if value > math.MaxUint32 {
+				return ids, fmt.Errorf("failed to configure usdt '%s/%s', set action argument spec value %d must be an uint32",
+					spec.Provider, spec.Name, value)
 			}
 
 			// usdt spec argument points to existing usdt defined in elf note
 			arg := spec.Args[idx]
-			if arg.Index > uint32(len(target.Spec.Args)) {
-				return nil, fmt.Errorf("failed to configure usdt '%s/%s', argument index %d out of bounds",
+			if arg.Index >= target.Spec.ArgsCnt {
+				return ids, fmt.Errorf("failed to configure usdt '%s/%s', argument index %d out of bounds",
 					spec.Provider, spec.Name, arg.Index)
 			}
 
 			// output argument must be 'deref' type
 			tgtArg := &target.Spec.Args[arg.Index]
 			if tgtArg.Type != elf.USDT_ARG_TYPE_REG_DEREF {
-				return nil, fmt.Errorf("failed to configure usdt '%s/%s', set action argument is not 'deref' type: '%s'",
+				return ids, fmt.Errorf("failed to configure usdt '%s/%s', set action argument is not 'deref' type: '%s'",
 					spec.Provider, spec.Name, tgtArg.Str)
 			}
 
 			// output argument is only allowed to be exactly 4 bytes
 			if tgtArg.Size != 4 {
-				return nil, fmt.Errorf("failed to configure usdt '%s/%s', set action argument must have size of 4 bytes, current is: %d",
+				return ids, fmt.Errorf("failed to configure usdt '%s/%s', set action argument must have size of 4 bytes, current is: %d",
 					spec.Provider, spec.Name, tgtArg.Size)
 			}
 		}
 
 		var allBTFArgs [api.EventConfigMaxArgs][api.MaxBTFArgDepth]api.ConfigBTFArg
+		var preload bool
 		for cfgIdx, arg := range spec.Args {
 			tgtIdx := arg.Index
-			if tgtIdx > target.Spec.ArgsCnt {
-				return nil, fmt.Errorf("failed to configure usdt '%s/%s', argument index %d out of bounds",
+			if tgtIdx >= target.Spec.ArgsCnt {
+				return ids, fmt.Errorf("failed to configure usdt '%s/%s', argument index %d out of bounds",
 					spec.Provider, spec.Name, tgtIdx)
 			}
 			tgtArg := &target.Spec.Args[tgtIdx]
@@ -352,11 +529,15 @@ func addUsdt(spec *v1alpha1.UsdtSpec, in *addUsdtIn, ids []idtable.EntryID) ([]i
 			if arg.Resolve != "" {
 				lastBTFType, btfArg, err := resolveUserBTFArg(&arg, spec.BTFPath)
 				if err != nil {
-					return nil, err
+					return ids, err
 				}
 
 				allBTFArgs[cfgIdx] = btfArg
 				argType = findTypeFromBTFType(&arg, lastBTFType)
+			}
+
+			if arg.MaxData {
+				logger.GetLogger().Warn("maxData flag is ignored (not supported for usdts)")
 			}
 
 			if tgtArg.Signed {
@@ -365,12 +546,27 @@ func addUsdt(spec *v1alpha1.UsdtSpec, in *addUsdtIn, ids []idtable.EntryID) ([]i
 				cfgArg.Signed = 0
 			}
 
+			if argType == gt.GenericStringType {
+				if !bpf.HasKfunc("bpf_copy_from_user_str") {
+					return ids, fmt.Errorf("can't preload string for argument %d", cfgIdx)
+				}
+
+				preloadArgsCounter++
+				preload = true
+				argMValue, err := getUserMetaValue(&arg, true)
+				if err != nil {
+					return ids, err
+				}
+				config.ArgMeta[cfgIdx] = uint32(argMValue)
+			}
+
 			config.ArgType[cfgIdx] = int32(argType)
 
 			argPrinters = append(argPrinters,
-				argPrinter{index: int(arg.Index), ty: argType, label: arg.Label},
+				argPrinter{index: cfgIdx, ty: argType, label: arg.Label},
 			)
 		}
+		has.sleepablePreload = has.sleepablePreload || preload
 		config.BTFArg = allBTFArgs
 
 		usdtEntry := &genericUsdt{
@@ -394,9 +590,14 @@ func addUsdt(spec *v1alpha1.UsdtSpec, in *addUsdtIn, ids []idtable.EntryID) ([]i
 	}
 
 	if !found {
-		return nil, fmt.Errorf("failed to configure usdt '%s/%s', not found in the binary: '%s'",
+		return ids, fmt.Errorf("failed to configure usdt '%s/%s', not found in the binary: '%s'",
 			spec.Provider, spec.Name, spec.Path)
 	}
+
+	if preloadArgsCounter > 1 {
+		logger.GetLogger().Warn(fmt.Sprintf("TracingPolicy specifies multiple preload args, %q might need to be increased.", option.KeySleepablePreloadSize))
+	}
+
 	return ids, nil
 }
 
@@ -420,7 +621,7 @@ func loadSingleUsdtSensor(usdtEntry *genericUsdt, args sensors.LoadProbeArgs) er
 	binary.Write(&configData, binary.LittleEndian, usdtEntry.config)
 
 	// filter_map data
-	selBuff := usdtEntry.selectors.Buffer()
+	selBuff := usdtEntry.selectors.CopyToFixedBuffer()
 
 	mapLoad := []*program.MapLoad{
 		{
@@ -438,6 +639,8 @@ func loadSingleUsdtSensor(usdtEntry *genericUsdt, args sensors.LoadProbeArgs) er
 	}
 
 	load.MapLoad = append(load.MapLoad, mapLoad...)
+
+	load.MapLoad = append(load.MapLoad, selectorsMaploads(load, usdtEntry.selectors, 0, usdtEntry.tableId.ID)...)
 
 	if err := program.LoadUprobeProgram(args.BPFDir, args.Load, args.Maps, args.Verbose); err != nil {
 		return err
@@ -465,7 +668,7 @@ func loadMultiUsdtSensor(ids []idtable.EntryID, args sensors.LoadProbeArgs) erro
 		binary.Write(&configData, binary.LittleEndian, usdtEntry.config)
 
 		// filter_map data
-		selBuff := usdtEntry.selectors.Buffer()
+		selBuff := usdtEntry.selectors.CopyToFixedBuffer()
 
 		mapLoad := []*program.MapLoad{
 			{
@@ -482,6 +685,8 @@ func loadMultiUsdtSensor(ids []idtable.EntryID, args sensors.LoadProbeArgs) erro
 			},
 		}
 		load.MapLoad = append(load.MapLoad, mapLoad...)
+
+		load.MapLoad = append(load.MapLoad, selectorsMaploads(load, usdtEntry.selectors, uint32(index), usdtEntry.tableId.ID)...)
 
 		attach, ok := data.Attach[usdtEntry.path]
 		if !ok {
@@ -507,9 +712,9 @@ func loadMultiUsdtSensor(ids []idtable.EntryID, args sensors.LoadProbeArgs) erro
 	return nil
 }
 
-func handleGenericUsdt(r *bytes.Reader) ([]observer.Event, error) {
+func handleGenericUsdt(r *tetragonapi.BPFReader) ([]observer.Event, error) {
 	m := api.MsgGenericKprobe{}
-	err := binary.Read(r, binary.LittleEndian, &m)
+	err := tetragonapi.ReadBPFStruct(r, &m)
 	if err != nil {
 		logger.GetLogger().Warn("Failed to read process call msg", logfields.Error, err)
 		return nil, errors.New("failed to read process call msg")
@@ -532,7 +737,7 @@ func handleGenericUsdt(r *bytes.Reader) ([]observer.Event, error) {
 
 	// Get argument objects for specific printers/types
 	for _, a := range uprobeUsdt.argPrinters {
-		arg := getArg(r, a)
+		arg := getArg(uprobeUsdt, r, a)
 		// nop or unknown type (already logged)
 		if arg == nil {
 			continue

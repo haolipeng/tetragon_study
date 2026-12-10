@@ -6,12 +6,15 @@
 package tracing
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/cilium/ebpf"
 
 	"github.com/cilium/tetragon/pkg/api/processapi"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/config"
+	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
 	"github.com/cilium/tetragon/pkg/kernels"
 	"github.com/cilium/tetragon/pkg/mbset"
 	"github.com/cilium/tetragon/pkg/selectors"
@@ -19,8 +22,108 @@ import (
 	"github.com/cilium/tetragon/pkg/sensors/program"
 )
 
-func selectorsMaploads(ks *selectors.KernelSelectorState, index uint32) []*program.MapLoad {
-	selBuff := ks.Buffer()
+func validateSubStringSelectorFeatures(selectorSpecs []v1alpha1.KProbeSelector) error {
+	if selectors.HasOperator(selectorSpecs, selectors.SelectorOpSubString) && !bpf.HasKfunc("bpf_strnstr") {
+		return errors.New("can't use SubString operator, no kernel support")
+	}
+	if selectors.HasOperator(selectorSpecs, selectors.SelectorOpSubStringIgnCase) && !bpf.HasKfunc("bpf_strncasestr") {
+		return errors.New("can't use SubStringIgnCase operator, no kernel support")
+	}
+	return nil
+}
+
+// validateSignalActions rejects Sigkill and Signal actions when large BPF
+// programs are not enabled. The small BPF programs don't send signals at all,
+// so these actions would silently do nothing.
+func validateSignalActions(selectorSpecs []v1alpha1.KProbeSelector) error {
+	if selectors.HasSignalAction(selectorSpecs) && !config.EnableLargeProgs() {
+		return errors.New("sigkill and signal actions require large progs support")
+	}
+	return nil
+}
+
+// validateReturnArgsActions rejects a hook that combines matchActions with
+// matchReturnArgs, in the same or in different selectors. matchActions run at
+// function entry, before the return value is known, so matchReturnArgs can't
+// gate them, and whether a selector with matchReturnArgs is the first match is
+// only known when the function returns.
+func validateReturnArgsActions(selectorSpecs []v1alpha1.KProbeSelector) error {
+	actionsIdx, retArgsIdx := -1, -1
+	for i := range selectorSpecs {
+		if actionsIdx < 0 && len(selectorSpecs[i].MatchActions) > 0 {
+			actionsIdx = i
+		}
+		if retArgsIdx < 0 && len(selectorSpecs[i].MatchReturnArgs) > 0 {
+			retArgsIdx = i
+		}
+	}
+	if actionsIdx >= 0 && retArgsIdx >= 0 {
+		return fmt.Errorf("selectors[%d]: matchActions can't be combined with matchReturnArgs in the same hook (selectors[%d] has matchReturnArgs) because they run before the return value is known, use matchReturnActions instead", actionsIdx, retArgsIdx)
+	}
+	return nil
+}
+
+// firstReturnSelector returns the index and field name of the first selector
+// using matchReturnArgs or matchReturnActions, or -1 if none does.
+func firstReturnSelector(selectorSpecs []v1alpha1.KProbeSelector) (int, string) {
+	for i := range selectorSpecs {
+		if len(selectorSpecs[i].MatchReturnArgs) > 0 {
+			return i, "matchReturnArgs"
+		}
+		if len(selectorSpecs[i].MatchReturnActions) > 0 {
+			return i, "matchReturnActions"
+		}
+	}
+	return -1, ""
+}
+
+// validateReturnSelectors rejects matchReturnArgs and matchReturnActions on a
+// hook without a return probe, where they would never be evaluated.
+func validateReturnSelectors(selectorSpecs []v1alpha1.KProbeSelector, hasReturn bool) error {
+	if hasReturn {
+		return nil
+	}
+	if i, field := firstReturnSelector(selectorSpecs); i >= 0 {
+		return fmt.Errorf("selectors[%d]: %s requires return: true", i, field)
+	}
+	return nil
+}
+
+// ErrNoReturnProbe is returned for matchReturnArgs or matchReturnActions on a
+// hook type that never has a return probe.
+var ErrNoReturnProbe = errors.New("hook type has no return probe")
+
+// validateNoReturnSelectors rejects matchReturnArgs and matchReturnActions on
+// hook types that never have a return probe, where they would be silently
+// ignored.
+func validateNoReturnSelectors(selectorSpecs []v1alpha1.KProbeSelector, hookType string) error {
+	if i, field := firstReturnSelector(selectorSpecs); i >= 0 {
+		return fmt.Errorf("selectors[%d]: %s is not supported for %s: %w", i, field, hookType, ErrNoReturnProbe)
+	}
+	return nil
+}
+
+// ErrReturnOverride is returned for an Override in matchReturnActions of a
+// kprobe or fentry.
+var ErrReturnOverride = errors.New("action Override is not supported in matchReturnActions for kprobes and fentries, use matchActions instead")
+
+// validateKprobeReturnOverride rejects Override in matchReturnActions for
+// kprobes and fentries. The return probe (kretprobe or fexit) runs after the
+// function has already returned, so it can't override the function.
+func validateKprobeReturnOverride(selectorSpecs []v1alpha1.KProbeSelector) error {
+	for i := range selectorSpecs {
+		for j, action := range selectorSpecs[i].MatchReturnActions {
+			if selectors.ActionTypeFromString(action.Action) == selectors.ActionTypeOverride {
+				return fmt.Errorf("selectors[%d].matchReturnActions[%d]: %w", i, j, ErrReturnOverride)
+			}
+		}
+	}
+	return nil
+}
+
+func selectorsMaploads(load *program.Program, ks *selectors.KernelSelectorState, index uint32, funcID int) []*program.MapLoad {
+	rewriteSelectorConstants(load, ks.Usage())
+	selBuff := ks.CopyToFixedBuffer()
 	maps := []*program.MapLoad{
 		{
 			Name: "filter_map",
@@ -45,12 +148,12 @@ func selectorsMaploads(ks *selectors.KernelSelectorState, index uint32) []*progr
 		}, {
 			Name: "tg_mb_sel_opts",
 			Load: func(outerMap *ebpf.Map, _ string) error {
-				return populateMatchBinariesMaps(ks, outerMap)
+				return populateMatchBinariesMaps(ks, outerMap, funcID)
 			},
 		}, {
 			Name: "tg_mb_paths",
 			Load: func(outerMap *ebpf.Map, pinPathPrefix string) error {
-				return populateMatchBinariesPathsMaps(ks, pinPathPrefix, outerMap)
+				return populateMatchBinariesPathsMaps(ks, pinPathPrefix, outerMap, funcID)
 			},
 		}, {
 			Name: "string_prefix_maps",
@@ -102,7 +205,25 @@ func selectorsMaploads(ks *selectors.KernelSelectorState, index uint32) []*progr
 			Load: func(outerMap *ebpf.Map, pinPathPrefix string) error {
 				return populateStringFilterMaps(ks, pinPathPrefix, outerMap, 7)
 			},
+		}, {
+			Name: "substring_map",
+			Load: func(outerMap *ebpf.Map, _ string) error {
+				return populateSubStringMap(outerMap, ks)
+			},
 		},
+	}
+	if len(ks.MatchWorkloadIDs()) > 0 {
+		maps = append(maps, &program.MapLoad{
+			Name: "workloads_map",
+			Load: func(m *ebpf.Map, _ string) error {
+				for selID, polID := range ks.MatchWorkloadIDs() {
+					if err := m.Update(uint32(selID), polID, ebpf.UpdateAny); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
 	}
 	if kernels.MinKernelVersion("5.11") {
 		maps = append(maps, []*program.MapLoad{
@@ -124,6 +245,122 @@ func selectorsMaploads(ks *selectors.KernelSelectorState, index uint32) []*progr
 			},
 		}...)
 	}
+	return maps
+}
+
+func populateSubStringMap(m *ebpf.Map, k *selectors.KernelSelectorState) error {
+	for idx, ss := range k.SubStrings() {
+		dst := make([]byte, 100)
+		copy(dst, ss[:])
+
+		if err := m.Update(uint32(idx), dst, ebpf.UpdateAny); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// matchBinariesMaxEntries returns the max entries of the tg_mb_sel_opts and tg_mb_paths maps
+// of a program, given the selector states of all the probes it serves. The maps can be shared by
+// multiple probes (e.g., multi kprobes), each one using its own keys (see
+// KernelSelectorState.ProbeSelectorID()), so they need to fit the entries of all of them.
+func matchBinariesMaxEntries(states ...*selectors.KernelSelectorState) int {
+	entries := 0
+	for _, state := range states {
+		if state != nil {
+			entries += len(state.MatchBinaries())
+		}
+	}
+	// BPF maps cannot have 0 max entries
+	return max(entries, 1)
+}
+
+// createSelectorMaps creates the selector maps. mbEntries is the max entries of the
+// tg_mb_sel_opts and tg_mb_paths maps (see matchBinariesMaxEntries()).
+func createSelectorMaps(load *program.Program, state *selectors.KernelSelectorState, substringMapEntries int, mbEntries int) []*program.Map {
+	var maps []*program.Map
+	if substringMapEntries > 0 {
+		substringMap := program.MapBuilderProgram("substring_map", load)
+		substringMap.SetMaxEntries(substringMapEntries)
+		maps = append(maps, substringMap)
+	}
+
+	argFilterMaps := program.MapBuilderProgram("argfilter_maps", load)
+	if state != nil && !kernels.MinKernelVersion("5.9") {
+		// Versions before 5.9 do not allow inner maps to have different sizes.
+		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+		maxEntries := state.ValueMapsMaxEntries()
+		argFilterMaps.SetInnerMaxEntries(maxEntries)
+	}
+	maps = append(maps, argFilterMaps)
+
+	addr4FilterMaps := program.MapBuilderProgram("addr4lpm_maps", load)
+	if state != nil && !kernels.MinKernelVersion("5.9") {
+		// Versions before 5.9 do not allow inner maps to have different sizes.
+		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+		maxEntries := state.Addr4MapsMaxEntries()
+		addr4FilterMaps.SetInnerMaxEntries(maxEntries)
+	}
+	maps = append(maps, addr4FilterMaps)
+
+	addr6FilterMaps := program.MapBuilderProgram("addr6lpm_maps", load)
+	if state != nil && !kernels.MinKernelVersion("5.9") {
+		// Versions before 5.9 do not allow inner maps to have different sizes.
+		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+		maxEntries := state.Addr6MapsMaxEntries()
+		addr6FilterMaps.SetInnerMaxEntries(maxEntries)
+	}
+	maps = append(maps, addr6FilterMaps)
+
+	var stringFilterMap [selectors.StringMapsNumSubMaps]*program.Map
+	numSubMaps := selectors.StringMapsNumSubMaps
+	if !kernels.MinKernelVersion("5.11") {
+		numSubMaps = selectors.StringMapsNumSubMapsSmall
+	}
+
+	for stringMapIndex := range numSubMaps {
+		stringFilterMap[stringMapIndex] = program.MapBuilderProgram(fmt.Sprintf("string_maps_%d", stringMapIndex), load)
+		if state != nil && !kernels.MinKernelVersion("5.9") {
+			// Versions before 5.9 do not allow inner maps to have different sizes.
+			// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+			maxEntries := state.StringMapsMaxEntries(stringMapIndex)
+			stringFilterMap[stringMapIndex].SetInnerMaxEntries(maxEntries)
+		}
+		maps = append(maps, stringFilterMap[stringMapIndex])
+	}
+
+	stringPrefixFilterMaps := program.MapBuilderProgram("string_prefix_maps", load)
+	if state != nil && !kernels.MinKernelVersion("5.9") {
+		// Versions before 5.9 do not allow inner maps to have different sizes.
+		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+		maxEntries := state.StringPrefixMapsMaxEntries()
+		stringPrefixFilterMaps.SetInnerMaxEntries(maxEntries)
+	}
+	maps = append(maps, stringPrefixFilterMaps)
+
+	stringPostfixFilterMaps := program.MapBuilderProgram("string_postfix_maps", load)
+	if state != nil && !kernels.MinKernelVersion("5.9") {
+		// Versions before 5.9 do not allow inner maps to have different sizes.
+		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+		maxEntries := state.StringPostfixMapsMaxEntries()
+		stringPostfixFilterMaps.SetInnerMaxEntries(maxEntries)
+	}
+	maps = append(maps, stringPostfixFilterMaps)
+
+	matchBinariesPaths := program.MapBuilderProgram("tg_mb_paths", load)
+	if state != nil && !kernels.MinKernelVersion("5.9") {
+		// Versions before 5.9 do not allow inner maps to have different sizes.
+		// See: https://lore.kernel.org/bpf/20200828011800.1970018-1-kafai@fb.com/
+		maxEntries := state.MatchBinariesPathsMaxEntries()
+		matchBinariesPaths.SetInnerMaxEntries(maxEntries)
+	}
+	matchBinariesPaths.SetMaxEntries(mbEntries)
+	maps = append(maps, matchBinariesPaths)
+
+	selMatchBinariesMap := program.MapBuilderProgram("tg_mb_sel_opts", load)
+	selMatchBinariesMap.SetMaxEntries(mbEntries)
+	maps = append(maps, selMatchBinariesMap)
+
 	return maps
 }
 
@@ -372,12 +609,17 @@ func populateStringFilterMap(
 	return nil
 }
 
+func funcSelectorID(funcID, selID int) uint32 {
+	return uint32(funcID<<16 + selID)
+}
+
 func populateMatchBinariesMaps(
 	ks *selectors.KernelSelectorState,
 	bpfMap *ebpf.Map,
+	funcID int,
 ) error {
 	for selID, sel := range ks.MatchBinaries() {
-		if err := bpfMap.Update(uint32(selID), sel, ebpf.UpdateAny); err != nil {
+		if err := bpfMap.Update(funcSelectorID(funcID, selID), sel, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("failed to insert %v: %w", sel, err)
 		}
 	}
@@ -388,6 +630,7 @@ func populateMatchBinariesPathsMaps(
 	k *selectors.KernelSelectorState,
 	pinPathPrefix string,
 	outerMap *ebpf.Map,
+	funcID int,
 ) error {
 	maxEntriesFromAllSelector := k.MatchBinariesPathsMaxEntries()
 	matchBinaries := k.MatchBinaries()
@@ -399,7 +642,7 @@ func populateMatchBinariesPathsMaps(
 			maxEntries = maxEntriesFromAllSelector
 		}
 
-		innerName := fmt.Sprintf("tg_mb_path_%d", selectorID)
+		innerName := fmt.Sprintf("tg_mb_path_%d", funcSelectorID(funcID, selectorID))
 		innerSpec := &ebpf.MapSpec{
 			Name:       innerName,
 			Type:       ebpf.Hash,
@@ -422,7 +665,7 @@ func populateMatchBinariesPathsMaps(
 			}
 		}
 
-		if err := outerMap.Update(uint32(selectorID), uint32(innerMap.FD()), 0); err != nil {
+		if err := outerMap.Update(funcSelectorID(funcID, selectorID), uint32(innerMap.FD()), 0); err != nil {
 			return fmt.Errorf("failed to insert %s: %w", innerName, err)
 		}
 

@@ -7,11 +7,10 @@ package verify
 
 import (
 	"errors"
-	"fmt"
-	"log"
+	"flag"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,24 +20,26 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/btf"
+	"github.com/cilium/tetragon/pkg/defaults"
 	"github.com/cilium/tetragon/pkg/kernels"
+	"github.com/cilium/tetragon/pkg/selectors"
 )
 
-const (
-	tetragondir = "/var/lib/tetragon"
+var (
+	tetragonDir = flag.String("tetragon-dir", defaults.DefaultTetragonLib, "Directory containing Tetragon BPF objects")
+	debug       = flag.Bool("debug", false, "Enable debug output")
 )
 
 func TestVerifyTetragonPrograms(t *testing.T) {
+	require.NoError(t, btf.InitCachedBTF(*tetragonDir, ""), "failed to initialize kernel BTF")
 
-	tetragonDir := os.Getenv("TETRAGONDIR")
-	if tetragonDir == "" {
-		tetragonDir = tetragondir
-	}
-
-	files, err := os.ReadDir(tetragonDir)
+	files, err := os.ReadDir(*tetragonDir)
 	if err != nil {
-		log.Fatalf("error: %v", err)
+		t.Fatalf("error: %v", err)
 	}
+
+	selectedFiles := selectKernelVersionFilesForTest(t, files)
 
 	for _, file := range files {
 		fileName := file.Name()
@@ -51,11 +52,6 @@ func TestVerifyTetragonPrograms(t *testing.T) {
 			continue
 		}
 
-		// Globals is just for testing, so ignore it
-		if strings.HasPrefix(fileName, "bpf_alignchecker") {
-			continue
-		}
-
 		// Generic tracepoint needs more complex userspace logic to load, so ignore it
 		if strings.HasPrefix(fileName, "bpf_generic_tracepoint") {
 			continue
@@ -63,75 +59,90 @@ func TestVerifyTetragonPrograms(t *testing.T) {
 
 		// Multi kprobe support is still not widely around, skip the object
 		if strings.HasPrefix(fileName, "bpf_multi_") {
+			t.Logf("%s ⊘ (multi-kprobe)", fileName)
 			continue
 		}
 
-		// Skip v6.1 objects check for kernel < 6.1
-		if strings.HasSuffix(fileName, "61.o") && !kernels.MinKernelVersion("6.1") {
-			continue
-		}
-
-		// Skip v5.11 objects check for kernel < 5.11
-		if strings.HasSuffix(fileName, "511.o") && !kernels.MinKernelVersion("5.11") {
+		// Can't load fentry/fexit objects without loader setup
+		if strings.HasPrefix(fileName, "bpf_generic_fentry") ||
+			strings.HasPrefix(fileName, "bpf_generic_fexit") {
+			t.Logf("%s ⊘ (fentry/fexit)", fileName)
 			continue
 		}
 
 		// Skip rhel7 objects, it's special
 		if strings.HasSuffix(fileName, "310.o") {
+			t.Logf("%s ⊘ (rhel7)", fileName)
+			continue
+		}
+
+		// Skip kernel version-specific objects if not selected for current kernel
+		if selectedFiles != nil && extractKernelVersion(fileName) != "" && !selectedFiles[fileName] {
 			continue
 		}
 
 		// Skip bpf_loader for kernel < 5.19
 		if strings.HasPrefix(fileName, "bpf_loader") && !kernels.MinKernelVersion("5.19") {
+			t.Logf("%s ⊘ (requires kernel 5.19)", fileName)
 			continue
 		}
 
 		// Generic LSM BPF needs more complex userspace logic to load, so ignore it
 		if strings.HasPrefix(fileName, "bpf_generic_lsm") {
+			t.Logf("%s ⊘ (lsm)", fileName)
 			continue
 		}
 
 		// Check if bpf_override_return is available
 		if strings.HasPrefix(fileName, "bpf_generic_kprobe") || strings.HasPrefix(fileName, "bpf_enforcer") {
 			if err := features.HaveProgramHelper(ebpf.Kprobe, asm.FnOverrideReturn); err != nil {
+				t.Logf("%s ⊘ (no bpf_override_return)", fileName)
 				continue
 			}
 		}
 
 		// Check if uprobe regs change is available
 		if strings.HasPrefix(fileName, "bpf_generic_uprobe") && !bpf.HasUprobeRegsChange() {
+			t.Logf("%s ⊘ (no uprobe regs change)", fileName)
 			continue
 		}
 
-		spec, err := ebpf.LoadCollectionSpec(tetragonDir + "/" + fileName)
+		// Check if bpf_copy_from_user_str is available
+		if (strings.HasPrefix(fileName, "bpf_generic_uprobe") ||
+			strings.HasPrefix(fileName, "bpf_generic_usdt")) &&
+			!bpf.HasKfunc("bpf_copy_from_user_str") {
+			t.Logf("%s ⊘ (no bpf_copy_from_user_str)", fileName)
+			continue
+		}
+
+		spec, err := ebpf.LoadCollectionSpec(*tetragonDir + "/" + fileName)
 		require.NoError(t, err, "failed to parse elf file into collection spec")
 		require.NotNil(t, spec, "collection spec should not be nil")
 
-		if isDebugEnabled() {
-			fmt.Printf("[%s]\n", fileName)
-			for _, progSpec := range spec.Programs {
-				fmt.Printf("%s\n", progSpec.Instructions.String())
+		// Programs that call cel_expr() need the generated functions linked
+		// in; which ones do depends on the object variant
+		if fileName != "bpf_generic_kprobe.o" && fileName != "bpf_generic_uprobe.o" {
+			for _, prog := range spec.Programs {
+				if slices.Contains(prog.Instructions.FunctionReferences(), "cel_expr") {
+					var exprs selectors.CelExprFunctions
+					err := exprs.RewriteProg(prog)
+					require.NoError(t, err, "failed to rewrite program for empty CEL expressions")
+				}
 			}
 		}
 
 		collection, err := ebpf.NewCollection(spec)
 		if err != nil {
 			var ve *ebpf.VerifierError
-			if errors.As(err, &ve) {
-				fmt.Printf("%+v\n", ve)
-
-				_, kver, _ := kernels.GetKernelVersion("", "/proc")
-				fmt.Printf("failed object %s, kernel %s\n", fileName, kver)
+			if errors.As(err, &ve) && *debug {
+				t.Logf("%+v", ve)
 			}
+			_, kver, _ := kernels.GetKernelVersion("", "/proc")
+			t.Errorf("%s ✗: failed to load object on kernel %s: %v", fileName, kver, err)
+			continue
 		}
 
-		require.NoError(t, err, "failed to load resources into the kernel")
-
 		collection.Close()
+		t.Logf("%s ✓", fileName)
 	}
-}
-
-func isDebugEnabled() bool {
-	debug, err := strconv.ParseBool(os.Getenv("DEBUG"))
-	return err == nil && debug
 }

@@ -67,16 +67,26 @@ func (e *ParseError) Error() string {
 }
 
 func parseTy(tyFields []string) (any, error) {
-
 	fidx := 0
 	nfields := len(tyFields)
 	isConst := false
+	// nextField and peekField return an empty string (which no type or
+	// qualifier matches, so parsing fails with a ParseError) instead of
+	// indexing past the end of tyFields on truncated or malformed field
+	// definitions such as "field:const x;" or
+	// "field:int __attribute__((user)) x;".
 	nextField := func() string {
+		if fidx >= nfields {
+			return ""
+		}
 		ret := tyFields[fidx]
 		fidx++
 		return ret
 	}
 	peekField := func() string {
+		if fidx >= nfields {
+			return ""
+		}
 		return tyFields[fidx]
 	}
 	lastField := func() bool {
@@ -167,7 +177,6 @@ func parseTy(tyFields []string) (any, error) {
 }
 
 func parseField(s string) (*Field, error) {
-
 	fields := strings.Fields(s)
 	nfields := len(fields)
 	if nfields < 2 {

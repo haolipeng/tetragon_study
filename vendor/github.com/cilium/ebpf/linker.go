@@ -8,8 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"math"
-	"slices"
-	"strings"
 
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
@@ -52,47 +50,6 @@ func (hs *handles) Close() error {
 		errs = append(errs, h.Close())
 	}
 	return errors.Join(errs...)
-}
-
-// splitSymbols splits insns into subsections delimited by Symbol Instructions.
-// insns cannot be empty and must start with a Symbol Instruction.
-//
-// The resulting map is indexed by Symbol name.
-func splitSymbols(insns asm.Instructions) (map[string]asm.Instructions, error) {
-	if len(insns) == 0 {
-		return nil, errors.New("insns is empty")
-	}
-
-	currentSym := insns[0].Symbol()
-	if currentSym == "" {
-		return nil, errors.New("insns must start with a Symbol")
-	}
-
-	start := 0
-	progs := make(map[string]asm.Instructions)
-	for i, ins := range insns[1:] {
-		i := i + 1
-
-		sym := ins.Symbol()
-		if sym == "" {
-			continue
-		}
-
-		// New symbol, flush the old one out.
-		progs[currentSym] = slices.Clone(insns[start:i])
-
-		if progs[sym] != nil {
-			return nil, fmt.Errorf("insns contains duplicate Symbol %s", sym)
-		}
-		currentSym = sym
-		start = i
-	}
-
-	if tail := insns[start:]; len(tail) > 0 {
-		progs[currentSym] = slices.Clone(tail)
-	}
-
-	return progs, nil
 }
 
 // The linker is responsible for resolving bpf-to-bpf calls between programs
@@ -346,7 +303,8 @@ fixups:
 			return nil, fmt.Errorf("kfuncMetaKey doesn't contain kfuncMeta")
 		}
 
-		// findTargetInKernel returns btf.ErrNotFound if the input btf.Spec is nil.
+		// findTargetInKernel returns [btf.ErrNotFound] if the target can't be found
+		// or if BTF is not enabled.
 		target := btf.Type((*btf.Func)(nil))
 		spec, module, err := findTargetInKernel(kfm.Func.Name, &target, cache)
 		if errors.Is(err, btf.ErrNotFound) {
@@ -392,8 +350,15 @@ fixups:
 			return nil, err
 		}
 
+		// bpf_ksym_exists() will result in an ldimm64 with a kfunc reference.
+		// Populate it with the (non-zero) BTF ID to make the subsequent
+		// branching instruction work.
 		ins.Constant = int64(id)
-		ins.Offset = int16(idx)
+
+		// Verifier only allows offsets on CALL instructions.
+		if ins.OpCode.JumpOp() == asm.Call {
+			ins.Offset = int16(idx)
+		}
 
 		if !iter.Next() {
 			break
@@ -492,14 +457,14 @@ func resolveKconfigReferences(insns asm.Instructions) (_ *Map, err error) {
 	return kconfig, nil
 }
 
-func resolveKsymReferences(insns asm.Instructions) error {
-	type fixup struct {
-		*asm.Instruction
-		*ksymMeta
-	}
+type ksymFixup struct {
+	*asm.Instruction
+	*ksymMeta
+}
 
-	var symbols map[string]uint64
-	var fixups []fixup
+func resolveKsymReferences(insns asm.Instructions, cache *btf.Cache) (handles, error) {
+	var untypedFixups []ksymFixup
+	var typedFixups []ksymFixup
 
 	iter := insns.Iterate()
 	for iter.Next() {
@@ -509,49 +474,122 @@ func resolveKsymReferences(insns asm.Instructions) error {
 			continue
 		}
 
-		if symbols == nil {
-			symbols = make(map[string]uint64)
+		if _, ok := btf.As[*btf.Void](meta.Var.Type); ok {
+			untypedFixups = append(untypedFixups, ksymFixup{iter.Ins, meta})
+			continue
 		}
 
-		symbols[meta.Name] = 0
-		fixups = append(fixups, fixup{
-			iter.Ins, meta,
-		})
+		typedFixups = append(typedFixups, ksymFixup{iter.Ins, meta})
 	}
 
-	if len(symbols) == 0 {
+	if err := applyUntypedKsymFixups(untypedFixups); err != nil {
+		return nil, fmt.Errorf("untyped ksym: %w", err)
+	}
+
+	modules, err := applyTypedKsymFixups(typedFixups, cache)
+	if err != nil {
+		return nil, fmt.Errorf("typed ksym: %w", err)
+	}
+
+	return modules, nil
+}
+
+// applyUntypedKsymFixups resolves untyped ksyms by looking up their addresses
+// in the kernel's kallsyms table. Returns [ErrRestrictedKernel] if the kernel
+// restricts access (through sysctl) to kallsyms and the program contains
+// required ksyms.
+func applyUntypedKsymFixups(fixups []ksymFixup) error {
+	if len(fixups) == 0 {
 		return nil
 	}
 
+	symbols := make(map[string]kallsyms.KsymAddress)
+	for _, fixup := range fixups {
+		symbols[fixup.Name] = kallsyms.KsymAddress{}
+	}
+
 	err := kallsyms.AssignAddresses(symbols)
-	// Tolerate ErrRestrictedKernel during initial lookup, user may have all weak
-	// ksyms and a fallback path.
-	if err != nil && !errors.Is(err, ErrRestrictedKernel) {
+	if err != nil {
 		return fmt.Errorf("resolve ksyms: %w", err)
 	}
 
-	var missing []string
+	var ksymErrs []error
 	for _, fixup := range fixups {
-		addr := symbols[fixup.Name]
+		addr, err := symbols[fixup.Name].Address()
 		// A weak ksym variable in eBPF C means its resolution is optional.
-		if addr == 0 && fixup.Binding != elf.STB_WEAK {
-			if !slices.Contains(missing, fixup.Name) {
-				missing = append(missing, fixup.Name)
+		if fixup.Binding != elf.STB_WEAK {
+			if err != nil {
+				ksymErrs = append(ksymErrs, fmt.Errorf("%s: %w", fixup.Name, err))
+				continue
 			}
-			continue
 		}
 
 		fixup.Constant = int64(addr)
 	}
 
-	if len(missing) > 0 {
-		if err != nil {
-			// Program contains required ksyms, return the error from above.
-			return fmt.Errorf("resolve required ksyms: %s: %w", strings.Join(missing, ","), err)
-		}
-
-		return fmt.Errorf("kernel is missing symbol: %s", strings.Join(missing, ","))
+	if len(ksymErrs) > 0 {
+		return fmt.Errorf("resolve required ksyms: %w", errors.Join(ksymErrs...))
 	}
 
 	return nil
+}
+
+// applyTypedKsymFixups resolves typed ksyms by looking up their BTF type IDs in
+// the kernel's BTF and module BTFs. Returns a handles that needs to be kept
+// alive for the duration of program load.
+func applyTypedKsymFixups(fixups []ksymFixup, cache *btf.Cache) (modules handles, err error) {
+	if len(fixups) == 0 {
+		return nil, nil
+	}
+
+	defer func() {
+		if err != nil {
+			modules.Close()
+		}
+	}()
+
+	type symbol struct {
+		id       btf.TypeID
+		moduleFD int
+	}
+	symbols := make(map[string]symbol)
+
+	for _, fixup := range fixups {
+		varName := fixup.ksymMeta.Var.Name
+
+		sym, ok := symbols[varName]
+		if !ok {
+			var target *btf.Var
+			spec, module, err := findTargetInKernel(varName, &target, cache)
+			if errors.Is(err, btf.ErrNotFound) && fixup.Binding == elf.STB_WEAK {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("look up variable %s: %w", varName, err)
+			}
+
+			if _, err := modules.add(module); err != nil {
+				return nil, fmt.Errorf("store module handle for variable %s: %w", varName, err)
+			}
+
+			id, err := spec.TypeID(target)
+			if err != nil {
+				return nil, fmt.Errorf("get type id for variable %s: %w", varName, err)
+			}
+
+			var moduleFD int
+			if module != nil {
+				moduleFD = module.FD()
+			}
+
+			sym = symbol{id, moduleFD}
+			symbols[varName] = sym
+		}
+
+		if err := fixup.Instruction.AssociateBTFID(uint32(sym.id), sym.moduleFD); err != nil {
+			return nil, fmt.Errorf("associate BTF ID for variable %s: %w", varName, err)
+		}
+	}
+
+	return modules, nil
 }

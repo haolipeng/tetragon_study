@@ -12,6 +12,7 @@ hook can contain up to 5 selectors. If no selectors are defined on a hook, the d
 
 Each selector comprises a set of filters:
 - [`matchArgs`](#arguments-filter): filter on the value of arguments.
+- [`matchCmdArgs`](#command-line-arguments-filter): filter on process command-line arguments.
 - [`matchData`](#data-filter): filter on the value of data fields.
 - [`matchReturnArgs`](#return-args-filter): filter on the return value.
 - [`matchPIDs`](#pids-filter): filter on PID.
@@ -21,6 +22,10 @@ Each selector comprises a set of filters:
 - [`matchCapabilities`](#capabilities-filter): filter on Linux capabilities.
 - [`matchNamespaceChanges`](#namespace-changes-filter): filter on Linux namespaces changes.
 - [`matchCapabilityChanges`](#capability-changes-filter): filter on Linux capabilities changes.
+- [`matchWorkloads`](#workloads-filter): filter on Kubernetes workloads.
+- [`matchCEL`](#matchcel): filter on the value of CEL expressions
+- [`matchUserCallers`](#matchusercallers): filter on the user space callstack of the hooked function.
+- [`matchStates`](#matchstates): filter on the value of state entries.
 
 And a set of actions that will be performed if the specified filters match:
 - [`matchActions`](#actions-filter): apply an action on selector matching.
@@ -120,6 +125,12 @@ The available operators for `matchArgs` are:
 - `Prefix`
 - `Postfix`
 - `Mask`
+- `FileType`
+- `NotFileType`
+
+{{< warning >}}
+The `CelExpr` `MatchArgs` operator has been deprecated. Please use the `MatchCEL` selector instead.
+{{< /warning >}}
 
 **Further examples**
 
@@ -153,20 +164,111 @@ with the previous example.
     - "/etc"
 ```
 
+### File type filtering
+
+The `FileType` and `NotFileType` operators allow filtering based on the type of a
+file (e.g., regular file, pipe, socket, etc.). These operators can only be used
+with arguments of type `file` or `path`.
+
+Matching file types:
+- `sock` or `socket`: Socket
+- `lnk` or `link`: Symbolic link
+- `reg` or `regular`: Regular file
+- `blk` or `block`: Block device
+- `dir`: Directory
+- `chr` or `char`: Character device
+- `fifo` or `pipe`: FIFO/Pipe
+
+In the following example, we monitor `vfs_write` only for regular files.
+
+```yaml
+selectors:
+- matchArgs:
+  - index: 0
+    operator: "FileType"
+    values:
+    - "reg"
+```
+
+
+## Command-line arguments filter
+
+Command-line argument filters can be specified under the `matchCmdArgs` field.
+Unlike `matchArgs`, which filters on arguments passed to the hook,
+`matchCmdArgs` filters on the arguments passed to the current process when it
+was executed.
+
+The `index` field selects a command-line argument. Indexes are zero-based and
+exclude `argv[0]`, which is represented by the process binary. For example,
+index `0` selects `--output` when the process was started as `curl --output
+/tmp/result`.
+
+```yaml
+selectors:
+- matchBinaries:
+  - operator: In
+    values:
+    - "/usr/bin/curl"
+  matchCmdArgs:
+  - index: 0
+    operator: Equal
+    values:
+    - "--output"
+  - index: 1
+    operator: Prefix
+    values:
+    - "/tmp/"
+```
+
+The available operators for `matchCmdArgs` are:
+
+- `Equal`
+- `NotEqual`
+- `Prefix`
+- `NotPrefix`
+- `Postfix`
+- `NotPostfix`
+
+A selector can contain up to five `matchCmdArgs` filters, and each `index` can
+range from 0 to 31. All filters must match. Tetragon caches at most the first
+256 bytes of command-line arguments, including the NUL bytes that separate
+them. Data beyond this limit is truncated, and only arguments fully contained
+in the cache can match.
+
+{{< caution >}}
+Command-line arguments are user-controlled and can be reordered or obfuscated,
+so account for alternate forms when using this filter for enforcement.
+{{< /caution >}}
+
+The `matchCmdArgs` filter requires support for large BPF programs, normally
+available on Linux kernel version 5.3 and later.
+
 ## Data filter
 
 Data filters can be specified under the `matchData` field and provide
 filtering based on the value of the specified `data` field.
 
-You can specify the argument either in the `index` or in `args` field. Both `index` and
-`args` field denote the argument position within the spec file.
+The `data` block allows you to filter events based on fields of
+kernel data structures rather than function arguments — for example,
+the UID of the current task at a hook that does not take credentials
+as an argument. Each entry in the `data` block specifies:
 
-In the following example we extra pid value from `current_task` and filter
-on all values except for `1`.
+- `source`: where to read from. Supported values are `current_task`
+  (the process's `task_struct`) and `pt_regs` (the register state at
+  the hook point).
+- `resolve`: which field of the source structure to read.
+- `type`: how the resolved value should be interpreted.
+
+A `matchData` selector then refers to a `data` entry by its `index`
+and applies an operator.
+
+In the following example we extract the `pid` value from `current_task`
+and filter on all values except for `1`.
 
 ```yaml
 data:
-- type: "string"
+- index: 0
+  type: "int"
   source: "current_task"
   resolve: "pid"
 selectors:
@@ -176,6 +278,52 @@ selectors:
     values:
     - "1"
 ```
+
+Nested fields can be accessed through the `.` separator, as described
+in [Attribute resolution]({{< ref "/docs/concepts/tracing-policy/hooks#attribute-resolution" >}}).
+In the following example we extract the UID of the current task via
+`cred.uid.val` and filter for non-system users (UID greater than
+`1000`), hooked at `security_bprm_committed_creds` — an LSM hook
+called after a process's credentials are committed.
+
+```yaml
+kprobes:
+- call: "security_bprm_committed_creds"
+  syscall: false
+  data:
+  - index: 0
+    type: "int"
+    source: "current_task"
+    resolve: "cred.uid.val"
+  selectors:
+  - matchData:
+    - index: 0
+      operator: "GreaterThan"
+      values:
+      - "1000"
+```
+
+The same pattern works for non-integer types. The following example
+reads the process name from `comm` (a string field of `task_struct`)
+and matches when it equals a specific value.
+
+```yaml
+data:
+- index: 0
+  type: "string"
+  source: "current_task"
+  resolve: "comm"
+selectors:
+- matchData:
+  - index: 0
+    operator: "Equal"
+    values:
+    - "cat"
+```
+
+The available operators for `matchData` are the same as those listed under
+[Arguments filter](#arguments-filter), and apply according to the `type`
+declared in the corresponding `data` entry.
 
 ## Return args filter
 
@@ -260,8 +408,7 @@ The available operators for `matchBinaries` are:
 - `Postfix`
 - `NotPostfix`
 
-The `values` field has to be a map of `strings`. The default behaviour
-is `followForks: true`, so all the child processes are followed.
+The `values` field has to be a map of `strings`.
 
 ### Follow children
 
@@ -308,7 +455,7 @@ while the whole `kprobe` call is the following:
     type: "int"
   - index: 1
     type: "char_buf"
-    sizeArgIndex: 3
+    sizeFromArgIndex: 2
   - index: 2
     type: "size_t"
   selectors:
@@ -360,7 +507,7 @@ Match the interpreter instead:
 
 {{< warning >}}
 `matchParentBinaries` selector can be used only with BPF map `parents_map` enabled (option `--parents-map-enabled`), which adds
-additional memory overhead. 
+additional memory overhead.
 {{< /warning >}}
 
 Parent binaries filter provides filtering based on current process parent
@@ -390,8 +537,7 @@ The available operators for `matchParentBinaries` are:
 - `Postfix`
 - `NotPostfix`
 
-The `values` field has to be a map of `strings`. The default behaviour
-is `followForks: true`, so all the child processes are followed.
+The `values` field has to be a map of `strings`.
 
 ### Follow children
 
@@ -689,6 +835,231 @@ matchCapabilityChanges:
 See a [demonstration example](https://github.com/cilium/tetragon/blob/main/examples/tracingpolicy/fd_install_cap_changes.yaml)
 of this feature.
 
+## Workloads filter
+
+Workloads filter can be specified under the `matchWorkloads` field and provides
+filtering based on Kubernetes workloads. Inside `matchWorkloads` the user can
+define a `hostSelector`, a `podSelector`, and a `containerSelector`.
+
+This works in a similar way to global workload selectors such as `spec.hostSelector`,
+`spec.podSelector`, and `spec.containerSelector`. More details on these
+can be found in [Filtering semantics]({{< ref "/docs/concepts/tracing-policy/k8s-filtering/#filtering-semantics" >}}).
+
+Loading a tracing policy with `matchWorkloads` outside of Kubernetes will fail
+in a similar way to global workload selectors.
+
+The following match host workloads and pods inside `kube-system` namespace:
+
+```yaml
+matchWorkloads:
+  hostSelector: {}
+  podSelector:
+    matchExpressions:
+    - key: "k8s:io.kubernetes.pod.namespace"
+      operator: In
+      values:
+      - "kube-system"
+```
+
+## matchCEL
+
+The `matchCEL` selector allows specifying filtering expressions in
+[CEL](https://cel.dev/overview/cel-overview) that are evaluated in-kernel.
+
+Here's a policy example:
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "sys-lseek"
+spec:
+  kprobes:
+  - call: "sys_lseek"
+    syscall: true
+    data:
+    - source: current_task
+      index: 0
+      type: int
+      resolve: pid
+    args:
+    - index: 2
+      type: "int"
+      label: "whence"
+    - index: 0
+      type: "int"
+      label: "fd"
+    selectors:
+    - matchActions:
+      - action: Post
+      MatchCel:
+        expr: "arg1 == int32(-1) && data0 == arg0 + int32(42)"
+```
+
+Arguments, as specified in the `args:` array, are made available in the CEL expression as `argX`
+where `X` is the zero-based index in the array. Similary for data items, as specified in the `data:`
+list.
+
+In the above example, the argument labeled `whence` is available as `arg0`, the argument labeled
+`fd` is available as `arg1`, and the PID of the process is available as `data0`.
+
+The policy can be triggered via:
+```shell-session
+python3 -c "import os; os.lseek(-1, 0, os.getpid() - 42)"
+```
+
+Currently, `MatchCEL` supports:
+* Addition (`+`), subtraction (`-`), multiplication (`*`), and division (`/`)
+* Logical AND (`&&`), OR (`||`), and NOT (`!`) operators
+* Comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+* Integer casting to 32-bits (`int32()`, `uint32()`)
+* Bitwise operations (`and()`, `or()`, `xor()`, `not()`, `lsh()`, `rsh()`)
+* Byte order conversion between host and network byte order (`htons()`,
+  `ntohs()` on `uint16` values, `htonl()`, `ntohl()` on `uint32` values, and
+  `htonll()`, `ntohll()` on `uint64` values).
+  For example, `ntohs(arg0) == uint16(80u)` matches a port stored in network
+  byte order.
+
+Shift operations (`lsh()`, `rsh()`) mask the shift amount to the bit width of
+the operand. In other words, the shift amount is reduced modulo the bit width
+of the operand.
+
+For example, `lsh(uint8(16u), uint8(9u))` is equal to `lsh(uint8(16u),
+uint8(1u))` because the shift amount is masked by 7 (the bit width of a `uint8`
+minus 1) thus `9 & 7 = 1` or reduced modulo the bit width, thus `9 % 8 = 1`.
+
+## matchUserCallers
+
+The `matchUserCallers` selector allows filtering based on the user space
+callstack of the hooked function.
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "uprobe-caller"
+spec:
+  uprobes:
+  - path: test
+    symbols:
+    - "func2"
+    selectors:
+    - matchUserCallers:
+      - depth: "2"
+        symbol: "main"
+```
+
+For this example policy, the `uprobe` will only trigger if the user space
+callstack of the `func2` function contains the symbol `main` at depth 2. The
+following is an example callstack that would match this selector:
+
+```plaintext
+func2 <-- 0 (uprobe)
+func1 <-- 1
+main  <-- 2
+```
+
+Instead of defining a symbol, you can also define the `startRange` and `endRange`
+of the caller function. The values must be the offsets relative to the beginning
+of the executable or shared object. Defining `symbol` is mutually exclusive with
+defining `startRange` and `endRange`.
+
+If the caller function is not in the same binary as the hooked function,
+you can define the `path` field to specify the binary path of the caller
+function.
+
+The `depth` field allows values from 1 to 15. If the depth is not exactly known,
+you can define `depth` as `"any"`. This searches for the caller in the first 15
+frames of the callstack.
+
+`matchUserCallers` can contain up to 5 entries. The selector will match if all
+of the entries match.
+
+**Limitations**
+1. Binaries and all linked libraries in the callstack must have frame pointers
+   enabled.
+2. The `matchUserCallers` selector is only supported for `uprobes`.
+3. On amd64 platforms, kernel commit [`cfa7f3d2c526` ("perf,x86: avoid missing
+   caller address in stack traces captured in
+   uprobe")](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=cfa7f3d2c526c224a6271cc78a4a27a0de06f4f0)
+   (kernel version >=6.12) is needed to match the immediate caller.  When the
+   binary is compiled with CFI, the kernel must also be built with
+   `CONFIG_X86_KERNEL_IBT`.  Without the commit, setting `depth` to `any` is
+   supported, but the immediate caller will not be matched.
+4. arm64 platforms don't support setting `depth` to 1 to match the immediate
+   caller. Setting `depth` to `any` is supported, but the immediate caller will not
+   be matched.
+5. Kernel version >=5.9 is needed to support binaries which don't have their
+   buildID in their first note section.
+
+## matchStates
+
+Use the `matchStates` field with the `UpdateState` action to define stateful
+policies. Before you reference a state in `matchStates`, declare it in the
+TracingPolicy object's `spec.state` field.
+
+A missing state matches only the “not” variants of operators, such as `NotEqual`.
+
+The following example uses a decoy secret to trigger enforcement after
+suspicious activity, like opening all files in `/run/secrets/`. Opening
+`/run/secrets/decoy-key` in a pod labeled `app: canary-demo` sets `canary` to
+`1`. Subsequent `connect(2)` calls from any matching pod on the same node are
+denied with `EPERM` to hinder secret exfiltration.
+
+See the [UpdateState action](#updatestate-action) section for details on setting
+and deleting state through `matchActions`.
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "canary-block-connect"
+spec:
+  podSelector:
+    matchLabels:
+      app: "canary-demo"
+  state:
+  - name: "canary"
+  kprobes:
+  - call: "security_file_open"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - "/run/secrets/decoy-key"
+      matchActions:
+      - action: UpdateState
+        state:
+          name: "canary"
+          operator: Set
+          value: "1"
+      - action: Post
+  - call: "sys_connect"
+    syscall: true
+    selectors:
+    - matchStates:
+      - name: "canary"
+        operator: Equal
+        value: "1"
+      matchActions:
+      - action: Override
+        argError: -1
+```
+
+{{< caution >}}
+This example is not a production policy and has obvious gaps in coverage.
+{{< /caution >}}
+
+Currently, `matchStates` supports the following operators:
+`Equal`, `NotEqual`.
+
+`value` supports `u64` integers.
+
 ## Actions filter
 
 Actions filters are a list of actions that execute when an appropriate selector
@@ -697,9 +1068,6 @@ matches. They are defined under `matchActions` and currently, the following
 - [Sigkill action](#sigkill-action)
 - [Signal action](#signal-action)
 - [Override action](#override-action)
-- [FollowFD action](#followfd-action)
-- [UnfollowFD action](#unfollowfd-action)
-- [CopyFD action](#copyfd-action)
 - [GetUrl action](#geturl-action)
 - [DnsLookup action](#dnslookup-action)
 - [Post action](#post-action)
@@ -707,16 +1075,11 @@ matches. They are defined under `matchActions` and currently, the following
 - [TrackSock action](#tracksock-action)
 - [UntrackSock action](#untracksock-action)
 - [Notify Enforcer action](#notify-enforcer-action)
-- [USDT Set action](#usdt-set-action)
-
-{{< warning >}}
-The FollowFD and related (UnfollowFD, CopyFD) actions have been deprecated due to being unsafe and
-are planned to be removed in version 1.5.
-{{< /warning >}}
+- [Set action](#set-action)
+- [UpdateState action](#updatestate-action)
 
 {{< note >}}
-`Sigkill`, `Override`, `FollowFD`, `UnfollowFD`, `CopyFD`, `Post`,
-`TrackSock` and `UntrackSock` are
+`Sigkill`, `Override`, `Post`, `TrackSock`, `UntrackSock`, and `UpdateState` are
 executed directly in the kernel BPF code while `GetUrl` and `DnsLookup` are
 happening in userspace after the reception of events.
 {{< /note >}}
@@ -729,6 +1092,8 @@ matches the appropriate selectors from the kernel. In the example below, every
 `sys_write` system call with a PID not equal to 1 or 0 attempting to write to
 `/etc/passwd` will be terminated. Indeed when using `kubectl exec`, a new
 process is spawned in the container PID namespace and is not a child of PID 1.
+The `Sigkill` action requires support for large BPF programs, normally
+available on Linux kernel version 5.3 and later.
 
 ```yaml
 - call: "sys_write"
@@ -738,7 +1103,7 @@ process is spawned in the container PID namespace and is not a child of PID 1.
     type: "fd"
   - index: 1
     type: "char_buf"
-    sizeArgIndex: 3
+    sizeFromArgIndex: 2
   - index: 2
     type: "size_t"
   selectors:
@@ -766,7 +1131,8 @@ this action for enforcement.
 ### Signal action
 
 `Signal` action sends specified signal to current process. The signal number
-is specified with `argSig` value.
+is specified with `argSig` value. The `Signal` action requires support for
+large BPF programs, normally available on Linux kernel version 5.3 and later.
 
 Following example is equivalent to the Sigkill action example above.
 The difference is to use the signal action with `SIGKILL(9)` signal.
@@ -779,7 +1145,7 @@ The difference is to use the signal action with `SIGKILL(9)` signal.
     type: "fd"
   - index: 1
     type: "char_buf"
-    sizeArgIndex: 3
+    sizeFromArgIndex: 2
   - index: 2
     type: "size_t"
   selectors:
@@ -808,13 +1174,19 @@ this action for enforcement.
 
 ### Override action
 
-Override action is defined for kprobe and uprobe selectors.
+Override action is defined for kprobe, uprobe and lsmhooks selectors, each one
+of them supporting different arguments:
+| Hook   | Arguments |
+| ------ | --------- |
+| kprobe | `argError` |
+| uprobe | `argError,argRegs,argNewSymbol,argNewAddr,argNewOffset` |
+| lsmhooks | `argError` |
 
-#### Override action for kprobe
+#### Override action for kprobe and lsmhooks
 
 `Override` action allows to modify the return value of call. While `Sigkill`
 will terminate the entire process responsible for making the call, `Override`
-will run in place of the original kprobed function and return the value
+will run in place of the original probed function and return the value
 specified in the `argError` field. It's then up to the code path or the user
 space process handling the returned value to whether stop or proceed with the
 execution.
@@ -855,6 +1227,8 @@ with `ALLOW_ERROR_INJECTION()` in the kernel source, and can be identified by
 reading the file `/sys/kernel/debug/error_injection/list`.
 
 Starting from kernel version `5.7` overriding `security_` hooks is also possible.
+They are overridden with `fmod_ret`, which treats a `0` return value as "call
+the function", so `argError` must be non-zero for `security_` hooks.
 {{< /note >}}
 
 {{< caution >}}
@@ -867,8 +1241,6 @@ ensure they properly follow the [Error Injectable Functions](https://docs.kernel
 {{< warning >}}
 Beware, here be dragons!!! Use with caution, it could easily crash traced application.
 {{< /warning >}}
-
-Note that `Override` action can be used only on `x86_64` architecture.
 
 Similar to kprobe, the uprobe `Override` action allows to modify the return value
 of user space call with `argError` argument, like:
@@ -885,9 +1257,100 @@ uprobes:
 ```
 
 Note that it can be successfully used only when following conditions are met:
-- uprobe is attached to the beggining of the user space function;
+- uprobe is attached to the beginning of the user space function;
 - user space function is called via `call` instruction;
-- user space function returns `int` type.
+- user space function returns `int` type;
+- kernel support to manipulate raw registers is available from 6.18+.
+
+It's also possible to override the traced symbol with a new symbol call, like:
+```yaml
+uprobes:
+- path: "test"
+  symbols:
+  - "malloc"
+  selectors:
+  - matchActions:
+    - action: Override
+      argNewSymbol: "malloc_patched"
+```
+
+or even with a new symbol offset or address, eg:
+```yaml
+uprobes:
+- path: "test"
+  symbols:
+  - "malloc"
+  selectors:
+  - matchActions:
+    - action: Override
+      argNewOffset: 0x0000115c
+```
+
+or:
+
+```yaml
+uprobes:
+- path: "test"
+  symbols:
+  - "malloc"
+  selectors:
+  - matchActions:
+    - action: Override
+      argNewAddr: 0x00001137
+```
+
+There are, however, some restrictions:
+- uprobe is attached to the beginning of the user space function;
+- only a single uprobe symbol can be redirected;
+- user space function is called via `call` instruction;
+- kernel support to manipulate raw registers is available from 6.18+;
+- new symbol must be already present in the binary;
+- new symbol must have the same signature as the original symbol.
+
+{{< warning >}}
+Since tetragon enforces no verification for the last point, this can lead to
+crashing the traced application.
+{{< /warning >}}
+
+Users can use the `sopath` field to define a shared object that contains the override symbol.
+The shared object will be (dynamically) loaded to the traced binary and function calls to the
+original symbol will be redirected to the symbol from the newly loaded library.
+
+{{< warning >}}
+`sopath` is experimental, and may be removed in the future. As with all the other
+uprobe override actions, it might cause the traced application to crash os misbehave.
+{{< /warning >}}
+
+In that case, `sopath` should be set to the shared object path:
+```yaml
+uprobes:
+- path: "test"
+  symbols:
+  - "malloc"
+  selectors:
+  - matchActions:
+    - action: Override
+      argNewSymbol: "malloc_patched"
+      sopath: "/home/test/mymalloc.so"
+```
+
+Note that it also supports directly providing `argNewAddr` or `argNewOffset`
+for the symbol within the shared object.
+
+In this case, following restrictions apply:
+- uprobe is attached to the beginning of the user space function;
+- user space function is called via `call` instruction;
+- kernel support to manipulate raw registers is available from 6.18+;
+- the executable must dynamically link libc.so.6;
+- libc.so.6 must offer `dlopen` function, incorporating `libdl` ([libc.so.6 >= 2.34](https://lists.gnu.org/archive/html/info-gnu/2021-08/msg00001.html));
+- Intel CET (Control-flow Enforcement Technology) and AMD Shadow Stack are not supported;
+- floating point argument functions are not supported;
+- new symbol must have the same signature as the original symbol.
+
+{{< warning >}}
+Since tetragon enforces no verification for the last point, this can lead to
+crashing the traced application.
+{{< /warning >}}
 
 It's possible to override specific registers with arbitrary value with `argRegs`
 argument, like:
@@ -897,6 +1360,11 @@ uprobes:
 - path: "test"
   symbols:
   - "func"
+  data:
+  - index: 0
+    type: "int64"
+    source: "pt_regs"
+    resolve: "rdi"
   selectors:
   - matchActions:
     - action: Override
@@ -905,6 +1373,7 @@ uprobes:
       - "rbp=(%rsp)"
       - "rip=8(%rsp)"
       - "rsp=8%rsp"
+      - "rdi=cel(data0 + 1)"
 ```
 
 The `argRegs` argument is an array of strings where each string start with destination
@@ -916,224 +1385,24 @@ following types:
 - register plus offset `rip=8%rsp`
 - dereference of register `rbp=(%rsp)`
 - dereference of register plus offset `rsp=8(%rsp)`
+- CEL expression `rdi=cel(data0 + 1)`
 
 {{< note >}}
 This interface is likely to be changed in the future.
 {{< /note >}}
 
-### FollowFD action
+A CEL expression can be used to construct a register assignment involving
+multiple register values and arithmetic operations. See the
+[matchCEL](#matchcel) section for the syntax supported and the [Data
+filter](#data-filter) section for loading register values into `dataN`. One
+difference from `matchCEL` is the CEL operation here must return a
+signed/unsigned 64-bit integer.
 
-{{< warning >}}
-The FollowFD and related (UnfollowFD, CopyFD) actions have been deprecated due to being unsafe and
-are planned to be removed in version 1.5.
-{{< /warning >}}
+`cel()` assignments share a pool of eight compiled expressions with `matchCEL`
+selectors across the whole policy.
 
-
-The `FollowFD` action allows to create a mapping using a BPF map between file
-descriptors and filenames. After its creation, the mapping can be maintained
-through [`UnfollowFD`](#unfollowfd-action) and [`CopyFD`](#copyfd-action)
-actions. Note that proper maintenance of the mapping is up to the tracing policy
-writer.
-
-`FollowFD` is typically used at hook points where a file descriptor and its
-associated filename appear together. The kernel function `fd_install`
-is a good example.
-
-The `fd_install` kernel function  is called each time a file descriptor must be
-installed into the file descriptor table of a process, typically referenced
-within system calls like `open` or `openat`. It is a good place for tracking
-file descriptor and filename matching.
-
-Let's take a look at the following example:
-```yaml
-- call: "fd_install"
-  syscall: false
-  args:
-  - index: 0
-    type: int
-  - index: 1
-    type: "file"
-  selectors:
-  - matchPIDs:
-      # [...]
-    matchArgs:
-      # [...]
-    matchActions:
-    - action: FollowFD
-      argFd: 0
-      argName: 1
-```
-
-This action uses the dedicated `argFd` and `argName` fields to get respectively
-the index of the file descriptor argument and the index of the name argument in
-the call.
-
-While the mapping between the file descriptor and filename remains in place
-(that is, between `FollowFD` and `UnfollowFD` for the same file descriptor)
-tracing policies may refer to filenames instead of file descriptors.  This
-offers greater convenience and allows more functionality to reside inside the
-kernel, thereby reducing overhead.
-
-For instance, assume that you want to prevent writes into file
-`/etc/passwd`. The system call `sys_write` only receives a file descriptor,
-not a filename, as argument. Yet with a bracketing pair of `FollowFD`
-and `UnfollowFD` actions in place the tracing policy that hooks into `sys_write`
-can nevertheless refer to the filename `/etc/passwd`,
-if it also marks the relevant argument as of type `fd`.
-
-The following example combines actions `FollowFD` and `UnfollowFD` as well
-as an argument of type `fd` to such effect:
-
-```yaml
-kprobes:
-- call: "fd_install"
-  syscall: false
-  args:
-  - index: 0
-    type: int
-  - index: 1
-    type: "file"
-  selectors:
-  - matchArgs:
-    - index: 1
-      operator: "Equal"
-      values:
-      - "/tmp/passwd"
-    matchActions:
-    - action: FollowFD
-      argFd: 0
-      argName: 1
-- call: "sys_write"
-  syscall: true
-  args:
-  - index: 0
-    type: "fd"
-  - index: 1
-    type: "char_buf"
-    sizeArgIndex: 3
-  - index: 2
-    type: "size_t"
-  selectors:
-  - matchArgs:
-    - index: 0
-      operator: "Equal"
-      values:
-      - "/tmp/passwd"
-    matchActions:
-    - action: Sigkill
-- call: "sys_close"
-  syscall: true
-  args:
-  - index: 0
-     type: "int"
-  selectors:
-  - matchActions:
-    - action: UnfollowFD
-      argFd: 0
-      argName: 0
-```
-
-### UnfollowFD action
-
-{{< warning >}}
-The FollowFD and related (UnfollowFD, CopyFD) actions have been deprecated due to being unsafe and
-are planned to be removed in version 1.5.
-{{< /warning >}}
-
-The `UnfollowFD` action takes a file descriptor from a system call and deletes
-the corresponding entry from the BPF map, where it was put under the `FollowFD`
-action.
-It is typically used at hooks points where the scope of association between
-a file descriptor and a filename ends. The system call `sys_close` is a
-good example.
-
-Let's take a look at the following example:
-```yaml
-- call: "sys_close"
-  syscall: true
-  args:
-  - index: 0
-    type: "int"
-  selectors:
-  - matchPIDs:
-    - operator: NotIn
-      followForks: true
-      isNamespacePID: true
-      values:
-      - 0
-      - 1
-    matchActions:
-    - action: UnfollowFD
-      argFd: 0
-```
-
-Similar to the `FollowFD` action, the index of the file descriptor is described
-under `argFd`:
-```yaml
-matchActions:
-- action: UnfollowFD
-  argFd: 0
-```
-
-In this example, `argFD` is 0. So, the argument from the `sys_close` system
-call at `index: 0` will be deleted from the BPF map whenever a `sys_close` is
-executed.
-```yaml
-- index: 0
-  type: "int"
-```
-
-{{< caution >}}
-Whenever we would like to follow a file descriptor with a `FollowFD` block,
-there should be a matching `UnfollowFD` block, otherwise the BPF map will be
-broken.
-{{< /caution >}}
-
-### CopyFD action
-
-{{< warning >}}
-The FollowFD and related (UnfollowFD, CopyFD) actions have been deprecated due to being unsafe and
-are planned to be removed in version 1.5.
-{{< /warning >}}
-
-The `CopyFD` action is specific to duplication of file descriptor use cases.
-Similary to `FollowFD`, it takes an `argFd` and `argName` arguments. It can
-typically be used tracking the `dup`, `dup2` or `dup3` syscalls.
-
-See the following example for illustration:
-
-```yaml
-- call: "sys_dup2"
-  syscall: true
-  args:
-  - index: 0
-    type: "fd"
-  - index: 1
-    type: "int"
-  selectors:
-  - matchPIDs:
-    # [...]
-    matchActions:
-    - action: CopyFD
-      argFd: 0
-      argName: 1
-- call: "sys_dup3"
-  syscall: true
-  args:
-  - index: 0
-    type: "fd"
-  - index: 1
-    type: "int"
-  - index: 2
-    type: "int"
-  selectors:
-  - matchPIDs:
-    # [...]
-    matchActions:
-    - action: CopyFD
-      argFd: 0
-      argName: 1
-```
+A `Set` action in the same selector cannot write any of the registers the
+`Override` action writes; see [Set action](#set-action).
 
 ### GetUrl action
 
@@ -1196,9 +1465,11 @@ can be expanded to all processes by specifying the same with the value "global".
 
 #### Stack traces
 
-`Post` takes the `kernelStackTrace` parameter, when turned to `true` (by default to
-`false`) it enables dump of the kernel stack trace to the hook point in kprobes
-events. To dump user space stack trace set `userStackTrace` parameter to `true`.
+For kprobes, the `Post` action can include the `kernelStackTrace` and
+`userStackTrace` parameters. Setting either parameter to `true` records the
+corresponding stack trace at the hook point. Uprobes support only
+`userStackTrace`.
+
 For example, the following kprobe hook can be used to retrieve the
 kernel stack to `kfree_skb_reason`, the function called in the kernel to drop
 kernel socket buffers.
@@ -1211,6 +1482,21 @@ kprobes:
       - action: Post
         kernelStackTrace: true
         userStackTrace: true
+```
+
+The following uprobe hook records the user-space stack whenever `sleep` is
+called in the system C library. The library path may differ between
+distributions.
+
+```yaml
+uprobes:
+- path: /lib64/libc.so.6
+  symbols:
+  - sleep
+  selectors:
+  - matchActions:
+    - action: Post
+      userStackTrace: true
 ```
 
 {{< caution >}}
@@ -1226,8 +1512,9 @@ The same thing we can say about retrieving address for user mode processes.
 Stack trace addresses can be used to bypass address space layout randomization (ASLR).
 {{< /caution >}}
 
-Once loaded, events created from this policy will contain a new `kernel_stack_trace`
-field on the `process_kprobe` event with an output similar to:
+Once loaded, events created from these policies will contain a
+`kernel_stack_trace` or `user_stack_trace` field on the corresponding event
+with an output similar to:
 
 ```
 {
@@ -1477,9 +1764,7 @@ generate any event about that.
 
 The `TrackSock` action allows to create a mapping using a BPF map between sockets
 and processes. It however needs to maintain a state
-correctly, see [`UntrackSock`](#untracksock-action) related action. `TrackSock`
-works similarly to `FollowFD`, specifying the argument with the `sock` type using
-`argSock` instead of specifying the FD argument with `argFd`.
+correctly, see [`UntrackSock`](#untracksock-action) related action.
 
 It is however more likely that socket tracking will be performed on the return
 value of `sk_alloc` as described above.
@@ -1622,11 +1907,65 @@ spec:
       - action: "Sigkill"
 ```
 
-### USDT Set action
+### Set action
 
-The `Set` action is specific for USDT probes and allows tetragon to write
-value to configured USDT probe argument. This argument needs to meet few
-conditions:
+The `Set` action is specific for USDT and uprobe probes.
+It uses the following arguments:
+
+- The `argIndex` defines position of the argument.
+- The `argValue` defined the actual value to write.
+
+#### Uprobe
+
+For uprobes, the `Set` action allows setting the value of the argument at the given index.
+The argument needs to meet a few conditions:
+
+- It must be an integer parameter (`argValue` holds an `uint64`)
+- `argIndex` must be between 0 and 5 for amd64 and between 0 and 7 for arm64
+- `argIndex` refers to the position of the argument in the traced function, starting from 0 for the first argument
+
+Example policy follows:
+```yaml
+spec:
+  uprobes:
+  - path: my-binary
+    symbols:
+    - "pizza"
+    selectors:
+    - matchActions:
+      - action: Set
+        argIndex: 0
+        argValue: 42
+```
+This policy will set the value of the first argument of the `pizza()` function to `42`.
+
+Within a selector, a `Set` action must not write a register that another `Set`
+or `Override` action also writes. Such policies are rejected at load time.
+
+Note that an `Override` without `argRegs` or a new target writes the
+return-value register, which on `arm64` is `x0`, the same register as
+`argIndex: 0`. For example, the following policy is rejected on `arm64` but not
+`amd64`:
+
+```yaml
+spec:
+  uprobes:
+  - path: my-binary
+    symbols:
+    - "pizza"
+    selectors:
+    - matchActions:
+      - action: Set
+        argIndex: 0
+        argValue: 42
+      - action: Override
+        argError: 7
+```
+
+#### USDT
+
+For USDT probes, the `Set` action allows writing a value to a configured probe argument.
+The argument needs to meet a few conditions:
 
 - It's stored in memory as `USDT deref` argument
 - It has size of 4 bytes
@@ -1695,10 +2034,43 @@ spec:
           argValue: 1
 ```
 
-The `Set` action uses following arguments:
+### UpdateState action
 
-- The `argIndex` defines position of the return argument.
-- The `argValue` defined the actual value to write.
+Use the `UpdateState` action to set or delete a state declared in the
+TracingPolicy object's `spec.state` field.
+Configure the operation in the action's `state` object, using `name` to
+reference the declared state and `operator` to select the operation.
+
+The `Set` operator assigns an unsigned 64-bit integer to the state:
+
+```yaml
+matchActions:
+- action: UpdateState
+  state:
+    name: "deny_open"
+    operator: Set
+    value: "1"
+```
+
+The `Delete` operator removes the state:
+
+```yaml
+matchActions:
+- action: UpdateState
+  state:
+    name: "deny_open"
+    operator: Delete
+```
+
+The `Set` operator requires `value`, the `Delete` operator does not accept it.
+
+{{< caution >}}
+Tetragon updates each state atomically. However, when probes update the same
+state concurrently, the order of the updates is not guaranteed.
+
+Moreover, after a probe has evaluated `matchStates` and before it tries to
+update the state, the state might have been modified by another probe.
+{{< /caution >}}
 
 ## Selector Semantics
 
@@ -1860,6 +2232,8 @@ There are different types supported for each operator. In case of `matchArgs`:
 * State
 * InRange - In interval range
 * NotInRange - Not in interval range
+* SubString - Substring match (v6.17+, requires the `bpf_strnstr` kfunc)
+* SubStringIgnoreCase - Substring match case-insensitive (v6.19+, requires the `bpf_strncasestr` kfunc)
 
 The operator types `Equal` and `NotEqual` are used to test whether the certain
 argument of a system call is equal to the defined value in the CR.
@@ -2082,10 +2456,19 @@ exist.
   `GT`, `LT`, etc.)
 - Max file match values (using `fd` or `file` arg): 8 on kernels ≥5.3, 2 on kernels <5.3
 - String prefix max length: 256 chars
-- String postfix max length: 128 chars
+- String postfix max length: 127 chars on kernels ≥5.3, 87 chars on kernels <5.3
 
-For an unlimited number of values, consider using the `InMap` or `NotInMap`
+For larger sets of values, consider using the `InMap` or `NotInMap`
 operators which store values in a BPF map.
+These are limited only by the amount of available memory.
+
+{{< caution >}}
+The `InMap` and `NotInMap` operators also support the range notation described
+for the `InRange` operator. However, using range notation with `InMap` or
+`NotInMap` consumes more memory, because each value in the range is added
+individually to the map. For large ranges, prefer the `InRange` operator
+instead.
+{{< /caution >}}
 
 
 ## Return Actions filter
@@ -2093,3 +2476,52 @@ operators which store values in a BPF map.
 Return actions filters are a list of actions that execute when an return selector
 matches. They are defined under `matchReturnActions` and currently support all
 the [Actions filter](#actions-filter) `action` types.
+
+`matchReturnArgs` and `matchReturnActions` require `return: true`. A policy that
+uses them on a hook without a return probe fails to load. They are only
+supported on kprobes, fentries, and uprobes; LSM hooks, tracepoints, and USDTs
+reject them.
+
+When a hook has a return probe, each selector's filters are checked at two
+points: its entry filters (such as `matchArgs` or `matchBinaries`) when the
+function is called, and its `matchReturnArgs` when the function returns.
+
+- `matchActions` run when the function is called, for the first selector whose
+  entry filters match. The return value is not known yet, so a hook can't
+  combine `matchActions` with `matchReturnArgs`, even in different selectors:
+  whether a selector with `matchReturnArgs` is the first match is only known
+  when the function returns. Use `matchReturnActions` for actions that depend
+  on the return value.
+- `matchReturnActions` run when the function returns, for the first selector
+  whose entry filters and `matchReturnArgs` all match. A selector whose entry
+  filters did not match is never used on return.
+
+A kprobe or fentry `Override` in `matchReturnActions` is rejected: the return
+probe runs after the function has already returned, so it can't be overridden.
+Use `Override` in `matchActions` instead.
+
+A uprobe `Override` in `matchReturnActions` replaces the return value with
+`argError` after the return filters match. It preserves the caller's instruction
+pointer and stack, and requires kernel support for uprobe register changes.
+Return Override supports `argError` only; register assignments and function
+redirection options are rejected. For example, this selector replaces a returned
+pointer with NULL when the returned string is exactly `"*"`:
+
+```yaml
+return: true
+returnArg:
+  index: 0
+  type: string
+selectors:
+- matchReturnArgs:
+  - index: 0
+    operator: Equal
+    values: ["*"]
+  matchReturnActions:
+  - action: Override
+    argError: 0
+```
+
+A uprobe `Override` in `matchActions` can't be used with `return: true`. It
+skips the rest of the function, so the return probe never runs and no event is
+posted. Use `Override` in `matchReturnActions` instead.

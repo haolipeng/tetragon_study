@@ -2,6 +2,9 @@
 #define __PFILTER_H__
 
 #include "bpf_process_event.h"
+#include "policy_filter.h"
+#include "types/basic.h"
+#include "caller_filter.h"
 
 /**
  * Process filters (see generic_process_filter)
@@ -78,6 +81,7 @@ filter_pidsets(__u64 ty, __u64 flags, __u64 sel, struct execve_map_value *enter)
 
 // generic_process_filter return value
 enum {
+	PFILTER_STAGE_2 = 4, // selector passed stage 1, run stage 2
 	PFILTER_ERROR = 3, // these should never happen
 	PFILTER_CONTINUE = 2, // filter check continue
 	PFILTER_ACCEPT = 1, // filter check passed
@@ -413,9 +417,321 @@ struct nc_filter {
  */
 #define NUM_NS_FILTERS_SMALL 4
 
+#ifdef __LARGE_BPF_PROG
+
+#define CMD_ARGS_MAX 32
+
+#define CMD_ARG_HEAP_OFFSET    (STRING_MAPS_HEAP_MASK + 1)
+#define CMD_ARG_OFFSETS_OFFSET (CMD_ARG_HEAP_OFFSET + 2 * MAXARGLENGTH)
+
+FUNC_INLINE long
+selector_first_filter_offset(__u8 *f, __u32 selidx)
+{
+	long seloff;
+
+	seloff = 4; /* start of the relative offsets */
+	seloff += (selidx * 4); /* relative offset for this selector */
+
+	/* selector section offset by reading the relative offset in the array */
+	asm volatile("%[off] &= 0x3ff;\n" /* INDEX_MASK */
+		     : [off] "+r"(seloff));
+	seloff += *(__u32 *)((__u64)f + seloff);
+
+	/* skip the selector size field */
+	seloff += 4;
+	return seloff;
+}
+
+FUNC_INLINE long
+selector_match_cmd_args_offset(__u8 *f, __u32 selidx)
+{
+	long seloff = selector_first_filter_offset(f, selidx);
+
+	/* skip the process-filter sections preceding matchCmdArgs */
+	/* matchPids */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	/* matchNamespaces */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	/* matchCapabilities */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	/* matchNamespaceChanges */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	/* matchCapabilityChanges */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+	/* matchState */
+	seloff += *(__u32 *)((__u64)f + (seloff & INDEX_MASK));
+
+	return seloff & INDEX_MASK;
+}
+
+FUNC_INLINE long
+copy_cmd_arg_to_heap(char *src, __u64 remaining, char **dst)
+{
+	char *heap;
+	long read;
+
+	heap = string_maps_heap_get();
+	if (!heap)
+		return -1;
+	/* We reuse this unused space at the end of the heap */
+	heap += CMD_ARG_HEAP_OFFSET;
+
+	asm volatile("%[remaining] &= 0x1ff;\n"
+		     : [remaining] "+r"(remaining));
+
+	read = probe_read_str(heap, remaining, src);
+	if (read <= 0)
+		return -1;
+
+	*dst = heap;
+	return read - 1;
+}
+
 FUNC_INLINE int
-selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
-			struct msg_generic_kprobe *msg)
+match_cmd_arg(__u8 *f, __u32 section_off, __u32 filter_off, __u8 *arg_offsets,
+	      __u32 argc, struct args *cached_args)
+{
+	struct selector_arg_filter *filter;
+	__u32 key, argsoff;
+	__u64 remaining;
+	char *arg_copy;
+	long read;
+
+	if (!filter_off)
+		return 0;
+
+	filter_off = (section_off + filter_off) & INDEX_MASK;
+	filter = (struct selector_arg_filter *)&f[filter_off];
+
+	if (filter->type != string_type)
+		return -1;
+
+	key = filter->index;
+	if (key >= CMD_ARGS_MAX || key >= argc)
+		return -1;
+
+	argsoff = arg_offsets[key];
+	asm volatile("%[argsoff] &= 0xff;\n"
+		     : [argsoff] "+r"(argsoff));
+	remaining = sizeof(cached_args->buf) - argsoff;
+
+	/* Ideally we would skip this copy and send the cached argument to
+	 * filter_char_buf_value() but it requires a big buffer of 4096,
+	 * so copy it to the unused half of string_maps_heap first.
+	 */
+	read = copy_cmd_arg_to_heap(&cached_args->buf[argsoff], remaining, &arg_copy);
+	if (read < 0)
+		return -1;
+
+	if (!filter_char_buf_value(filter, arg_copy, read))
+		return -1;
+
+	return 1;
+}
+
+/* Return 1 when all command-argument filters match (or the section is empty),
+ * and 0 when the section is malformed, arguments are unavailable, or any
+ * filter does not match.
+ */
+FUNC_INLINE int
+match_cmd_args(__u8 *f, __u32 selidx, struct args *cached_args)
+{
+	__u32 filter_off, section_off, reloaded_argc, nuloff, key;
+	__u32 max_index = 0, argc = 0, argsoff = 0;
+	struct selector_arg_filters *filters;
+	struct selector_arg_filter *filter;
+	__u8 *arg_offsets;
+	__u64 remaining;
+	char *arg_copy;
+	int i, ret;
+	long read;
+
+	section_off = selector_match_cmd_args_offset(f, selidx);
+	section_off &= INDEX_MASK;
+	filters = (struct selector_arg_filters *)&f[section_off];
+	/* Check for malformed filters */
+	if (filters->arglen < sizeof(struct selector_arg_filters))
+		return 0;
+
+	/* An empty section always matches even without a cached entry */
+	if (!filters->argoff[0])
+		return 1;
+
+	/* Check the max index of the filters to avoid over-parsing args */
+	for (i = 0; i < 5; i++) {
+		filter_off = filters->argoff[i];
+		if (!filter_off)
+			break;
+
+		filter_off = (section_off + filter_off) & INDEX_MASK;
+		filter = (struct selector_arg_filter *)&f[filter_off];
+
+		key = filter->index;
+		if (key >= CMD_ARGS_MAX)
+			return 0;
+		if (key > max_index)
+			max_index = key;
+	}
+
+	/* Initially, the BPF stack was used to store these offsets but the
+	 * variable stack reads are supported only from 5.12
+	 */
+	arg_offsets = string_maps_heap_get();
+	if (!arg_offsets)
+		return 0;
+	arg_offsets += CMD_ARG_OFFSETS_OFFSET;
+
+	/* Parse the arguments once and remember each starting offset. */
+	remaining = cached_args->len;
+	for (i = 0; i < CMD_ARGS_MAX; i++) {
+		if (i > max_index)
+			break;
+		if (remaining == 0)
+			break;
+
+		arg_offsets[i] = argsoff;
+		read = copy_cmd_arg_to_heap(&cached_args->buf[argsoff], remaining, &arg_copy);
+		if (read < 0 || read + 1 > remaining)
+			return 0;
+
+		nuloff = argsoff + read;
+		asm volatile("%[nuloff] &= 0xff;\n"
+			     : [nuloff] "+r"(nuloff));
+		/* Stop on truncated argument */
+		if (cached_args->buf[nuloff] != '\0')
+			break;
+
+		argsoff += read + 1;
+		remaining -= read + 1;
+		argc++;
+	}
+
+	/* This weird move is to make the verifier forget about argc */
+	if (probe_read_kernel(&reloaded_argc, sizeof(reloaded_argc), &argc) < 0)
+		return 0;
+	argc = reloaded_argc;
+
+	/* Iterate again over the filters to perform filtering */
+
+	if (!CONFIG(ITER_NUM)) {
+		for (i = 0; i < 5; i++) {
+			ret = match_cmd_arg(f, section_off, filters->argoff[i], arg_offsets, argc, cached_args);
+			if (ret < 0)
+				return 0;
+			if (ret == 0)
+				break;
+		}
+
+		return 1;
+	}
+
+	bpf_for(i, 0, 5)
+	{
+		ret = match_cmd_arg(f, section_off, filters->argoff[i], arg_offsets, argc, cached_args);
+		if (ret < 0)
+			return 0;
+		if (ret == 0)
+			break;
+	}
+
+	return 1;
+}
+#endif /* __LARGE_BPF_PROG */
+
+FUNC_INLINE int
+selector_process_filter_1(__u32 *f, __u32 index, struct execve_map_value *enter, __u32 probe_id)
+{
+	/* Do workload filter first for selector index */
+	if (HAS_MATCH_WORKLOADS && !match_workloads(index))
+		return PFILTER_REJECT;
+
+	if (HAS_MATCH_BINARIES && !match_binaries(func_selector_id(probe_id, index), enter, &enter->bin))
+		return PFILTER_REJECT;
+
+#ifdef __LARGE_BPF_PROG
+	if (HAS_MATCH_PARENT_BINARIES && CONFIG(PARENTS_MAP_ENABLED)) {
+		struct binary *parent_bin = parents_bin_get(enter->key.pid);
+
+		if (parent_bin)
+			/* matchParentBinaries selector index is in range [MAX_SELECTORS; MAX_SELECTORS * 2) */
+			if (!match_binaries(func_selector_id(probe_id, index + MAX_SELECTORS), enter, parent_bin))
+				return PFILTER_REJECT;
+	}
+
+	if (HAS_MATCH_CMD_ARGS && !match_cmd_args((__u8 *)f, index, &enter->args))
+		return PFILTER_REJECT;
+#endif
+
+	return PFILTER_ACCEPT;
+}
+
+#ifdef __LARGE_BPF_PROG
+
+#define MAX_STATE_FILTERS 4
+
+FUNC_LOCAL bool
+filter_state_loop(__u32 i, __u8 *f, int section_off)
+{
+	struct selector_state_filter *filter;
+	struct state_value *state_value;
+	__u64 state_data, filter_value;
+
+	section_off += sizeof(__u32) + i * sizeof(struct selector_state_filter);
+	filter = (struct selector_state_filter *)((__u64)f + (section_off & INDEX_MASK));
+	state_value = map_lookup_elem(&tg_state_map, &filter->state_id);
+	if (!state_value)
+		return false;
+
+	state_data = state_value->data;
+	filter_value = filter->value;
+
+	switch (filter->op) {
+	case op_filter_eq:
+		return state_data == filter_value;
+	case op_filter_neq:
+		return state_data != filter_value;
+	default:
+		return false;
+	}
+}
+
+FUNC_INLINE bool filter_state(__u8 *f, int section_off)
+{
+	__u32 section_len;
+	int i;
+
+	section_off &= INDEX_MASK;
+	section_len = *(__u32 *)((__u64)f + section_off);
+	if (section_len < sizeof(section_len) ||
+	    section_len > sizeof(section_len) + MAX_STATE_FILTERS * sizeof(struct selector_state_filter) ||
+	    (section_len - sizeof(section_len)) % sizeof(struct selector_state_filter))
+		return false;
+
+	if (CONFIG(ITER_NUM)) {
+		bpf_for(i, 0, MAX_STATE_FILTERS)
+		{
+			if (sizeof(section_len) + i * sizeof(struct selector_state_filter) >= section_len)
+				break;
+			if (!filter_state_loop(i, f, section_off))
+				return false;
+		}
+	} else {
+#pragma unroll
+		for (i = 0; i < MAX_STATE_FILTERS; i++) {
+			if (sizeof(section_len) + i * sizeof(struct selector_state_filter) >= section_len)
+				break;
+			if (!filter_state_loop(i, f, section_off))
+				return false;
+		}
+	}
+
+	return true;
+}
+#endif /* __LARGE_BPF_PROG */
+
+FUNC_INLINE int
+selector_process_filter_2(void *ctx, __u32 *f, __u32 index, struct execve_map_value *enter,
+			  struct msg_generic_kprobe *msg)
 {
 	int res = PFILTER_ACCEPT;
 	struct pid_filter *pid;
@@ -426,21 +742,6 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 	struct caps_filter *caps;
 	__u32 len;
 	__u64 i;
-
-	/* Do binary and parent filter first for selector index */
-	if (!match_binaries(index, enter, &enter->bin))
-		return 0;
-
-#ifdef __LARGE_BPF_PROG
-	if (PARENTS_MAP_ENABLED) {
-		struct binary *parent_bin = map_lookup_elem(&tg_parents_bin, &enter->key.pid);
-
-		if (parent_bin)
-			/* matchParentBinaries key is in range [MAX_SELECTORS; MAX_SELECTORS * 2) */
-			if (!match_binaries(index + MAX_SELECTORS, enter, parent_bin))
-				return 0;
-	}
-#endif
 
 	/* Find selector offset byte index */
 	index *= 4;
@@ -462,7 +763,7 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 
 	/* we can have only matchNamespace */
 	if (len > 4) {
-		pid = (struct pid_filter *)((u64)f + index);
+		pid = (struct pid_filter *)((u64)f + (index & INDEX_MASK));
 		/* 12: op, flags, length */
 		index += sizeof(struct pid_filter);
 		struct selector_filter sel = {
@@ -471,7 +772,8 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 			.flags = pid->flags,
 			.len = pid->len,
 		};
-		res = selector_match(f, &sel, enter, msg, &process_filter_pid);
+		if (HAS_MATCH_PIDS)
+			res = selector_match(f, &sel, enter, msg, &process_filter_pid);
 		/* now index points at the end of PID filter */
 		index += ((pid->len * sizeof(pid->val[0])) & VALUES_MASK);
 	}
@@ -501,8 +803,10 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 				.flags = ns->ty,
 				.len = ns->len,
 			};
-			res = selector_match(f, &sel, enter, msg,
-					     &process_filter_namespace);
+			if (HAS_MATCH_NAMESPACES) {
+				res = selector_match(f, &sel, enter, msg,
+						     &process_filter_namespace);
+			}
 			/* now index points at the end of namespace filter */
 			index += ((ns->len * sizeof(ns->val[0])) & VALUES_MASK);
 			len -= (sizeof(struct ns_filter) + (ns->len * sizeof(ns->val[0])));
@@ -510,6 +814,7 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 		if (res == PFILTER_REJECT)
 			return res;
 	}
+	index &= INDEX_MASK; /* reduce the number of states the verifier must track */
 
 	/* matchCapabilities */
 	/* (sizeof(cap1) + sizeof(cap2) + ... + 4) */
@@ -520,11 +825,14 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 	if (len > 0) {
 		caps = (struct caps_filter *)((u64)f + (index & INDEX_MASK));
 		index += sizeof(struct caps_filter); /* 20: ty, op, ns, val */
-		res = process_filter_capabilities(caps->ty, caps->op, caps->ns,
-						  caps->val, &msg->ns, &msg->caps);
+		if (HAS_MATCH_CAPABILITIES) {
+			res = process_filter_capabilities(caps->ty, caps->op, caps->ns,
+							  caps->val, &msg->ns, &msg->caps);
+		}
 	}
 	if (res == PFILTER_REJECT)
 		return res;
+	index &= INDEX_MASK; /* reduce the number of states the verifier must track */
 
 #ifdef __NS_CHANGES_FILTER
 	/* matchNamespaceChanges */
@@ -536,12 +844,15 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 	if (len > 0) {
 		nc = (struct nc_filter *)((u64)f + (index & INDEX_MASK));
 		index += sizeof(struct nc_filter); /* 8: op, val */
-		res = process_filter_namespace_change(nc->op, nc->value, enter,
-						      &msg->ns, &msg->caps, &msg->sel);
+		if (HAS_MATCH_NAMESPACE_CHANGES) {
+			res = process_filter_namespace_change(nc->op, nc->value, enter,
+							      &msg->ns, &msg->caps, &msg->sel);
+		}
 		/* now index points at the end of namespace change filter */
 	}
 	if (res == PFILTER_REJECT)
 		return res;
+	index &= INDEX_MASK; /* reduce the number of states the verifier must track */
 #endif
 
 #ifdef __CAP_CHANGES_FILTER
@@ -555,11 +866,23 @@ selector_process_filter(__u32 *f, __u32 index, struct execve_map_value *enter,
 	if (len > 0) {
 		caps = (struct caps_filter *)((u64)f + (index & INDEX_MASK));
 		index += sizeof(struct caps_filter); /* 20: ty, op, ns, val */
-		res = process_filter_capability_change(
-			caps->ty, caps->op, caps->ns, caps->val, &msg->ns, &msg->caps, &msg->sel);
+		if (HAS_MATCH_CAPABILITY_CHANGES) {
+			res = process_filter_capability_change(
+				caps->ty, caps->op, caps->ns, caps->val, &msg->ns, &msg->caps, &msg->sel);
+		}
 	}
 	if (res == PFILTER_REJECT)
 		return res;
+	index &= INDEX_MASK; /* reduce the number of states the verifier must track */
+#endif
+
+#ifdef __LARGE_BPF_PROG
+	if (HAS_MATCH_STATES && !filter_state((__u8 *)f, index))
+		return PFILTER_REJECT;
+	index += *(__u32 *)((__u64)f + (index & INDEX_MASK));
+
+	if (HAS_MATCH_USER_CALLERS && generic_filter_caller(ctx, msg, f, index) == CALLER_FILTER_REJECT)
+		return PFILTER_REJECT;
 #endif
 
 	return res;

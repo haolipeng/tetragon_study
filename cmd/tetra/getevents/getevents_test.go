@@ -6,6 +6,8 @@ package getevents
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -55,6 +57,24 @@ func Test_GetEvents_EventTypes(t *testing.T) {
 
 		err := cmd.Execute()
 		require.Error(t, err)
+	})
+
+	t.Run("FilterInexistentSortedError", func(t *testing.T) {
+		cmd := New()
+		cmd.SetArgs([]string{"--event-types", "INEXISTENT"})
+
+		var devNull bytes.Buffer
+		cmd.SetErr(&devNull)
+		cmd.SetOut(&devNull)
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		msg := err.Error()
+		// Supported event types must be listed in alphabetical order.
+		require.Less(t, strings.Index(msg, "PROCESS_EXEC"), strings.Index(msg, "PROCESS_EXIT"),
+			"PROCESS_EXEC should appear before PROCESS_EXIT in sorted output")
+		require.Less(t, strings.Index(msg, "PROCESS_EXIT"), strings.Index(msg, "UNDEF"),
+			"PROCESS_EXIT should appear before UNDEF in sorted output")
 	})
 }
 
@@ -171,4 +191,36 @@ func Test_GetEvents_FilterFields(t *testing.T) {
 			assert.Equal(t, "deathstar", class)
 		}
 	})
+}
+
+func Test_GetEvents_ClosedStdinNoNilPanic(t *testing.T) {
+	oldStdin := os.Stdin
+	t.Cleanup(func() { os.Stdin = oldStdin })
+
+	// os.NewFile with an invalid fd causes Stat() to return (nil, error).
+	// Before the fix RunE would panic on fi.Mode() when fi is nil.
+	os.Stdin = os.NewFile(^uintptr(0), "closed")
+
+	cmd := New()
+	cmd.SetArgs([]string{})
+	var buf bytes.Buffer
+	cmd.SetErr(&buf)
+	cmd.SetOut(&buf)
+
+	// Must not panic; falls through to gRPC and gets a connection error instead.
+	require.NotPanics(t, func() { cmd.Execute() })
+}
+
+func Test_GetEvents_RegularFileStdin(t *testing.T) {
+	oldStdin := os.Stdin
+	t.Cleanup(func() { os.Stdin = oldStdin })
+
+	events, err := os.Open(testutils.RepoRootPath("testdata/events.json"))
+	require.NoError(t, err)
+	t.Cleanup(func() { events.Close() })
+	os.Stdin = events
+
+	cmd := New()
+	output := testutils.RedirectStdoutExecuteCmd(t, cmd)
+	assert.Equal(t, 3, bytes.Count(output, []byte("\n")))
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package process
 
 import (
@@ -15,6 +17,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	corev1 "k8s.io/api/core/v1"
+)
+
+var (
+	k8s watcher.PodAccessor
 )
 
 func getExecCommand(probe *corev1.Probe) []string {
@@ -71,7 +77,7 @@ func getPodInfo(
 	args string,
 	nspid uint32,
 ) *tetragon.Pod {
-	if containerID == "" {
+	if w == nil || containerID == "" {
 		return nil
 	}
 	pod, container, ok := w.FindContainer(containerID)

@@ -14,11 +14,6 @@ import (
 	"github.com/cilium/ebpf/internal/unix"
 )
 
-// HaveProgType probes the running kernel for the availability of the specified program type.
-//
-// Deprecated: use HaveProgramType() instead.
-var HaveProgType = HaveProgramType
-
 // HaveProgramType probes the running kernel for the availability of the specified program type.
 //
 // See the package documentation for the meaning of the error return value.
@@ -281,8 +276,8 @@ func haveProgramHelper(pt ebpf.ProgramType, helper asm.BuiltinFunc) error {
 		prog.Close()
 	}
 
-	var verr *ebpf.VerifierError
-	if !errors.As(err, &verr) {
+	verr, ok := errors.AsType[*ebpf.VerifierError](err)
+	if !ok {
 		return err
 	}
 

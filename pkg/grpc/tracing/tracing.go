@@ -69,16 +69,10 @@ func kprobeAction(act uint64) tetragon.KprobeAction {
 	switch act {
 	case tracingapi.ActionPost:
 		return tetragon.KprobeAction_KPROBE_ACTION_POST
-	case tracingapi.ActionFollowFd:
-		return tetragon.KprobeAction_KPROBE_ACTION_FOLLOWFD
 	case tracingapi.ActionSigKill:
 		return tetragon.KprobeAction_KPROBE_ACTION_SIGKILL
-	case tracingapi.ActionUnfollowFd:
-		return tetragon.KprobeAction_KPROBE_ACTION_UNFOLLOWFD
 	case tracingapi.ActionOverride:
 		return tetragon.KprobeAction_KPROBE_ACTION_OVERRIDE
-	case tracingapi.ActionCopyFd:
-		return tetragon.KprobeAction_KPROBE_ACTION_COPYFD
 	case tracingapi.ActionGetUrl:
 		return tetragon.KprobeAction_KPROBE_ACTION_GETURL
 	case tracingapi.ActionLookupDns:
@@ -97,6 +91,8 @@ func kprobeAction(act uint64) tetragon.KprobeAction {
 		return tetragon.KprobeAction_KPROBE_ACTION_CLEANUPENFORCERNOTIFICATION
 	case tracingapi.ActionSet:
 		return tetragon.KprobeAction_KPROBE_ACTION_SET
+	case tracingapi.ActionUpdateState:
+		return tetragon.KprobeAction_KPROBE_ACTION_UPDATE_STATE
 	default:
 		return tetragon.KprobeAction_KPROBE_ACTION_UNKNOWN
 	}
@@ -116,6 +112,10 @@ func getKprobeArgument(arg tracingapi.MsgGenericKprobeArg) *tetragon.KprobeArgum
 	switch e := arg.(type) {
 	case tracingapi.MsgGenericKprobeArgInt:
 		getKprobeArgInt(e, a)
+	case tracingapi.MsgGenericKprobeArgError:
+		errorArg := &tetragon.KprobeError{Message: e.Message}
+		a.Arg = &tetragon.KprobeArgument_ErrorArg{ErrorArg: errorArg}
+		a.Label = e.Label
 	case tracingapi.MsgGenericKprobeArgUInt:
 		a.Arg = &tetragon.KprobeArgument_UintArg{UintArg: e.Value}
 		a.Label = e.Label
@@ -175,6 +175,13 @@ func getKprobeArgument(arg tracingapi.MsgGenericKprobeArg) *tetragon.KprobeArgum
 			Port:   e.SinPort,
 		}
 		a.Arg = &tetragon.KprobeArgument_SockaddrArg{SockaddrArg: sockaddrArg}
+		a.Label = e.Label
+	case tracingapi.MsgGenericKprobeArgSockaddrUn:
+		sockaddrUnArg := &tetragon.KprobeSockaddrUn{
+			Family: familyString(e.Family),
+			Path:   e.Path,
+		}
+		a.Arg = &tetragon.KprobeArgument_SockaddrunArg{SockaddrunArg: sockaddrUnArg}
 		a.Label = e.Label
 	case tracingapi.MsgGenericKprobeArgCred:
 		credArg := &tetragon.ProcessCredentials{
@@ -360,56 +367,8 @@ func GetProcessKprobe(event *MsgGenericKprobeUnix) *tetragon.ProcessKprobe {
 		tetragonData = append(tetragonData, getKprobeArgument(arg))
 	}
 
-	var kernelStackTrace []*tetragon.StackTraceEntry
-	for _, addr := range event.KernelStackTrace {
-		if addr == 0 {
-			// the stack trace from the MsgGenericKprobeUnix is a fixed size
-			// array, [unix.PERF_MAX_STACK_DEPTH]uint64, used for binary decode,
-			// it might contain multiple zeros to ignore since stack trace might
-			// be less than PERF_MAX_STACK_DEPTH most of the time.
-			continue
-		}
-		kernelSymbols, err := ksyms.KernelSymbols()
-		if err != nil {
-			logger.GetLogger().Warn("stacktrace: failed to read kernel symbols", logfields.Error, err)
-			continue
-		}
-		fnOffset, err := kernelSymbols.GetFnOffset(addr)
-		if err != nil {
-			// maybe group those errors as they might come in pack
-			logger.GetLogger().Warn("stacktrace: failed to retrieve symbol and offset", "address", fmt.Sprintf("0x%x", addr))
-			continue
-		}
-		entry := &tetragon.StackTraceEntry{
-			Offset: fnOffset.Offset,
-			Symbol: fnOffset.SymName,
-		}
-		if option.Config.ExposeStackAddresses {
-			entry.Address = addr
-		}
-		kernelStackTrace = append(kernelStackTrace, entry)
-	}
-
-	var userStackTrace []*tetragon.StackTraceEntry
-	for _, addr := range event.UserStackTrace {
-		if addr == 0 {
-			continue
-		}
-		// TODO extract symbols from procfs
-		entry := &tetragon.StackTraceEntry{}
-		fsym, err := procsyms.GetFnSymbol(int(event.Msg.Tid), addr)
-		if err != nil {
-			logger.GetLogger().Debug("stacktrace: failed to retrieve symbol, offset and module", "address", fmt.Sprintf("0x%x", addr))
-			continue
-		}
-		entry.Offset = fsym.Offset
-		entry.Module = fsym.Module
-		entry.Symbol = fsym.Name
-		if option.Config.ExposeStackAddresses {
-			entry.Address = addr
-		}
-		userStackTrace = append(userStackTrace, entry)
-	}
+	kernelStackTrace := kernelStack(event.Msg, event.KernelStackTrace[:])
+	userStackTrace := userStack(event.Msg, event.UserStackTrace[:])
 
 	tetragonEvent := &tetragon.ProcessKprobe{
 		Process:          tetragonProcess,
@@ -437,7 +396,7 @@ func GetProcessKprobe(event *MsgGenericKprobeUnix) *tetragon.ProcessKprobe {
 		(ec.Needed(tetragonProcess) ||
 			(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessKprobeAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, event.Msg.Common.Ktime, event.Msg.ProcessKey.Ktime, event)
+		ec.Add(nil, tetragonEvent, ktime.ToProto(event.Msg.Common.Ktime), event.Msg.ProcessKey.Ktime, event)
 		return nil
 	}
 
@@ -457,6 +416,75 @@ func GetProcessKprobe(event *MsgGenericKprobeUnix) *tetragon.ProcessKprobe {
 	}
 
 	return tetragonEvent
+}
+
+func kernelStack(msg *tracingapi.MsgGenericKprobe, addresses []uint64) []*tetragon.StackTraceEntry {
+	if !msg.HasKernelStack() {
+		return nil
+	}
+
+	var stackTrace []*tetragon.StackTraceEntry
+	kernelSymbols, err := ksyms.KernelSymbols()
+	if err != nil {
+		logger.GetLogger().Warn("stacktrace: failed to read kernel symbols", logfields.Error, err)
+		return stackTrace
+	}
+
+	for _, addr := range addresses {
+		if addr == 0 {
+			// addresses comes from a fixed-size
+			// [constants.PERF_MAX_STACK_DEPTH]uint64 array used for binary decode;
+			// it may contain trailing zeros to ignore when the stack trace is
+			// shorter than PERF_MAX_STACK_DEPTH.
+			continue
+		}
+		fnOffset, err := kernelSymbols.GetFnOffset(addr)
+		if err != nil {
+			// maybe group those errors as they might come in pack
+			logger.GetLogger().Warn("stacktrace: failed to retrieve symbol and offset", "address", fmt.Sprintf("0x%x", addr), "err", err.Error())
+			continue
+		}
+		entry := &tetragon.StackTraceEntry{
+			Offset: fnOffset.Offset,
+			Symbol: fnOffset.SymName,
+		}
+		if option.Config.ExposeStackAddresses {
+			entry.Address = addr
+		}
+		stackTrace = append(stackTrace, entry)
+	}
+
+	return stackTrace
+}
+
+func userStack(msg *tracingapi.MsgGenericKprobe, addresses []uint64) []*tetragon.StackTraceEntry {
+	if !msg.HasUserStack() {
+		return nil
+	}
+
+	var stackTrace []*tetragon.StackTraceEntry
+
+	for _, addr := range addresses {
+		if addr == 0 {
+			continue
+		}
+		// TODO extract symbols from procfs
+		entry := &tetragon.StackTraceEntry{}
+		fsym, err := procsyms.GetFnSymbol(int(msg.Tid), addr)
+		if err != nil {
+			logger.GetLogger().Debug("stacktrace: failed to retrieve symbol, offset and module", "address", fmt.Sprintf("0x%x", addr))
+			continue
+		}
+		entry.Offset = fsym.Offset
+		entry.Module = fsym.Module
+		entry.Symbol = fsym.Name
+		if option.Config.ExposeStackAddresses {
+			entry.Address = addr
+		}
+		stackTrace = append(stackTrace, entry)
+	}
+
+	return stackTrace
 }
 
 type MsgGenericTracepointUnix struct {
@@ -487,6 +515,8 @@ func familyString(family uint16) string {
 		return "AF_INET"
 	case constants.AF_INET6:
 		return "AF_INET6"
+	case constants.AF_UNIX:
+		return "AF_UNIX"
 	}
 	return ""
 }
@@ -550,6 +580,14 @@ func (msg *MsgGenericTracepointUnix) HandleMessage() *tetragon.GetEventsResponse
 				BytesArg: v,
 			}})
 
+		case tracingapi.MsgGenericKprobeArgError:
+			error_arg := tetragon.KprobeError{
+				Message: v.Message,
+			}
+			tetragonArgs = append(tetragonArgs, &tetragon.KprobeArgument{Arg: &tetragon.KprobeArgument_ErrorArg{
+				ErrorArg: &error_arg,
+			}})
+
 		case tracingapi.MsgGenericKprobeArgSkb:
 			skb := tetragon.KprobeSkb{
 				Family:      familyString(v.Family),
@@ -599,6 +637,16 @@ func (msg *MsgGenericTracepointUnix) HandleMessage() *tetragon.GetEventsResponse
 
 			tetragonArgs = append(tetragonArgs, &tetragon.KprobeArgument{Arg: &tetragon.KprobeArgument_SockaddrArg{
 				SockaddrArg: &address,
+			}})
+
+		case tracingapi.MsgGenericKprobeArgSockaddrUn:
+			address := tetragon.KprobeSockaddrUn{
+				Family: familyString(v.Family),
+				Path:   v.Path,
+			}
+
+			tetragonArgs = append(tetragonArgs, &tetragon.KprobeArgument{Arg: &tetragon.KprobeArgument_SockaddrunArg{
+				SockaddrunArg: &address,
 			}})
 
 		case tracingapi.MsgGenericSyscallID:
@@ -656,7 +704,7 @@ func (msg *MsgGenericTracepointUnix) HandleMessage() *tetragon.GetEventsResponse
 		(ec.Needed(tetragonProcess) ||
 			(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessTracepointAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, msg.Msg.Common.Ktime, msg.Msg.ProcessKey.Ktime, msg)
+		ec.Add(nil, tetragonEvent, ktime.ToProto(msg.Msg.Common.Ktime), msg.Msg.ProcessKey.Ktime, msg)
 		return nil
 	}
 
@@ -679,8 +727,7 @@ func (msg *MsgGenericTracepointUnix) HandleMessage() *tetragon.GetEventsResponse
 }
 
 func (msg *MsgGenericTracepointUnix) Cast(o any) notify.Message {
-	t := o.(MsgGenericTracepointUnix)
-	return &t
+	return new(o.(MsgGenericTracepointUnix))
 }
 
 func (msg *MsgGenericTracepointUnix) PolicyInfo() tracingpolicy.PolicyInfo {
@@ -707,6 +754,10 @@ func (msg *MsgGenericKprobeUnix) GetArgs() *[]tracingapi.MsgGenericKprobeArg {
 	return &msg.Args
 }
 
+func (msg *MsgGenericKprobeUnix) GetName() string {
+	return msg.FuncName
+}
+
 func (msg *MsgGenericKprobeUnix) Notify() bool {
 	return true
 }
@@ -731,8 +782,7 @@ func (msg *MsgGenericKprobeUnix) HandleMessage() *tetragon.GetEventsResponse {
 }
 
 func (msg *MsgGenericKprobeUnix) Cast(o any) notify.Message {
-	t := o.(MsgGenericKprobeUnix)
-	return &t
+	return new(o.(MsgGenericKprobeUnix))
 }
 
 func (msg *MsgGenericKprobeUnix) PolicyInfo() tracingpolicy.PolicyInfo {
@@ -779,7 +829,7 @@ func GetProcessLoader(msg *MsgProcessLoaderUnix) *tetragon.ProcessLoader {
 		(ec.Needed(tetragonProcess) ||
 			((tetragonProcess.Pid.Value > 1) && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessLoaderAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, msg.Msg.Common.Ktime, msg.Msg.ProcessKey.Ktime, msg)
+		ec.Add(nil, tetragonEvent, ktime.ToProto(msg.Msg.Common.Ktime), msg.Msg.ProcessKey.Ktime, msg)
 		return nil
 	}
 
@@ -812,25 +862,29 @@ func (msg *MsgProcessLoaderUnix) HandleMessage() *tetragon.GetEventsResponse {
 }
 
 func (msg *MsgProcessLoaderUnix) Cast(o any) notify.Message {
-	t := o.(MsgProcessLoaderUnix)
-	return &t
+	return new(o.(MsgProcessLoaderUnix))
 }
 
 type MsgGenericUprobeUnix struct {
-	Msg          *tracingapi.MsgGenericKprobe
-	Path         string
-	Symbol       string
-	Offset       uint64
-	RefCtrOffset uint64
-	PolicyName   string
-	Message      string
-	Args         []tracingapi.MsgGenericKprobeArg
-	Data         []tracingapi.MsgGenericKprobeArg
-	Tags         []string
+	Msg            *tracingapi.MsgGenericKprobe
+	Path           string
+	Symbol         string
+	Offset         uint64
+	RefCtrOffset   uint64
+	PolicyName     string
+	Message        string
+	Args           []tracingapi.MsgGenericKprobeArg
+	Data           []tracingapi.MsgGenericKprobeArg
+	Tags           []string
+	UserStackTrace [constants.PERF_MAX_STACK_DEPTH]uint64
 }
 
 func (msg *MsgGenericUprobeUnix) GetArgs() *[]tracingapi.MsgGenericKprobeArg {
 	return &msg.Args
+}
+
+func (msg *MsgGenericUprobeUnix) GetName() string {
+	return msg.Symbol
 }
 
 func (msg *MsgGenericUprobeUnix) Notify() bool {
@@ -875,20 +929,23 @@ func GetProcessUprobe(event *MsgGenericUprobeUnix) *tetragon.ProcessUprobe {
 		tetragonData = append(tetragonData, getKprobeArgument(data))
 	}
 
+	userStackTrace := userStack(event.Msg, event.UserStackTrace[:])
+
 	tetragonEvent := &tetragon.ProcessUprobe{
-		Process:      tetragonProcess,
-		Parent:       tetragonParent,
-		Ancestors:    tetragonAncestors,
-		Path:         event.Path,
-		Symbol:       event.Symbol,
-		PolicyName:   event.PolicyName,
-		Message:      event.Message,
-		Args:         tetragonArgs,
-		Data:         tetragonData,
-		Tags:         event.Tags,
-		Offset:       event.Offset,
-		RefCtrOffset: event.RefCtrOffset,
-		Action:       kprobeAction(event.Msg.ActionId),
+		Process:        tetragonProcess,
+		Parent:         tetragonParent,
+		Ancestors:      tetragonAncestors,
+		Path:           event.Path,
+		Symbol:         event.Symbol,
+		PolicyName:     event.PolicyName,
+		Message:        event.Message,
+		Args:           tetragonArgs,
+		Data:           tetragonData,
+		Tags:           event.Tags,
+		Offset:         event.Offset,
+		RefCtrOffset:   event.RefCtrOffset,
+		Action:         kprobeAction(event.Msg.ActionId),
+		UserStackTrace: userStackTrace,
 	}
 
 	if tetragonProcess.Pid == nil {
@@ -900,7 +957,7 @@ func GetProcessUprobe(event *MsgGenericUprobeUnix) *tetragon.ProcessUprobe {
 		(ec.Needed(tetragonProcess) ||
 			(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessUprobeAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, event.Msg.Common.Ktime, event.Msg.ProcessKey.Ktime, event)
+		ec.Add(nil, tetragonEvent, ktime.ToProto(event.Msg.Common.Ktime), event.Msg.ProcessKey.Ktime, event)
 		return nil
 	}
 
@@ -930,8 +987,7 @@ func (msg *MsgGenericUprobeUnix) HandleMessage() *tetragon.GetEventsResponse {
 }
 
 func (msg *MsgGenericUprobeUnix) Cast(o any) notify.Message {
-	t := o.(MsgGenericUprobeUnix)
-	return &t
+	return new(o.(MsgGenericUprobeUnix))
 }
 
 type MsgGenericUsdtUnix struct {
@@ -1006,7 +1062,7 @@ func GetProcessUsdt(event *MsgGenericUsdtUnix) *tetragon.ProcessUsdt {
 		(ec.Needed(tetragonProcess) ||
 			(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessUsdtAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, event.Msg.Common.Ktime, event.Msg.ProcessKey.Ktime, event)
+		ec.Add(nil, tetragonEvent, ktime.ToProto(event.Msg.Common.Ktime), event.Msg.ProcessKey.Ktime, event)
 		return nil
 	}
 
@@ -1036,8 +1092,7 @@ func (msg *MsgGenericUsdtUnix) HandleMessage() *tetragon.GetEventsResponse {
 }
 
 func (msg *MsgGenericUsdtUnix) Cast(o any) notify.Message {
-	t := o.(MsgGenericUsdtUnix)
-	return &t
+	return new(o.(MsgGenericUsdtUnix))
 }
 
 type MsgImaHash struct {
@@ -1079,8 +1134,7 @@ func (msg *MsgGenericLsmUnix) HandleMessage() *tetragon.GetEventsResponse {
 }
 
 func (msg *MsgGenericLsmUnix) Cast(o any) notify.Message {
-	t := o.(MsgGenericLsmUnix)
-	return &t
+	return new(o.(MsgGenericLsmUnix))
 }
 
 func (msg *MsgGenericLsmUnix) PolicyInfo() tracingpolicy.PolicyInfo {
@@ -1149,7 +1203,7 @@ func GetProcessLsm(event *MsgGenericLsmUnix) *tetragon.ProcessLsm {
 		(ec.Needed(tetragonProcess) ||
 			(tetragonProcess.Pid.Value > 1 && ec.Needed(tetragonParent)) ||
 			(option.Config.EnableProcessLsmAncestors && ec.NeededAncestors(parent, ancestors))) {
-		ec.Add(nil, tetragonEvent, event.Msg.Common.Ktime, event.Msg.ProcessKey.Ktime, event)
+		ec.Add(nil, tetragonEvent, ktime.ToProto(event.Msg.Common.Ktime), event.Msg.ProcessKey.Ktime, event)
 		return nil
 	}
 
@@ -1201,6 +1255,5 @@ func (msg *MsgProcessThrottleUnix) HandleMessage() *tetragon.GetEventsResponse {
 }
 
 func (msg *MsgProcessThrottleUnix) Cast(o any) notify.Message {
-	t := o.(MsgProcessThrottleUnix)
-	return &t
+	return new(o.(MsgProcessThrottleUnix))
 }

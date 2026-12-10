@@ -21,6 +21,7 @@ char _license[] __attribute__((section("license"), used)) = "Dual BSD/GPL";
 int generic_lsm_setup_event(void *ctx);
 int generic_lsm_process_event(void *ctx);
 int generic_lsm_process_filter(void *ctx);
+int generic_lsm_process_filter_2(void *ctx);
 int generic_lsm_filter_arg(void *ctx);
 int generic_lsm_filter_arg_2(void *ctx);
 int generic_lsm_actions(void *ctx);
@@ -36,6 +37,7 @@ struct {
 		[TAIL_CALL_SETUP] = (void *)&generic_lsm_setup_event,
 		[TAIL_CALL_PROCESS] = (void *)&generic_lsm_process_event,
 		[TAIL_CALL_FILTER] = (void *)&generic_lsm_process_filter,
+		[TAIL_CALL_FILTER_2] = (void *)&generic_lsm_process_filter_2,
 		[TAIL_CALL_ARGS] = (void *)&generic_lsm_filter_arg,
 		[TAIL_CALL_ACTIONS] = (void *)&generic_lsm_actions,
 #ifndef __V61_BPF_PROG
@@ -73,14 +75,16 @@ generic_lsm_process_event(void *ctx)
 __attribute__((section("lsm"), used)) int
 generic_lsm_process_filter(void *ctx)
 {
-	int ret;
+	return generic_process_filter_stage(ctx, GENERIC_FILTER_STAGE_ALL, TAIL_CALL_SETUP,
+					    (struct bpf_map_def *)&lsm_calls);
+}
 
-	ret = generic_process_filter();
-	if (ret == PFILTER_CONTINUE)
-		tail_call(ctx, &lsm_calls, TAIL_CALL_FILTER);
-	else if (ret == PFILTER_ACCEPT)
-		tail_call(ctx, &lsm_calls, TAIL_CALL_SETUP);
-	return PFILTER_REJECT;
+__attribute__((section("lsm"), used)) int
+generic_lsm_process_filter_2(void *ctx)
+{
+	/* reached only in split mode, see filter_run_stage_1/2() */
+	return generic_process_filter_stage(ctx, GENERIC_FILTER_STAGE_2, TAIL_CALL_SETUP,
+					    (struct bpf_map_def *)&lsm_calls);
 }
 
 #ifdef __LARGE_BPF_PROG
@@ -109,9 +113,10 @@ generic_lsm_actions(void *ctx)
 	bool postit = generic_actions(ctx, (struct bpf_map_def *)&lsm_calls);
 
 	struct msg_generic_kprobe *e;
-	int zero = 0;
+	heap_key_t key = heap_key();
+	int ret;
 
-	e = map_lookup_elem(&process_call_heap, &zero);
+	e = map_lookup_elem(&process_call_heap, &key);
 	if (!e)
 		return 0;
 
@@ -130,8 +135,13 @@ generic_lsm_actions(void *ctx)
 #endif
 
 	// If NoPost action is set, check for Override action here
-	if (!e->lsm.post)
-		return try_override(ctx, (struct bpf_map_def *)&override_tasks);
+	if (!e->lsm.post) {
+		ret = try_override(ctx, (struct bpf_map_def *)&override_tasks);
+		// Non zero return skips the output program, release heaps here.
+		if (ret)
+			heap_dtor(ret);
+		return ret;
+	}
 
 	return 0;
 }

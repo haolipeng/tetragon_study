@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Tetragon
+
+//go:build !windows
+
+package tracing
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/cilium/tetragon/pkg/idtable"
+	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/sensors"
+	"github.com/cilium/tetragon/pkg/sensors/program"
+)
+
+// ErrFentryEnforcement is returned for enforcement actions on fentries, which
+// are not implemented yet.
+var ErrFentryEnforcement = errors.New("enforcement actions (Override, Signal, Sigkill, Set, NotifyEnforcer) are not implemented for fentries yet, use kprobes instead")
+
+type observerFentrySensor struct {
+	name string
+}
+
+func init() {
+	fentry := &observerFentrySensor{
+		name: "fentrry sensor",
+	}
+	sensors.RegisterProbeType("generic_fentry", fentry)
+}
+
+func createGenericFentrySensor(
+	spec *v1alpha1.TracingPolicySpec,
+	name string,
+	polInfo *policyInfo,
+	valInfo []*kpValidateInfo,
+) (*sensors.Sensor, error) {
+	return createGenericKprobeSensor(spec, name, polInfo, valInfo, fentry)
+}
+
+func (k *observerFentrySensor) LoadProbe(args sensors.LoadProbeArgs) error {
+	return loadGenericFentrySensor(args.BPFDir, args.Load, args.Maps, args.Verbose)
+}
+
+func loadGenericFentrySensor(bpfDir string, load *program.Program, maps []*program.Map, verbose int) error {
+	if id, ok := load.LoaderData.(idtable.EntryID); ok {
+		return loadSingleKprobeSensor(id, bpfDir, load, maps, verbose, true)
+	}
+	return fmt.Errorf("invalid loadData type: expecting idtable.EntryID and got: %T (%v)",
+		load.LoaderData, load.LoaderData)
+}

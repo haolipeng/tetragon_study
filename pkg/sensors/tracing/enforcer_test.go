@@ -31,6 +31,7 @@ import (
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/sensors"
+	"github.com/cilium/tetragon/pkg/sensors/base"
 	"github.com/cilium/tetragon/pkg/syscallinfo"
 	"github.com/cilium/tetragon/pkg/testutils"
 	tus "github.com/cilium/tetragon/pkg/testutils/sensors"
@@ -61,17 +62,13 @@ func newCmdChecker(cmd string, checkFn func(t *testing.T, err error, rc int)) cm
 func testEnforcer(t *testing.T, configHook string,
 	checker *eventchecker.UnorderedEventChecker,
 	cmds ...cmdChecker) {
-
 	var doneWG, readyWG sync.WaitGroup
 	defer doneWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
 	defer cancel()
 
-	err := os.WriteFile(testConfigFile, []byte(configHook), 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, configHook)
 
 	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
 	if err != nil {
@@ -361,7 +358,7 @@ func TestEnforcerSecuritySigKill(t *testing.T) {
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
-  name: "syswritefollowfdpsswd"
+  name: "syswritepsswd"
 spec:
   options:
     - name: "override-method"
@@ -383,10 +380,6 @@ spec:
         operator: "Equal"
         values:
         - "` + tempFile + `"
-      matchActions:
-      - action: FollowFD
-        argFd: 0
-        argName: 1
   - call: "sys_close"
     syscall: true
     args:
@@ -398,10 +391,6 @@ spec:
         operator: "Equal"
         values:
         - "` + tempFile + `"
-      matchActions:
-      - action: UnfollowFD
-        argFd: 0
-        argName: 0
   - call: "sys_pwrite64"
     syscall: true
     args:
@@ -453,7 +442,7 @@ func TestEnforcerSecurityNotifyEnforcer(t *testing.T) {
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
-  name: "syswritefollowfdpsswd"
+  name: "syswritepsswd"
 spec:
   options:
     - name: "override-method"
@@ -475,10 +464,6 @@ spec:
         operator: "Equal"
         values:
         - "` + tempFile + `"
-      matchActions:
-      - action: FollowFD
-        argFd: 0
-        argName: 1
   - call: "sys_close"
     syscall: true
     args:
@@ -490,10 +475,6 @@ spec:
         operator: "Equal"
         values:
         - "` + tempFile + `"
-      matchActions:
-      - action: UnfollowFD
-        argFd: 0
-        argName: 0
   - call: "sys_pwrite64"
     syscall: true
     args:
@@ -766,6 +747,8 @@ func testEnforcerPersistentKeep(t *testing.T, builder func() *EnforcerSpecBuilde
 
 	// Remove all servers - simulate tetragon exit with KeepSensorsOnExit
 	mgr.RemoveAllSensors(ctx)
+	require.NoError(t, base.GetInitialSensorTest(t).Unload(false))
+	defer os.RemoveAll(bpf.MapPrefixPath())
 
 	// bpf pinned links removal is asynchronous, we need to wait to be sure it's gone
 	// (if for some reason it's gone)
@@ -882,7 +865,7 @@ func testEnforcerPersistentUnload(t *testing.T, builder func() *EnforcerSpecBuil
 	run(1, expected)
 
 	// disable the policy and we should get rid of the enforcement
-	err = mgr.DisableTracingPolicy(ctx, tp.TpName(), "")
+	err = mgr.DisableTracingPolicy(ctx, tp.TpName(), "", tp.TpDomain())
 	require.NoError(t, err)
 
 	// bpf pinned links removal is asynchronous, we need to wait to be sure it's gone
@@ -892,14 +875,14 @@ func testEnforcerPersistentUnload(t *testing.T, builder func() *EnforcerSpecBuil
 	run(2, "exit status 22")
 
 	// enable the policy and we should get the enforcement
-	err = mgr.EnableTracingPolicy(ctx, tp.TpName(), "")
+	err = mgr.EnableTracingPolicy(ctx, tp.TpName(), "", tp.TpDomain())
 	require.NoError(t, err)
 
 	// third run - sensors are loaded, we should get kill/override
 	run(3, expected)
 
 	// remove the policy and we should get rid of the enforcement
-	err = mgr.DeleteTracingPolicy(ctx, tp.TpName(), "")
+	err = mgr.DeleteTracingPolicy(ctx, tp.TpName(), "", tp.TpDomain())
 	require.NoError(t, err)
 
 	// bpf pinned links removal is asynchronous, we need to wait to be sure it's gone
@@ -931,7 +914,6 @@ func TestEnforcerPersistentOverride(t *testing.T) {
 }
 
 func TestEnforcerPersistentKill(t *testing.T) {
-
 	test := testutils.RepoRootPath("contrib/tester-progs/enforcer-tester")
 
 	builder := func() *EnforcerSpecBuilder {

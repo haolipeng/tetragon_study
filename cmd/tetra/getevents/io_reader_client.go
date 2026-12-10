@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
+	"github.com/cilium/tetragon/cmd/tetra/common"
 	"github.com/cilium/tetragon/pkg/event"
 	"github.com/cilium/tetragon/pkg/fieldfilters"
 	"github.com/cilium/tetragon/pkg/filters"
@@ -31,8 +32,11 @@ type ioReaderClient struct {
 }
 
 func newIOReaderClient(reader io.Reader, debug bool) *ioReaderClient {
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(nil, max(bufio.MaxScanTokenSize, common.MaxRecvMsgSize))
+
 	return &ioReaderClient{
-		scanner:      bufio.NewScanner(reader),
+		scanner:      scanner,
 		unmarshaller: protojson.UnmarshalOptions{DiscardUnknown: true},
 		debug:        debug,
 	}
@@ -95,11 +99,15 @@ func (i *ioReaderClient) DisableSensor(_ context.Context, _ *tetragon.DisableSen
 	panic("stub")
 }
 
-func (i *ioReaderClient) GetStackTraceTree(_ context.Context, _ *tetragon.GetStackTraceTreeRequest, _ ...grpc.CallOption) (*tetragon.GetStackTraceTreeResponse, error) {
+func (i *ioReaderClient) ListDomains(_ context.Context, _ *tetragon.ListDomainsRequest, _ ...grpc.CallOption) (*tetragon.ListDomainsResponse, error) {
 	panic("stub")
 }
 
 func (i *ioReaderClient) GetVersion(_ context.Context, _ *tetragon.GetVersionRequest, _ ...grpc.CallOption) (*tetragon.GetVersionResponse, error) {
+	panic("stub")
+}
+
+func (i *ioReaderClient) GetInfo(_ context.Context, _ *tetragon.GetInfoRequest, _ ...grpc.CallOption) (*tetragon.GetInfoResponse, error) {
 	panic("stub")
 }
 
@@ -108,8 +116,10 @@ func (i *ioReaderClient) Recv() (*tetragon.GetEventsResponse, error) {
 		res := &tetragon.GetEventsResponse{}
 		line := i.scanner.Bytes()
 		err := i.unmarshaller.Unmarshal(line, res)
-		if err != nil && i.debug {
-			fmt.Fprintf(os.Stderr, "DEBUG: failed unmarshal: %s: %s\n", line, err)
+		if err != nil {
+			if i.debug {
+				fmt.Fprintf(os.Stderr, "DEBUG: failed unmarshal: %s: %s\n", line, err)
+			}
 			continue
 		}
 		if !filters.Apply(i.allowlist, nil, &event.Event{Event: res}) {

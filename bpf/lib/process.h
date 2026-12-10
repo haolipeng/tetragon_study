@@ -13,6 +13,7 @@
 #include "policy_stats.h"
 #include "errmetrics.h"
 #include "environ_conf.h"
+#include "config.h"
 
 /* Applying 'packed' attribute to structs causes clang to write to the
  * members byte-by-byte, as offsets may not be aligned. This is bad for
@@ -207,7 +208,7 @@ struct msg_clone_event {
 	__u32 nspid;
 	__u32 flags;
 	__u64 ktime;
-} __attribute__((packed));
+}; // All fields aligned so no 'packed' attribute.
 
 struct exit_info {
 	__u32 code;
@@ -269,9 +270,21 @@ struct heap_exe {
 	char end[STRING_POSTFIX_MAX_LENGTH];
 	__u32 len;
 	__u32 error;
-	__u32 arg_len;
-	__u32 arg_start;
 }; // All fields aligned so no 'packed' attribute.
+
+/* Internal state carried between execve initialization and send. */
+struct args_source {
+	__u64 start;
+	__u64 len;
+};
+
+struct args {
+	// NUL-delimited argv entries excluding argv[0].
+	char buf[MAXARGLENGTH];
+	// len includes every NUL byte copied from the process argument range.
+	__u32 len;
+	__u32 pad;
+};
 
 struct msg_execve_event {
 	struct msg_common common;
@@ -288,10 +301,11 @@ struct msg_execve_event {
 		char buffer[PADDED_BUFFER];
 	};
 	/* below fields are not part of the event, serve just as
-	 * heap for execve programs
+	 * heap for execve programs between execve and send.
 	 */
 #ifdef __LARGE_BPF_PROG
 	struct heap_exe exe;
+	struct args_source args_source;
 #endif
 }; // All fields aligned so no 'packed' attribute.
 
@@ -318,8 +332,6 @@ struct binary {
 	char end[STRING_POSTFIX_MAX_LENGTH];
 	// STRING_POSTFIX_MAX_LENGTH reversed last bytes of the path
 	char end_r[STRING_POSTFIX_MAX_LENGTH];
-	// args for the binary
-	char args[MAXARGLENGTH];
 	// matchBinary bitset for binary
 	// NB: everything after and including ->mb_bitset will not be zeroed on a new exec. See
 	// binary_reset().
@@ -336,7 +348,7 @@ binary_reset(struct binary *b)
 	//
 	// Do not zero the ->mb_bitset however, so that it can be inherited if exec() is called.
 	// This depends on ->mb_bitset being the last part of the struct.
-	memset(b, 0, offsetof(struct binary, mb_bitset));
+	__bpf_memset_builtin(b, 0, offsetof(struct binary, mb_bitset));
 }
 
 // The execve_map_value is tracked by the TGID of the thread group
@@ -350,6 +362,7 @@ struct execve_map_value {
 	struct msg_ns ns;
 	struct msg_capabilities caps;
 	struct binary bin;
+	struct args args;
 } __attribute__((packed)) __attribute__((aligned(8)));
 
 struct {
@@ -365,17 +378,6 @@ struct {
 	__type(key, __u32);
 	__type(value, struct binary);
 } tg_binary_heap SEC(".maps");
-
-// Parent binaries map is used for saving actual immediate parents
-// for processes to get check them in matchParentBinaries selector.
-// If multiple execs are called in same process without fork, the map
-// stores process binary itself instead of its parent binary.
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct binary);
-} tg_parents_bin SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -419,30 +421,6 @@ struct {
 	__type(key, __s32);
 	__type(value, struct execve_heap);
 } execve_heap SEC(".maps");
-
-/* The tg_execve_joined_info_map allows to join and combine
- * exec info that is gathered during different hooks
- * through the execve call. The list of current hooks is:
- *   1. kprobe/security_bprm_committing_creds
- *      For details check tg_kp_bprm_committing_creds bpf program.
- *   2. tracepoint/sys_execve
- *      For details see event_execve bpf program.
- *
- * Important: the information stored here is complementary
- * information only, the core logic should not depend on entries
- * of this map to be present.
- *
- * tgid+tid is key as execve is a complex syscall where failures
- * may happen at different levels and hooks, also the thread
- * that triggered and succeeded at execve will be the only new
- * and main thread.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 8192);
-	__type(key, __u64);
-	__type(value, struct execve_info);
-} tg_execve_joined_info_map SEC(".maps");
 
 /* The tg_execve_joined_info_map_stats will hold stats about
  * entries and map update errors.
@@ -502,7 +480,7 @@ FUNC_INLINE struct execve_map_value *execve_map_get(__u32 pid)
 		if (!value)
 			return 0;
 
-		memset(value, 0, sizeof(struct execve_map_value));
+		__bpf_memset_builtin(value, 0, sizeof(struct execve_map_value));
 		err = map_update_elem(&execve_map, &pid, value, 0);
 		if (!err) {
 			STATS_INC(execve_map_stats, COUNT);
@@ -530,46 +508,35 @@ FUNC_INLINE void execve_map_delete(__u32 pid)
 	}
 }
 
-FUNC_INLINE void execve_joined_info_map_set(__u64 tid, struct execve_info *info)
-{
-	int err;
-
-	err = map_update_elem(&tg_execve_joined_info_map, &tid, info, BPF_ANY);
-	if (!err) {
-		STATS_INC(tg_execve_joined_info_map_stats, COUNT);
-	} else {
-		/* -EBUSY or -ENOMEM with the help of the cntr error
-		 * on the stats map this can be a good indication of
-		 * long running workloads and if we have to make the
-		 * map size bigger for such cases.
-		 */
-		STATS_INC(tg_execve_joined_info_map_stats, EUPDATE);
-	}
-}
-
-/* Clear up some space for next threads */
-FUNC_INLINE void execve_joined_info_map_clear(__u64 tid)
-{
-	int err;
-
-	err = map_delete_elem(&tg_execve_joined_info_map, &tid);
-	if (!err) {
-		STATS_DEC(tg_execve_joined_info_map_stats, COUNT);
-	} else {
-		STATS_INC(tg_execve_joined_info_map_stats, EDELETE);
-	}
-	/* We don't care here about -ENOENT as there is no guarantee entries
-	 * will be present anyway.
-	 */
-}
-
-/* Returns an execve_info if found. A missing entry is perfectly fine as it
- * could mean we are not interested into storing more information about this task.
+/* Parent binaries map (tg_parents_bin) is used for saving actual immediate
+ * parents for processes to get check them in matchParentBinaries selector.
+ * If multiple execs are called in same process without fork, the map
+ * stores process binary itself instead of its parent binary.
+ *
+ * The tg_execve_joined_info_map allows to join and combine
+ * exec info that is gathered during different hooks
+ * through the execve call. The list of current hooks is:
+ *   1. kprobe/security_bprm_committing_creds
+ *      For details check tg_kp_bprm_committing_creds bpf program.
+ *   2. raw_tracepoint/sys_execve
+ *      For details see event_execve bpf program.
+ *
+ * Important: the information stored here is complementary
+ * information only, the core logic should not depend on entries
+ * of this map to be present.
+ *
+ * Both maps and their helpers are defined either on top of task storage or
+ * of hash maps, depending on the kernel support.
+ *
+ * NOTE: this include can't be moved to the top of the file, as the storage
+ * headers depend on definitions above: struct binary, struct execve_info,
+ * tg_execve_joined_info_map_stats and the STATS_INC/STATS_DEC macros.
  */
-FUNC_INLINE struct execve_info *execve_joined_info_map_get(__u64 tid)
-{
-	return map_lookup_elem(&tg_execve_joined_info_map, &tid);
-}
+#ifdef __TASK_STORAGE
+#include "process_storage_task.h"
+#else
+#include "process_storage_hash.h"
+#endif
 
 _Static_assert(sizeof(struct execve_map_value) % 8 == 0,
 	       "struct execve_map_value should have size multiple of 8 bytes");
@@ -628,7 +595,7 @@ event_output_update_error_metric(u8 msg_op, long err)
 	}
 }
 
-FUNC_INLINE void
+FUNC_INLINE bool
 perf_event_output_metric(void *ctx, u8 msg_op, void *map, u64 flags, void *data, u64 size)
 {
 	long err;
@@ -636,46 +603,47 @@ perf_event_output_metric(void *ctx, u8 msg_op, void *map, u64 flags, void *data,
 	err = perf_event_output(ctx, map, flags, data, size);
 	if (err < 0) {
 		event_output_update_error_metric(msg_op, err);
-		return;
+		return false;
 	}
 
-	policy_stats_update(POLICY_POST);
+	return true;
 }
 
 #ifdef __V511_BPF_PROG
 FUNC_INLINE long
 event_output(void *ctx, void *data, u64 size)
 {
-	struct tetragon_conf *conf;
-	int zero = 0;
-
-	conf = map_lookup_elem(&tg_conf_map, &zero);
-	if (conf && conf->use_perf_ring_buf)
+	if (CONFIG(USE_PERF_RING_BUF))
 		return perf_event_output(ctx, &tcpmon_map, BPF_F_CURRENT_CPU, data, size);
 	return ringbuf_output(&tg_rb_events, data, size, 0);
 }
 
-FUNC_INLINE void
+FUNC_INLINE bool
 event_output_metric(void *ctx, u8 msg_op, void *data, u64 size)
 {
-	struct tetragon_conf *conf;
-	int zero = 0;
 	long err;
 
-	conf = map_lookup_elem(&tg_conf_map, &zero);
-	if (conf && conf->use_perf_ring_buf) {
-		perf_event_output_metric(ctx, msg_op, &tcpmon_map, BPF_F_CURRENT_CPU, data, size);
-		return;
-	}
+	if (CONFIG(USE_PERF_RING_BUF))
+		return perf_event_output_metric(ctx, msg_op, &tcpmon_map, BPF_F_CURRENT_CPU, data, size);
 
 	err = ringbuf_output(&tg_rb_events, data, size, 0);
 
 	if (err < 0) {
 		event_output_update_error_metric(msg_op, err);
-		return;
+		return false;
 	}
 
-	policy_stats_update(POLICY_POST);
+	return true;
+}
+
+FUNC_INLINE void *
+event_ringbuf_reserve(u8 msg_op, u64 size)
+{
+	void *event = ringbuf_reserve(&tg_rb_events, size, 0);
+
+	if (!event)
+		event_output_update_error_metric(msg_op, -EAGAIN);
+	return event;
 }
 #else
 FUNC_INLINE long
@@ -684,10 +652,10 @@ event_output(void *ctx, void *data, u64 size)
 	return perf_event_output(ctx, &tcpmon_map, BPF_F_CURRENT_CPU, data, size);
 }
 
-FUNC_INLINE void
+FUNC_INLINE bool
 event_output_metric(void *ctx, u8 msg_op, void *data, u64 size)
 {
-	perf_event_output_metric(ctx, msg_op, &tcpmon_map, BPF_F_CURRENT_CPU, data, size);
+	return perf_event_output_metric(ctx, msg_op, &tcpmon_map, BPF_F_CURRENT_CPU, data, size);
 }
 #endif
 
@@ -729,8 +697,12 @@ read_exe(struct task_struct *task, struct heap_exe *exe)
 	asm volatile("%[len] &= 0xff;\n"
 		     : [len] "+r"(exe->len));
 	with_errmetrics(probe_read, exe->buf, exe->len, buffer);
-	if (revlen < STRING_POSTFIX_MAX_LENGTH)
+	if (revlen < STRING_POSTFIX_MAX_LENGTH) {
+		if (offset > MAX_BUF_LEN)
+			offset = MAX_BUF_LEN;
+
 		with_errmetrics(probe_read, exe->end, revlen, (char *)(buffer + offset));
+	}
 	return exe->len;
 }
 #endif

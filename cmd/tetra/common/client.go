@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
@@ -35,9 +36,9 @@ import (
 // Also note that the final backoff duration is completely random and chosen
 // between 0 and the final duration that was computed via to the params:
 // https://github.com/grpc/grpc-go/blob/v1.65.0/stream.go#L702
-func RetryPolicy(retries int) string {
-	if retries < 0 {
-		// gRPC should ignore the invalid retry policy but will issue a warning,
+func RetryPolicy(retries int, service string) string {
+	if retries <= 0 {
+		// An empty service config disables application-level retries.
 		return "{}"
 	}
 	// maxAttempt includes the first call
@@ -46,7 +47,9 @@ func RetryPolicy(retries int) string {
 	// since we need to provide a value >0
 	return fmt.Sprintf(`{
 	"methodConfig": [{
-	  "name": [{"service": "tetragon.FineGuidanceSensors"}],
+	  "name": [
+		{"service": "%s"}
+	  ],
 	  "retryPolicy": {
 		  "MaxAttempts": %d,
 		  "InitialBackoff": "1s",
@@ -54,42 +57,61 @@ func RetryPolicy(retries int) string {
 		  "BackoffMultiplier": 2,
 		  "RetryableStatusCodes": [ "UNAVAILABLE" ]
 	  }
-	}]}`, maxAttempt)
+	}]}`, service, maxAttempt)
 }
 
-func CliRunErr(fn func(ctx context.Context, cli tetragon.FineGuidanceSensorsClient), fnErr func(err error)) {
-	c, err := NewClientWithDefaultContextAndAddress()
-	if err != nil {
-		fnErr(err)
-		return
-	}
-	defer c.Close()
-	fn(c.Ctx, c.Client)
-}
-
-func CliRun(fn func(ctx context.Context, cli tetragon.FineGuidanceSensorsClient)) {
-	CliRunErr(fn, func(_ error) {})
-}
-
-type ClientWithContext struct {
-	Client tetragon.FineGuidanceSensorsClient
+// This can be reused for various tetra clients by embedding it in a struct that
+// has a client as a field using the connection.
+type ConnWithContext struct {
 	// Ctx is a combination of the signal context and the timeout context
 	Ctx context.Context
 	// SignalCtx is only the signal context, you might want to use that context
 	// when the command should never timeout (like a stream command)
 	SignalCtx context.Context
-	conn      *grpc.ClientConn
+	Conn      *grpc.ClientConn
 	// The signal context is the parent of the timeout context, so cancelling
 	// signal will cancel its child, timeout
 	signalCancel  context.CancelFunc
 	timeoutCancel context.CancelFunc
 }
 
+type ClientWithContext struct {
+	ConnWithContext
+	Client tetragon.FineGuidanceSensorsClient
+}
+
 // Close cleanup resources, it closes the connection and cancel the context
-func (c ClientWithContext) Close() {
-	c.conn.Close()
+func (c ConnWithContext) Close() {
+	c.Conn.Close()
 	c.signalCancel()
 	c.timeoutCancel() // this should be a nop
+}
+
+func NewConnWithContext(ctx context.Context, address string, timeout time.Duration, service string) (*ConnWithContext, error) {
+	c := &ConnWithContext{}
+
+	c.SignalCtx, c.signalCancel = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	c.Ctx, c.timeoutCancel = context.WithTimeout(c.SignalCtx, timeout)
+
+	tlsCreds, err := TLSCredentials(TLS)
+	if err != nil {
+		return nil, fmt.Errorf("building TLS credentials: %w", err)
+	}
+	creds := credentials.TransportCredentials(insecure.NewCredentials())
+	if tlsCreds != nil {
+		creds = tlsCreds
+	}
+	c.Conn, err = grpc.NewClient(address,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithDefaultServiceConfig(RetryPolicy(Retries, service)),
+		grpc.WithMaxCallAttempts(Retries+1), // maxAttempt includes the first call
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvMsgSize)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gRPC client with address %s: %w", address, err)
+	}
+
+	return c, nil
 }
 
 // NewClientWithDefaultContextAndAddress returns a client to a tetragon
@@ -101,21 +123,15 @@ func NewClientWithDefaultContextAndAddress() (*ClientWithContext, error) {
 }
 
 func NewClient(ctx context.Context, address string, timeout time.Duration) (*ClientWithContext, error) {
-	c := &ClientWithContext{}
-
-	c.SignalCtx, c.signalCancel = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	c.Ctx, c.timeoutCancel = context.WithTimeout(c.SignalCtx, timeout)
-
-	var err error
-	c.conn, err = grpc.NewClient(address,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultServiceConfig(RetryPolicy(Retries)),
-		grpc.WithMaxCallAttempts(Retries+1), // maxAttempt includes the first call
-	)
+	ret, err := NewConnWithContext(ctx, address, timeout, "tetragon.FineGuidanceSensors")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create gRPC client with address %s: %w", address, err)
+		return nil, err
 	}
-	c.Client = tetragon.NewFineGuidanceSensorsClient(c.conn)
+
+	c := &ClientWithContext{
+		ConnWithContext: *ret,
+		Client:          tetragon.NewFineGuidanceSensorsClient(ret.Conn),
+	}
 
 	return c, nil
 }

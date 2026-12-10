@@ -4,9 +4,10 @@
 package process
 
 import (
+	"context"
 	"fmt"
-	"maps"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -15,7 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
-	"github.com/cilium/tetragon/pkg/defaults"
+	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
 	"github.com/cilium/tetragon/pkg/sensors/exec/execvemap"
@@ -25,33 +26,43 @@ type Cache struct {
 	cache      *lru.Cache[string, *ProcessInternal]
 	size       int
 	deleteChan chan *ProcessInternal
-	stopChan   chan bool
+	stopChan   chan struct{}
+	stopOnce   sync.Once
 }
+
+// processColor tracks the garbage collection state of a process. It is stored
+// in ProcessInternal as an atomic and accessed via getColor/setColor.
+type processColor int32
 
 // garbage collection states
 const (
-	inUse = iota
+	inUse processColor = iota
 	deletePending
 	deleteReady
 	deleted
 )
 
-var colorStr = map[int]string{
+var colorStr = map[processColor]string{
 	inUse:         "inUse",
 	deletePending: "deletePending",
 	deleteReady:   "deleteReady",
 	deleted:       "deleted",
 }
 
-func (pc *Cache) cacheGarbageCollector(intervalGC time.Duration) {
+func (pc *Cache) cacheGarbageCollector(ctx context.Context, intervalGC time.Duration) {
 	ticker := time.NewTicker(intervalGC)
 	pc.deleteChan = make(chan *ProcessInternal)
-	pc.stopChan = make(chan bool)
+	pc.stopChan = make(chan struct{})
 
 	go func() {
+		defer pc.stop()
 		var deleteQueue []*ProcessInternal
 		for {
 			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				pc.cache.Purge()
+				return
 			case <-pc.stopChan:
 				ticker.Stop()
 				pc.cache.Purge()
@@ -77,88 +88,118 @@ func (pc *Cache) cacheGarbageCollector(intervalGC time.Duration) {
 					 * process a second time, but that is harmless.
 					 */
 					if p.refcnt.Load() != 0 {
+						p.setColor(inUse)
 						continue
 					}
-					if p.color == deleteReady {
-						p.color = deleted
+					if p.getColor() == deleteReady {
+						p.setColor(deleted)
 						pc.remove(p.process)
 					} else {
 						newQueue = append(newQueue, p)
-						p.color = deleteReady
+						p.setColor(deleteReady)
 					}
 				}
 				deleteQueue = newQueue
 			case p := <-pc.deleteChan:
-				// duplicate deletes can happen, if they do reset
-				// color to pending and move along. This will cause
-				// the GC to keep it alive for at least another pass.
-				// Notice color is only ever touched inside GC behind
-				// select channel logic so should be safe to work on
-				// and assume its visible everywhere.
-				if p.color != inUse {
-					p.color = deletePending
-					continue
-				}
 				// The object has already been deleted let if fall of
 				// the edge of the world. Hitting this could mean our
 				// GC logic deleted a process too early.
-				// TBD add a counter around this to alert on it.
-				if p.color == deleted {
+				if p.getColor() == deleted {
+					processCacheEarlyDeletions.Inc()
 					continue
 				}
-				p.color = deletePending
+				// duplicate deletes can happen, if they do reset
+				// color to pending and move along. This will cause
+				// the GC to keep it alive for at least another pass.
+				if p.getColor() != inUse {
+					p.setColor(deletePending)
+					continue
+				}
+				p.setColor(deletePending)
 				deleteQueue = append(deleteQueue, p)
 			}
 		}
 	}()
 }
 
-func (pc *Cache) deletePending(process *ProcessInternal) {
-	pc.deleteChan <- process
+func (pc *Cache) stop() {
+	pc.stopOnce.Do(func() {
+		close(pc.stopChan)
+	})
 }
 
-func (pc *Cache) refDec(p *ProcessInternal, reason string) {
-	p.refcntOpsLock.Lock()
+func (pc *Cache) deletePending(process *ProcessInternal) {
+	select {
+	case pc.deleteChan <- process:
+	case <-pc.stopChan:
+	}
+}
+
+func (pc *Cache) refDec(p *ProcessInternal, reason RefReason) {
 	// count number of times refcnt is decremented for a specific reason (i.e. process, parent, etc.)
-	p.refcntOps[reason]++
-	p.refcntOpsLock.Unlock()
+	p.refcntOps.dec(reason)
 	ref := p.refcnt.Add(^uint32(0))
 	if ref == 0 {
 		pc.deletePending(p)
 	}
 }
 
-func (pc *Cache) refInc(p *ProcessInternal, reason string) {
-	p.refcntOpsLock.Lock()
-	// count number of times refcnt is increamented for a specific reason (i.e. process, parent, etc.)
-	p.refcntOps[reason]++
-	p.refcntOpsLock.Unlock()
+func (pc *Cache) refInc(p *ProcessInternal, reason RefReason) {
+	// count number of times refcnt is incremented for a specific reason (i.e. process, parent, etc.)
+	p.refcntOps.inc(reason)
 	p.refcnt.Add(1)
 }
 
 func (pc *Cache) purge() {
-	pc.stopChan <- true
+	pc.stop()
 	processCacheTotal.Set(0)
 }
 
 func NewCache(
+	ctx context.Context,
 	processCacheSize int,
 	GCInterval time.Duration,
 ) (*Cache, error) {
+	// Stash a reference to the Cache to refer to later in the eviction closure.
+	pm := &Cache{
+		size: processCacheSize,
+	}
+
 	lruCache, err := lru.NewWithEvict(
 		processCacheSize,
-		func(_ string, _ *ProcessInternal) {
+		func(_ string, evicted *ProcessInternal) {
 			processCacheEvictions.Inc()
+
+			// Perform parent-- for LRU-evicted entries that will never
+			// reach the exit handler.
+
+			// Skip non-inUse entries whose exit path already performed parent--
+			if evicted.getColor() != inUse {
+				return
+			}
+
+			// Is the parent still in the cache?
+			if evicted.process == nil {
+				return
+			}
+			parent, ok := pm.cache.Peek(evicted.process.ParentExecId)
+			if !ok {
+				return
+			}
+
+			// Skip entries whose exit path already performed parent--
+			if !evicted.ClaimParentRefcntDecrease() {
+				return
+			}
+			pm.refDec(parent, RefParent)
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	pm := &Cache{
-		cache: lruCache,
-		size:  processCacheSize,
-	}
-	pm.cacheGarbageCollector(GCInterval)
+
+	pm.cache = lruCache
+	pm.cacheGarbageCollector(ctx, GCInterval)
 	return pm, nil
 }
 
@@ -199,7 +240,7 @@ func (pc *Cache) len() int {
 }
 
 func (pc *Cache) dump(opts *tetragon.DumpProcessCacheReqArgs) []*tetragon.ProcessInternal {
-	execveMapPath := filepath.Join(defaults.DefaultMapRoot, defaults.DefaultMapPrefix, "execve_map")
+	execveMapPath := filepath.Join(bpf.MapPrefixPath(), "execve_map")
 	var execveMap *ebpf.Map
 	var err error
 	if opts.ExcludeExecveMapProcesses {
@@ -227,8 +268,8 @@ func (pc *Cache) dump(opts *tetragon.DumpProcessCacheReqArgs) []*tetragon.Proces
 		processes = append(processes, &tetragon.ProcessInternal{
 			Process:   proto.Clone(v.process).(*tetragon.Process),
 			Refcnt:    &wrapperspb.UInt32Value{Value: ref},
-			RefcntOps: maps.Clone(v.refcntOps),
-			Color:     colorStr[v.color],
+			RefcntOps: v.refcntOps.toMap(),
+			Color:     colorStr[v.getColor()],
 		})
 	}
 	return processes
@@ -240,8 +281,8 @@ func (pc *Cache) getEntries() []*tetragon.ProcessInternal {
 		processes = append(processes, &tetragon.ProcessInternal{
 			Process:   v.process,
 			Refcnt:    &wrapperspb.UInt32Value{Value: v.refcnt.Load()},
-			RefcntOps: v.refcntOps,
-			Color:     colorStr[v.color],
+			RefcntOps: v.refcntOps.toMap(),
+			Color:     colorStr[v.getColor()],
 		})
 	}
 	return processes

@@ -7,7 +7,7 @@ package syscallinfo
 
 import (
 	_ "embed"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"runtime"
 	"strings"
@@ -44,7 +44,6 @@ func init() {
 }
 
 func syscallNames(abi string) (map[int]string, error) {
-
 	switch abi {
 	case "x64":
 		return x64.Names, nil

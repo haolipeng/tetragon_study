@@ -67,9 +67,11 @@ const (
 
 	GenericDentryType = 42
 
-	GenericBpfProgType = 43
+	GenericBpfProgType    = 43
+	GenericSockaddrUnType = 44
 
-	GenericUnsetType   = 0
+	GenericUnsetType = 0
+
 	GenericNopType     = -1
 	GenericInvalidType = -2
 )
@@ -127,6 +129,7 @@ var genericStringToType = map[string]int{
 	"data_loc":        GenericDataLoc,
 	"net_device":      GenericNetDev,
 	"sockaddr":        GenericSockaddrType,
+	"sockaddr_un":     GenericSockaddrUnType,
 	"socket":          GenericSocketType,
 	"dentry":          GenericDentryType,
 	"bpf_prog":        GenericBpfProgType,
@@ -173,6 +176,7 @@ var genericTypeToStringTable = map[int]string{
 	GenericDataLoc:         "data_loc",
 	GenericNetDev:          "net_device",
 	GenericSockaddrType:    "sockaddr",
+	GenericSockaddrUnType:  "sockaddr_un",
 	GenericSocketType:      "socket",
 	GenericDentryType:      "dentry",
 	GenericBpfProgType:     "bpf_prog",
@@ -222,6 +226,16 @@ func GenericTypeFromBTF(arg btf.Type) int {
 			return GenericTypeFromBTF(t.Type)
 		case *btf.Pointer:
 			return GenericTypeFromBTF(t.Target)
+		case *btf.Enum:
+			prefix := ""
+			if !t.Signed {
+				prefix = "u"
+			}
+			integerTy := fmt.Sprintf("%sint%d", prefix, t.Size*8)
+			if ty, ok := genericStringToType[integerTy]; ok {
+				return ty
+			}
+			return GenericInvalidType
 		default:
 			return GenericInvalidType
 		}

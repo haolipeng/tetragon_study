@@ -116,6 +116,10 @@ static int BPF_FUNC(probe_read_str, void *dst, int size, const void *src);
 static int BPF_FUNC(probe_read_kernel, void *dst, uint32_t size, const void *src);
 static int BPF_FUNC(probe_read_user, void *dst, uint32_t size, const void *src);
 static int BPF_FUNC(probe_write_user, void *dst, const void *src, uint32_t len);
+static int BPF_FUNC(copy_from_user, void *dst, uint32_t size, const void *src);
+static int BPF_FUNC(probe_read_kernel_str, void *dst, int size, const void *src);
+static long BPF_FUNC(copy_from_user_task, void *dst, uint32_t size, const void *src,
+		     struct task_struct *tsk, uint64_t flags);
 
 /* Time access */
 static uint64_t BPF_FUNC(ktime_get_ns);
@@ -165,6 +169,7 @@ static void BPF_FUNC(tail_call, void *ctx, void *map, uint32_t index);
 
 /* System helpers */
 static uint32_t BPF_FUNC(get_smp_processor_id);
+static void *BPF_FUNC(this_cpu_ptr, const void *percpu_ptr);
 
 /* Packet misc meta data */
 static uint32_t BPF_FUNC(get_cgroup_classid, struct __sk_buff *skb);
@@ -243,6 +248,9 @@ static uint64_t BPF_FUNC(get_current_ancestor_cgroup_id, int ancestor_level);
 static uint64_t BPF_FUNC(get_current_uid_gid);
 static uint64_t BPF_FUNC(get_current_pid_tgid);
 
+static void *BPF_FUNC(task_storage_get, void *map, struct task_struct *task, void *value, __u64 flags);
+static long BPF_FUNC(task_storage_delete, void *map, struct task_struct *task);
+
 static int BPF_FUNC(get_current_comm, char *buf, uint32_t size);
 
 static int BPF_FUNC(send_signal, uint32_t sig);
@@ -278,29 +286,10 @@ static long BPF_FUNC(ima_inode_hash, struct inode *inode, void *dst, uint32_t si
 
 static int BPF_FUNC(seq_write, struct seq_file *m, const void *data, uint32_t len);
 
-/** LLVM built-ins, mem*() routines work for constant size */
-
-#ifndef memset
-# define memset(s, c, n)	__builtin_memset((s), (c), (n))
-#endif
-
-#ifndef memcpy
-# define memcpy(d, s, n)	__builtin_memcpy((d), (s), (n))
-#endif
-
-#ifndef memmove
-# define memmove(d, s, n)	__builtin_memmove((d), (s), (n))
-#endif
-
-/* FIXME: __builtin_memcmp() is not yet fully useable unless llvm bug
- * https://llvm.org/bugs/show_bug.cgi?id=26218 gets resolved. Also
- * this one would generate a reloc entry (non-map), otherwise.
- */
-#if 0
-#ifndef memcmp
-# define memcmp(a, b, n)	__builtin_memcmp((a), (b), (n))
-#endif
-#endif
+/* Tracing */
+static int BPF_FUNC(get_func_arg, void *ctx, __u32 n, __u64 *value);
+static int BPF_FUNC(get_func_ret, void *ctx, __u64 *value);
+static long BPF_FUNC(get_func_ip, void *ctx);
 
 /**
  * atomic add is support from before 4.19 on both arm and x86,
@@ -334,5 +323,9 @@ enum {
 	__FILTER_ARG_2,
 	__FILTER_ARG_ALL,
 };
+
+// kfuncs
+extern int bpf_strnstr(const char *s1__ign, const char *s2__ign, size_t len) __weak __ksym;
+extern int bpf_strncasestr(const char *s1__ign, const char *s2__ign, size_t len) __weak __ksym;
 
 #endif /* __BPF_API__ */

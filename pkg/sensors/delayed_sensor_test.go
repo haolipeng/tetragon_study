@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/cilium/tetragon/api/v1/tetragon"
 )
 
 // A sensor to test the intermediate policy states (loading / unloading)
@@ -35,7 +37,7 @@ func (tds TestDelayedSensor) Overhead() ([]ProgOverhead, bool) {
 	return []ProgOverhead{}, false
 }
 
-func (tds TestDelayedSensor) TotalMemlock() int {
+func (tds TestDelayedSensor) TotalMemlock() uint64 {
 	return 0
 }
 
@@ -45,6 +47,10 @@ func (tds *TestDelayedSensor) GetName() string {
 
 func (tds *TestDelayedSensor) IsLoaded() bool {
 	return tds.loaded
+}
+
+func (tds *TestDelayedSensor) DisableNotAllowed() string {
+	return ""
 }
 
 func (tds *TestDelayedSensor) Load(_ string) error {
@@ -67,8 +73,9 @@ func (tds *TestDelayedSensor) Unload(_ bool) error {
 	return nil
 }
 
-func (tds *TestDelayedSensor) Destroy(_ bool) {
+func (tds *TestDelayedSensor) Destroy(_ bool) error {
 	tds.loaded = false
+	return nil
 }
 
 func (tds *TestDelayedSensor) unblock(t *testing.T) {
@@ -78,4 +85,12 @@ func (tds *TestDelayedSensor) unblock(t *testing.T) {
 		t.Fatalf("unblocked failed: channel does not seem to be empty")
 	}
 
+}
+
+func (tds *TestDelayedSensor) HookStatus() []*tetragon.HookStatus {
+	return []*tetragon.HookStatus{}
+}
+
+func (tds *TestDelayedSensor) IsEmpty() bool {
+	return false
 }

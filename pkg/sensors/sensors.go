@@ -6,10 +6,11 @@ package sensors
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"sort"
 	"sync"
+	"time"
 
+	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/policyfilter"
@@ -46,6 +47,8 @@ type Sensor struct {
 	Namespace string
 	// Policy name the sensor is part of.
 	Policy string
+	// Domain of the policy the sensor is part of.
+	Domain string
 	// When loaded this contains bpffs root directory
 	BpfDir string
 	// Progs are all the BPF programs that exist on the filesystem.
@@ -72,6 +75,14 @@ type Sensor struct {
 	// when removing the sensor, sensor cannot be loaded again after this hook
 	// being triggered and must be recreated.
 	DestroyHook SensorHook
+	// DisableNotAllowedReason indicates whether the sensor cannot be disabled.
+	// If non-empty, this string is the reason why the sensor cannot be disabled.
+	// If empty, the sensor can be disabled.
+	DisableNotAllowedReason string
+	// Statuses contains per-hook status
+	Statuses []*tetragon.HookStatus
+	// NoHooksAttached indicates that no hooks were attached
+	NoHooksAttached bool
 }
 
 func (s *Sensor) AddPostUnloadHook(hook SensorHook) {
@@ -98,7 +109,7 @@ type Prog struct {
 
 type ProgOverhead struct {
 	Prog
-	RunTime uint64
+	RunTime time.Duration
 	RunCnt  uint64
 }
 
@@ -108,11 +119,22 @@ type SensorIface interface {
 	IsLoaded() bool
 	Load(bpfDir string) error
 	Unload(unpin bool) error
-	Destroy(unpin bool)
+	Destroy(unpin bool) error
 	// TotalMemlock is the total amount of memlock bytes for BPF maps used by
 	// the sensor's programs.
-	TotalMemlock() int
+	TotalMemlock() uint64
 	Overhead() ([]ProgOverhead, bool)
+	DisableNotAllowed() string
+	HookStatus() []*tetragon.HookStatus
+	IsEmpty() bool
+}
+
+func (s *Sensor) HookStatus() []*tetragon.HookStatus {
+	return s.Statuses
+}
+
+func (s *Sensor) IsEmpty() bool {
+	return s.NoHooksAttached
 }
 
 func (s *Sensor) Overhead() ([]ProgOverhead, bool) {
@@ -128,12 +150,10 @@ func (s *Sensor) Overhead() ([]ProgOverhead, bool) {
 		}
 
 		list = append(list, ProgOverhead{
-			Prog: Prog{
-				Attach: p.Attach,
-				Label:  p.Label,
-				Sensor: s.Name,
-			},
-			RunTime: uint64(stats.Runtime),
+			Attach:  p.Attach,
+			Label:   p.Label,
+			Sensor:  s.Name,
+			RunTime: stats.Runtime,
 			RunCnt:  stats.RunCount,
 		})
 	}
@@ -148,15 +168,19 @@ func (s *Sensor) IsLoaded() bool {
 	return s.Loaded
 }
 
-func (s Sensor) TotalMemlock() int {
+func (s *Sensor) DisableNotAllowed() string {
+	return s.DisableNotAllowedReason
+}
+
+func (s Sensor) TotalMemlock() uint64 {
 	uniqueMap := map[int]bpf.ExtendedMapInfo{}
 	for _, p := range s.Progs {
 		// we could first check that it exist then write but all maps with
-		// same ID on the kernel should share the same info
-		maps.Copy(uniqueMap, p.LoadedMapsInfo)
+		// same ID on the kernel should share the same info.
+		p.CopyLoadedMapsInfo(uniqueMap)
 	}
 
-	var total int
+	var total uint64
 	for _, info := range uniqueMap {
 		// we are using info.Name that is truncated to 15 chars to exclude
 		// global maps, a more resilient implementation could use ID but this
@@ -185,16 +209,13 @@ func SensorCombine(tp tracingpolicy.TracingPolicy, name string, sensors ...*Sens
 }
 
 func SensorBuilder(tp tracingpolicy.TracingPolicy, name string, p []*program.Program, m []*program.Map) *Sensor {
-	namespace := ""
-	if tpn, ok := tp.(tracingpolicy.TracingPolicyNamespaced); ok {
-		namespace = tpn.TpNamespace()
-	}
 	return &Sensor{
 		Name:      name,
 		Progs:     p,
 		Maps:      m,
 		Policy:    tp.TpName(),
-		Namespace: namespace,
+		Namespace: tp.TpNamespace(),
+		Domain:    tp.TpDomain(),
 	}
 }
 
@@ -235,24 +256,6 @@ type LoadProbeArgs struct {
 	Load             *program.Program
 	Maps             []*program.Map
 	Version, Verbose int
-}
-
-func GetMergedSensorFromParserPolicy(tp tracingpolicy.TracingPolicy) (SensorIface, error) {
-	// NB: use a filter id of 0, so no filtering will happen
-	sis, err := SensorsFromPolicy(tp, policyfilter.NoFilterID)
-	if err != nil {
-		return nil, err
-	}
-	sensors := make([]*Sensor, 0, len(sis))
-	for _, si := range sis {
-		s, ok := si.(*Sensor)
-		if !ok {
-			return nil, fmt.Errorf("cannot merge sensor of type %T", si)
-		}
-		sensors = append(sensors, s)
-	}
-
-	return SensorCombine(tp, tp.TpName(), sensors...), nil
 }
 
 func addProgsAndMaps(progs []*program.Program, maps []*program.Map) {

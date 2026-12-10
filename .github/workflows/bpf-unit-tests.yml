@@ -18,18 +18,28 @@ jobs:
         os: [ ubuntu-22.04, ubuntu-22.04-arm64 ]
     steps:
     - name: Checkout code
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install Go
-      uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
         # renovate: datasource=golang-version depName=go
-        go-version: '1.25.6'
+        go-version: '1.27.5'
 
-    - name: Install LLVM
+    - name: Remove slow Azure apt mirrors
+      uses: cilium/actions/remove-azure-apt-mirrors@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+
+    - name: Install LLVM 22
       run: |
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+          | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+        echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-22 main" \
+          | sudo tee /etc/apt/sources.list.d/llvm.list
         sudo apt-get update
-        sudo apt-get -y install clang llvm
+        sudo apt-get -y install clang-22 llvm-22
+        sudo ln -vsnf /usr/lib/llvm-22/bin/clang /usr/bin/clang
+        sudo ln -vsnf /usr/lib/llvm-22/bin/llc /usr/bin/llc
+        clang --version
 
     - name: Run BPF unit test
       run: make bpf-test BPFGOTESTFLAGS="-v"

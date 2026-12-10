@@ -7,6 +7,8 @@ import (
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
 )
 
+const StaticDomain = "static"
+
 // TracingPolicy is a tracing policy interface.
 // It is implemented by v1alpha1.types.TracingPolicy and
 // config.GenericTracingConf. The former is what is the k8s API server uses,
@@ -18,18 +20,11 @@ type TracingPolicy interface {
 	TpSpec() *v1alpha1.TracingPolicySpec
 	// TpInfo returns a description of the policy
 	TpInfo() string
-}
-
-// revive:disable:exported
-
-// TracingPolicyNamespaced is an interface for tracing policy applied on a specific namespace
-type TracingPolicyNamespaced interface {
-	TracingPolicy
 	// TpNamespace returns the namespace of the policy
 	TpNamespace() string
+	// TpDomain returns the domain for the policy
+	TpDomain() string
 }
-
-// revive:enable:exported
 
 type PolicyInfo struct {
 	Name string
@@ -44,8 +39,8 @@ type PolicyEvent interface {
 // name if the policy is not namespaced, or namespace/name if it is
 func TpLongname(tp TracingPolicy) string {
 	name := tp.TpName()
-	if tpns, ok := tp.(TracingPolicyNamespaced); ok {
-		name = tpns.TpNamespace() + "/" + name
+	if tp.TpNamespace() != "" {
+		name = tp.TpNamespace() + "/" + name
 	}
 	return name
 }

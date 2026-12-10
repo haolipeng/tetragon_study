@@ -1,30 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
-//go:build !windows
+//go:build !nok8s && !windows
 
 package policyfilter
 
 import (
-	"context"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math/rand"
-	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes/fake"
-	clienttesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/tools/cache"
 
 	slimv1 "github.com/cilium/tetragon/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/tetragon/pkg/labels"
@@ -32,19 +24,12 @@ import (
 	"github.com/cilium/tetragon/pkg/option"
 )
 
-// Testing of policyfilter using a fake k8s clientset.
+// Testing of policyfilter using a hand-rolled fake PodEventSource.
 //
-// The idea here is to perform k8s operations that cause our callbacks to be called, and then test
-// the state of the policyfilter bpf map.
-//
-// There are a few complications:
-// We need a fake cgroup-id finder that can map container ids to cgroup ids.
-// Since the pod informer callbacks are called asynchronously, we need to know were they have been
-// called so that test whether the state is up-to-date. To this end, we wrap the callbacks and
-// implement counters that we check before testing the state (see waitForCallbacks).
-//
-// The approach here can be extended for randomized testing by having a (simpler) mirrored state and
-// performing state transitions and checking that each step is correct.
+// The idea is to drive the policyfilter's pod handlers directly from the test
+// (no informer, no fake clientset) and assert the resulting state of the
+// policy filter bpf map. Because callbacks are invoked synchronously, the
+// previous waitForCallbacks dance is no longer needed.
 
 type tlog struct {
 	*testing.T
@@ -76,72 +61,73 @@ func (ts *testState) randString(length int) string {
 	return hex.EncodeToString(b)[2 : length+2]
 }
 
-// testState provides two things: i) helper functions for creating/updating pods, and ii) a fake
-// FsScanner.
+// testState provides helper functions for creating/updating pods and a fake
+// cgroup-id finder.
 type testState struct {
 	pods   []testPod
-	client *fake.Clientset
 	rnd    *rand.Rand
-
-	nrAdds, nrUpds, nrDels uint64
-	cbAdds, cbUpds, cbDels atomic.Uint64
+	source *fakePodEventSource
 }
 
-func newTestState(client *fake.Clientset) *testState {
-	ts := testState{
-		client: client,
+func newTestState(source *fakePodEventSource) *testState {
+	return &testState{
 		rnd:    rand.New(rand.NewSource(time.Now().UnixNano())),
+		source: source,
 	}
-	return &ts
 }
 
-func (ts *testState) callbacksDone() bool {
-	return (ts.cbAdds.Load() == ts.nrAdds) &&
-		(ts.cbUpds.Load() == ts.nrUpds) &&
-		(ts.cbDels.Load() == ts.nrDels)
+// fakePodEventSource is a hand-rolled fake satisfying policyfilter.PodEventSource.
+// It captures the registered handlers so the test can fire events synchronously.
+// Each event type holds a slice of handlers — matching the production adapter,
+// which supports independent registrations from multiple consumers on the same
+// informer.
+type fakePodEventSource struct {
+	addHandlers    []func(*v1.Pod)
+	updateHandlers []func(*v1.Pod, *v1.Pod)
+	deleteHandlers []func(*v1.Pod)
 }
 
-func (ts *testState) waitForCallbacks(t *testing.T) {
-	dt := 1 * time.Millisecond
-	for range 6 {
-		time.Sleep(dt)
-		if ts.callbacksDone() {
-			return
-		}
-		dt = 5 * dt
+func (f *fakePodEventSource) OnPodAdd(handler func(pod *v1.Pod)) error {
+	f.addHandlers = append(f.addHandlers, handler)
+	return nil
+}
+
+func (f *fakePodEventSource) OnPodUpdate(handler func(oldPod, newPod *v1.Pod)) error {
+	f.updateHandlers = append(f.updateHandlers, handler)
+	return nil
+}
+
+func (f *fakePodEventSource) OnPodDelete(handler func(pod *v1.Pod)) error {
+	f.deleteHandlers = append(f.deleteHandlers, handler)
+	return nil
+}
+
+func (f *fakePodEventSource) firePodAdd(pod *v1.Pod) {
+	for _, h := range f.addHandlers {
+		h(pod)
 	}
-
-	t.Fatalf("waitForCallbacks: timeout (%s)", dt)
 }
 
-func (ts *testState) eventHandler(m *state) cache.ResourceEventHandler {
-	h := m.getPodEventHandlers()
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			h.OnAdd(obj, false)
-			ts.cbAdds.Add(1)
-		},
-		UpdateFunc: func(oldObj, newObj any) {
-			h.OnUpdate(oldObj, newObj)
-			ts.cbUpds.Add(1)
-		},
-		DeleteFunc: func(obj any) {
-			h.OnDelete(obj)
-			ts.cbDels.Add(1)
-		},
+func (f *fakePodEventSource) firePodUpdate(oldPod, newPod *v1.Pod) {
+	for _, h := range f.updateHandlers {
+		h(oldPod, newPod)
+	}
+}
+
+func (f *fakePodEventSource) firePodDelete(pod *v1.Pod) {
+	for _, h := range f.deleteHandlers {
+		h(pod)
 	}
 }
 
 func (tp *testPod) Pod() *v1.Pod {
 	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      tp.name,
-			UID:       k8stypes.UID(tp.id.String()),
-			Namespace: tp.namespace,
-			Labels:    tp.labels,
-		},
-		Spec:   v1.PodSpec{},
-		Status: v1.PodStatus{},
+		Name:      tp.name,
+		UID:       k8stypes.UID(tp.id.String()),
+		Namespace: tp.namespace,
+		Labels:    tp.labels,
+		Spec:      v1.PodSpec{},
+		Status:    v1.PodStatus{},
 	}
 
 	for _, cont := range tp.containers {
@@ -170,9 +156,9 @@ func (ts *testState) newTestContainer(name string) testContainer {
 	}
 }
 
-func (ts *testState) createPod(t *testing.T, name string, namespace string, podLabels labels.Labels, containerNames ...string) {
+func (ts *testState) createPod(_ *testing.T, name string, namespace string, podLabels labels.Labels, containerNames ...string) {
 	podID := uuid.New()
-	testPod := testPod{
+	tp := testPod{
 		name:      name,
 		id:        podID,
 		namespace: namespace,
@@ -180,33 +166,29 @@ func (ts *testState) createPod(t *testing.T, name string, namespace string, podL
 	}
 
 	for _, contName := range containerNames {
-		testPod.containers = append(testPod.containers, ts.newTestContainer(contName))
+		tp.containers = append(tp.containers, ts.newTestContainer(contName))
 	}
-	ts.pods = append(ts.pods, testPod)
+	ts.pods = append(ts.pods, tp)
 
-	pod := testPod.Pod()
-	_, err := ts.client.CoreV1().Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatalf("error injecting pod add: %v", err)
-	}
-	ts.nrAdds++
+	ts.source.firePodAdd(tp.Pod())
 }
 
 func (ts *testState) findPod(t *testing.T, name string) *testPod {
-	var testPod *testPod
+	var tp *testPod
 	for i := range ts.pods {
 		if ts.pods[i].name == name {
-			testPod = &ts.pods[i]
+			tp = &ts.pods[i]
 		}
 	}
-	require.NotNil(t, testPod)
-	return testPod
+	require.NotNil(t, tp)
+	return tp
 }
 
 func (ts *testState) updatePodContainers(t *testing.T, name string, containerNames ...string) {
-	testPod := ts.findPod(t, name)
+	tp := ts.findPod(t, name)
+	oldPod := tp.Pod()
 	containers := map[string]testContainer{}
-	for _, cont := range testPod.containers {
+	for _, cont := range tp.containers {
 		containers[cont.name] = cont
 	}
 
@@ -220,32 +202,24 @@ func (ts *testState) updatePodContainers(t *testing.T, name string, containerNam
 		}
 		newContainers = append(newContainers, newCont)
 	}
-	testPod.containers = newContainers
+	tp.containers = newContainers
 
-	pod := testPod.Pod()
-	_, err := ts.client.CoreV1().Pods(testPod.namespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
-	if err != nil {
-		t.Fatalf("error injecting pod update: %v", err)
-	}
-	ts.nrUpds++
+	ts.source.firePodUpdate(oldPod, tp.Pod())
 }
 
 func (ts *testState) updatePodLabels(t *testing.T, name string, podLabels labels.Labels) {
-	testPod := ts.findPod(t, name)
-	testPod.labels = podLabels
-	pod := testPod.Pod()
-	_, err := ts.client.CoreV1().Pods(testPod.namespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
-	if err != nil {
-		t.Fatalf("error injecting pod update: %v", err)
-	}
-	ts.nrUpds++
+	tp := ts.findPod(t, name)
+	oldPod := tp.Pod()
+	tp.labels = podLabels
+	ts.source.firePodUpdate(oldPod, tp.Pod())
 }
 
 func (ts *testState) deletePod(t *testing.T, name string) {
 	var p *testPod
 	for idx, pod := range ts.pods {
 		if pod.name == name {
-			p = &pod
+			tmp := pod
+			p = &tmp
 			ts.pods = append(ts.pods[:idx], ts.pods[idx+1:]...)
 			break
 		}
@@ -253,11 +227,7 @@ func (ts *testState) deletePod(t *testing.T, name string) {
 	if p == nil {
 		t.Fatalf("unknown pod name: %s", name)
 	}
-	err := ts.client.CoreV1().Pods(p.namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
-	if err != nil {
-		t.Fatalf("error deleting pod %s: %v", name, err)
-	}
-	ts.nrDels++
+	ts.source.firePodDelete(p.Pod())
 }
 
 // testState implements cgFinder
@@ -343,40 +313,52 @@ func (ts *testState) containersCgroupIDs(t *testing.T, podContainerMap map[strin
 }
 
 func testNamespacePods(t *testing.T, st *state, ts *testState) {
-	err := st.AddPolicy(PolicyID(1), "ns1", nil, nil)
+	err := st.AddPolicy(PolicyID(2), "ns1", &slimv1.LabelSelector{}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
-	err = st.AddPolicy(PolicyID(2), "ns2", nil, nil)
+	err = st.AddPolicy(PolicyID(3), "ns2", &slimv1.LabelSelector{}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
 
 	emptyLabels := labels.Labels{}
 	ts.createPod(t, "p1", "ns1", emptyLabels, "p1c1", "p1c2")
 	ts.createPod(t, "p2", "ns2", emptyLabels, "p2c1")
 	ts.createPod(t, "p3", "ns1", emptyLabels, "p3c1")
-	ts.waitForCallbacks(t)
 
+	c1 := ts.podsCgroupIDs(t, "p1", "p3")
+	c2 := ts.podsCgroupIDs(t, "p2")
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			1: ts.podsCgroupIDs(t, "p1", "p3"),
-			2: ts.podsCgroupIDs(t, "p2"),
+			2:                 c1,
+			3:                 c2,
+			uint64(AllPodsID): append(c2, c1...),
 		},
 	)
 
 	ts.deletePod(t, "p3")
-	ts.waitForCallbacks(t)
 
+	c1 = ts.podsCgroupIDs(t, "p1")
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			1: ts.podsCgroupIDs(t, "p1"),
-			2: ts.podsCgroupIDs(t, "p2"),
+			2:                 c1,
+			3:                 c2,
+			uint64(AllPodsID): append(c2, c1...),
 		},
 	)
 
 	ts.deletePod(t, "p2")
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			1: ts.podsCgroupIDs(t, "p1"),
-			2: {},
+			2:                 c1,
+			3:                 {},
+			uint64(AllPodsID): c1,
+		},
+	)
+
+	err = st.DelPolicy(PolicyID(3))
+	require.NoError(t, err)
+	requirePfmEqualTo(t, st.pfMap,
+		map[uint64][]uint64{
+			2:                 c1,
+			uint64(AllPodsID): c1,
 		},
 	)
 
@@ -384,29 +366,24 @@ func testNamespacePods(t *testing.T, st *state, ts *testState) {
 	require.NoError(t, err)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			1: ts.podsCgroupIDs(t, "p1"),
+			uint64(AllPodsID): c1,
 		},
 	)
 
-	err = st.DelPolicy(PolicyID(1))
-	require.NoError(t, err)
-	requirePfmEqualTo(t, st.pfMap,
-		map[uint64][]uint64{},
-	)
-
 	ts.deletePod(t, "p1")
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
-		map[uint64][]uint64{},
+		map[uint64][]uint64{
+			uint64(AllPodsID): {},
+		},
 	)
 }
 
 func testPodLabelFilters(t *testing.T, st *state, ts *testState) {
 	// create policies
-	matchesAllID := uint32(1)
-	matchesWebID := uint32(2)
-	matchesAppsID := uint32(3)
-	err := st.AddPolicy(PolicyID(matchesAllID), "", nil, nil)
+	matchesAllID := uint32(2)
+	matchesWebID := uint32(3)
+	matchesAppsID := uint32(4)
+	err := st.AddPolicy(PolicyID(matchesAllID), "", &slimv1.LabelSelector{}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
 	err = st.AddPolicy(PolicyID(matchesWebID), "", &slimv1.LabelSelector{
 		MatchExpressions: []slimv1.LabelSelectorRequirement{{
@@ -414,14 +391,14 @@ func testPodLabelFilters(t *testing.T, st *state, ts *testState) {
 			Operator: slimv1.LabelSelectorOpIn,
 			Values:   []string{"web"},
 		}},
-	}, nil)
+	}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
 	err = st.AddPolicy(PolicyID(matchesAppsID), "", &slimv1.LabelSelector{
 		MatchExpressions: []slimv1.LabelSelectorRequirement{{
 			Key:      "app",
 			Operator: slimv1.LabelSelectorOpExists,
 		}},
-	}, nil)
+	}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
 
 	// create pods
@@ -429,53 +406,59 @@ func testPodLabelFilters(t *testing.T, st *state, ts *testState) {
 	ts.createPod(t, "db", "default", labels.Labels{"app": "db"}, "db-c1")
 	ts.createPod(t, "log", "default", labels.Labels{}, "log-c1")
 
-	ts.waitForCallbacks(t)
+	c1 := ts.podsCgroupIDs(t, "web", "db", "log")
+	c2 := ts.podsCgroupIDs(t, "web")
+	c3 := ts.podsCgroupIDs(t, "web", "db")
+	c4 := ts.podsCgroupIDs(t, "db", "log")
+	c5 := ts.podsCgroupIDs(t, "db")
+
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllID):  ts.podsCgroupIDs(t, "web", "db", "log"),
-			uint64(matchesWebID):  ts.podsCgroupIDs(t, "web"),
-			uint64(matchesAppsID): ts.podsCgroupIDs(t, "web", "db"),
+			uint64(matchesAllID):  c1,
+			uint64(matchesWebID):  c2,
+			uint64(matchesAppsID): c3,
+			uint64(AllPodsID):     append(c3, append(c2, c1...)...),
 		},
 	)
 
 	ts.updatePodLabels(t, "log", labels.Labels{"app": "log"})
 
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllID):  ts.podsCgroupIDs(t, "web", "db", "log"),
-			uint64(matchesWebID):  ts.podsCgroupIDs(t, "web"),
-			uint64(matchesAppsID): ts.podsCgroupIDs(t, "web", "db", "log"),
+			uint64(matchesAllID):  c1,
+			uint64(matchesWebID):  c2,
+			uint64(matchesAppsID): c1,
+			uint64(AllPodsID):     append(c2, c1...),
 		},
 	)
 
 	ts.updatePodLabels(t, "web", labels.Labels{"application": "web"})
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllID):  ts.podsCgroupIDs(t, "web", "db", "log"),
-			uint64(matchesWebID):  ts.podsCgroupIDs(t),
-			uint64(matchesAppsID): ts.podsCgroupIDs(t, "db", "log"),
+			uint64(matchesAllID):  c1,
+			uint64(matchesWebID):  {},
+			uint64(matchesAppsID): c4,
+			uint64(AllPodsID):     append(c4, c1...),
 		},
 	)
 
 	ts.deletePod(t, "log")
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllID):  ts.podsCgroupIDs(t, "web", "db"),
-			uint64(matchesWebID):  ts.podsCgroupIDs(t),
-			uint64(matchesAppsID): ts.podsCgroupIDs(t, "db"),
+			uint64(matchesAllID):  c3,
+			uint64(matchesWebID):  {},
+			uint64(matchesAppsID): c5,
+			uint64(AllPodsID):     append(c5, c3...),
 		},
 	)
 
 	err = st.DelPolicy(PolicyID(matchesAllID))
 	require.NoError(t, err)
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesWebID):  ts.podsCgroupIDs(t),
-			uint64(matchesAppsID): ts.podsCgroupIDs(t, "db"),
+			uint64(matchesWebID):  {},
+			uint64(matchesAppsID): c5,
+			uint64(AllPodsID):     append(c5, c3...),
 		},
 	)
 
@@ -485,27 +468,28 @@ func testPodLabelFilters(t *testing.T, st *state, ts *testState) {
 	require.NoError(t, err)
 	err = st.DelPolicy(PolicyID(matchesWebID))
 	require.NoError(t, err)
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
-		map[uint64][]uint64{},
+		map[uint64][]uint64{
+			uint64(AllPodsID): {},
+		},
 	)
 }
 
 func testContainerFieldFilters(t *testing.T, st *state, ts *testState) {
 	// create policies
-	matchesAllContainers := uint32(1)
-	matchesWebContainers := uint32(2)
-	matchesNotInitContainers := uint32(3)
-	err := st.AddPolicy(PolicyID(matchesAllContainers), "", nil, nil)
+	matchesAllContainers := uint32(2)
+	matchesWebContainers := uint32(3)
+	matchesNotInitContainers := uint32(4)
+	err := st.AddPolicy(PolicyID(matchesAllContainers), "", &slimv1.LabelSelector{}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
-	err = st.AddPolicy(PolicyID(matchesWebContainers), "", nil,
+	err = st.AddPolicy(PolicyID(matchesWebContainers), "", &slimv1.LabelSelector{},
 		&slimv1.LabelSelector{
 			MatchExpressions: []slimv1.LabelSelectorRequirement{{
 				Key:      "name",
 				Operator: slimv1.LabelSelectorOpIn,
 				Values:   []string{"web-c1", "web-c2", "web-c3"},
 			}},
-		})
+		}, nil)
 	require.NoError(t, err)
 	err = st.AddPolicy(PolicyID(matchesNotInitContainers), "", &slimv1.LabelSelector{
 		MatchExpressions: []slimv1.LabelSelectorRequirement{{
@@ -519,7 +503,7 @@ func testContainerFieldFilters(t *testing.T, st *state, ts *testState) {
 			Operator: slimv1.LabelSelectorOpNotIn,
 			Values:   []string{"init"},
 		}},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	// create pods
@@ -527,45 +511,54 @@ func testContainerFieldFilters(t *testing.T, st *state, ts *testState) {
 	ts.createPod(t, "db", "default", labels.Labels{"app": "db"}, "db-c1")
 	ts.createPod(t, "log", "default", labels.Labels{}, "log-c1", "init")
 
-	ts.waitForCallbacks(t)
+	c1 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c1", "web-c2", "init"},
+		"db":  {"db-c1"},
+		"log": {"log-c1", "init"},
+	})
+	c2 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c1", "web-c2"},
+	})
+	c3 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c1", "web-c2"},
+		"db":  {"db-c1"},
+		"log": {},
+	})
+
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c1", "web-c2", "init"},
-				"db":  {"db-c1"},
-				"log": {"log-c1", "init"},
-			}),
-			uint64(matchesWebContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c1", "web-c2"},
-			}),
+			uint64(matchesAllContainers): c1,
+			uint64(matchesWebContainers): c2,
 			// test policy state before we label the log with the matching label
-			uint64(matchesNotInitContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c1", "web-c2"},
-				"db":  {"db-c1"},
-				"log": {},
-			}),
+			uint64(matchesNotInitContainers): c3,
+			uint64(AllPodsID):                append(c3, append(c2, c1...)...),
 		},
 	)
 
 	// make sure adding this label will not add all cgroup IDs from the pod to the policy
 	ts.updatePodLabels(t, "log", labels.Labels{"app": "log"})
 	ts.updatePodContainers(t, "web", "web-c3", "app-c1")
-	ts.waitForCallbacks(t)
+
+	c4 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3", "app-c1"},
+		"db":  {"db-c1"},
+		"log": {"log-c1", "init"},
+	})
+	c5 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3"},
+	})
+	c6 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3", "app-c1"},
+		"db":  {"db-c1"},
+		"log": {"log-c1"},
+	})
+
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3", "app-c1"},
-				"db":  {"db-c1"},
-				"log": {"log-c1", "init"},
-			}),
-			uint64(matchesWebContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3"},
-			}),
-			uint64(matchesNotInitContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3", "app-c1"},
-				"db":  {"db-c1"},
-				"log": {"log-c1"},
-			}),
+			uint64(matchesAllContainers):     c4,
+			uint64(matchesWebContainers):     c5,
+			uint64(matchesNotInitContainers): c6,
+			uint64(AllPodsID):                append(c6, append(c5, c4...)...),
 		},
 	)
 
@@ -573,37 +566,50 @@ func testContainerFieldFilters(t *testing.T, st *state, ts *testState) {
 	// it will not raise an error but there will be a warning
 	ts.updatePodLabels(t, "log", labels.Labels{"app": "not-log"})
 	ts.updatePodContainers(t, "db", "db-c1", "init")
-	ts.waitForCallbacks(t)
+
+	c7 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3", "app-c1"},
+		"db":  {"db-c1", "init"},
+		"log": {"log-c1", "init"},
+	})
+	c8 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3"},
+	})
+	c9 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3", "app-c1"},
+		"db":  {"db-c1"},
+	})
+
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesAllContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3", "app-c1"},
-				"db":  {"db-c1", "init"},
-				"log": {"log-c1", "init"},
-			}),
-			uint64(matchesWebContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3"},
-			}),
-			uint64(matchesNotInitContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3", "app-c1"},
-				"db":  {"db-c1"},
-			}),
+			uint64(matchesAllContainers):     c7,
+			uint64(matchesWebContainers):     c8,
+			uint64(matchesNotInitContainers): c9,
+			uint64(AllPodsID):                append(c9, append(c8, c7...)...),
 		},
 	)
 
 	err = st.DelPolicy(PolicyID(matchesAllContainers))
 	require.NoError(t, err)
 	ts.deletePod(t, "log")
-	ts.waitForCallbacks(t)
+
+	c10 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3", "app-c1"},
+		"db":  {"db-c1", "init"},
+	})
+	c11 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3"},
+	})
+	c12 := ts.containersCgroupIDs(t, map[string][]string{
+		"web": {"web-c3", "app-c1"},
+		"db":  {"db-c1"},
+	})
+
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesWebContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3"},
-			}),
-			uint64(matchesNotInitContainers): ts.containersCgroupIDs(t, map[string][]string{
-				"web": {"web-c3", "app-c1"},
-				"db":  {"db-c1"},
-			}),
+			uint64(matchesWebContainers):     c11,
+			uint64(matchesNotInitContainers): c12,
+			uint64(AllPodsID):                append(c12, append(c10, c11...)...),
 		},
 	)
 
@@ -613,9 +619,10 @@ func testContainerFieldFilters(t *testing.T, st *state, ts *testState) {
 	require.NoError(t, err)
 	err = st.DelPolicy(PolicyID(matchesWebContainers))
 	require.NoError(t, err)
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
-		map[uint64][]uint64{},
+		map[uint64][]uint64{
+			uint64(AllPodsID): {},
+		},
 	)
 }
 
@@ -623,7 +630,6 @@ func testPreExistingPods(t *testing.T, st *state, ts *testState) {
 	// create pods
 	ts.createPod(t, "web", "default", labels.Labels{"app": "web"}, "web-c1", "web-c2")
 	ts.createPod(t, "db", "default", labels.Labels{"app": "db"}, "db-c1")
-	ts.waitForCallbacks(t)
 
 	// create policy
 	matchesWebID := uint32(2)
@@ -633,13 +639,17 @@ func testPreExistingPods(t *testing.T, st *state, ts *testState) {
 			Operator: slimv1.LabelSelectorOpIn,
 			Values:   []string{"web"},
 		}},
-	}, nil)
+	}, &slimv1.LabelSelector{}, nil)
 	require.NoError(t, err)
+
+	c1 := ts.podsCgroupIDs(t, "web")
+	c2 := ts.podsCgroupIDs(t, "db")
 
 	require.Len(t, ts.podsCgroupIDs(t, "web"), 2)
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(matchesWebID): ts.podsCgroupIDs(t, "web"),
+			uint64(matchesWebID): c1,
+			uint64(AllPodsID):    append(c2, c1...),
 		},
 	)
 
@@ -647,9 +657,10 @@ func testPreExistingPods(t *testing.T, st *state, ts *testState) {
 	ts.deletePod(t, "db")
 	err = st.DelPolicy(PolicyID(matchesWebID))
 	require.NoError(t, err)
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
-		map[uint64][]uint64{},
+		map[uint64][]uint64{
+			uint64(AllPodsID): {},
+		},
 	)
 }
 
@@ -657,7 +668,6 @@ func testContainersChange(t *testing.T, st *state, ts *testState) {
 	ts.createPod(t, "web", "default", nil, "web-c1", "web-c2")
 	ts.createPod(t, "db", "default", nil, "db-c1")
 	ts.createPod(t, "log", "default", nil, "log-c1")
-	ts.waitForCallbacks(t)
 
 	// create policy
 	policyID := uint32(2)
@@ -669,15 +679,19 @@ func testContainersChange(t *testing.T, st *state, ts *testState) {
 					Operator: slimv1.LabelSelectorOpNotIn,
 					Values:   []string{"log-c1"},
 				}},
-		})
+		}, nil)
 	require.NoError(t, err)
+
+	c1 := ts.podsCgroupIDs(t, "web", "db")
+	c2 := ts.podsCgroupIDs(t, "log")
 
 	require.Len(t, ts.podsCgroupIDs(t, "web"), 2)
 	require.Len(t, ts.podsCgroupIDs(t, "db"), 1)
 	require.Empty(t, ts.containersCgroupIDs(t, map[string][]string{"log": {}}))
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(policyID): ts.podsCgroupIDs(t, "web", "db"),
+			uint64(policyID):  c1,
+			uint64(AllPodsID): append(c2, c1...),
 		},
 	)
 
@@ -685,10 +699,13 @@ func testContainersChange(t *testing.T, st *state, ts *testState) {
 	ts.updatePodContainers(t, "db", "db-c2")
 	require.Len(t, ts.podsCgroupIDs(t, "web"), 3)
 	require.Len(t, ts.podsCgroupIDs(t, "db"), 1)
-	ts.waitForCallbacks(t)
+
+	c3 := ts.podsCgroupIDs(t, "web", "db")
+
 	requirePfmEqualTo(t, st.pfMap,
 		map[uint64][]uint64{
-			uint64(policyID): ts.podsCgroupIDs(t, "web", "db"),
+			uint64(policyID):  c3,
+			uint64(AllPodsID): append(c2, c3...),
 		},
 	)
 
@@ -697,16 +714,16 @@ func testContainersChange(t *testing.T, st *state, ts *testState) {
 	ts.deletePod(t, "log")
 	err = st.DelPolicy(PolicyID(policyID))
 	require.NoError(t, err)
-	ts.waitForCallbacks(t)
 	requirePfmEqualTo(t, st.pfMap,
-		map[uint64][]uint64{},
+		map[uint64][]uint64{
+			uint64(AllPodsID): {},
+		},
 	)
 }
 
-// example taken from https://github.com/kubernetes/client-go/blob/04ef61f72b7bc5ae6efef4e4dc0001746637fdb3/examples/fake-client/main_test.go
+// TestK8s drives policyfilter through a fake PodEventSource (no informer, no
+// fake clientset) and asserts the resulting bpf-map state.
 func TestK8s(t *testing.T) {
-	ctx := t.Context()
-
 	// NB: using testutils.CaptureLog causes import cycle
 	lc := &tlog{T: t}
 	log := slog.New(slog.NewTextHandler(lc, nil))
@@ -721,52 +738,15 @@ func TestK8s(t *testing.T) {
 		option.Config.EnablePolicyFilterDebug = oldEnablePolicyFilterValueDebug
 	})
 
-	watcherStarted := make(chan struct{})
-	// Create the fake client.
-	client := fake.NewClientset()
-	// A catch-all watch reactor that allows us to inject the watcherStarted channel.
-	client.PrependWatchReactor("*", func(action clienttesting.Action) (handled bool, ret watch.Interface, err error) {
-		gvr := action.GetResource()
-		ns := action.GetNamespace()
-		watch, err := client.Tracker().Watch(gvr, ns)
-		if err != nil {
-			return false, nil, err
-		}
-		close(watcherStarted)
-		return true, watch, nil
-	})
-
-	// We will create an informer that writes added pods to a channel.
-	informers := informers.NewSharedInformerFactory(client, 0)
-	podInformer := informers.Core().V1().Pods().Informer()
-
-	// testState implements cgFinder
-	ts := newTestState(client)
+	source := &fakePodEventSource{}
+	ts := newTestState(source)
 	st, err := newState(log, ts, true)
 	if err != nil {
 		t.Skipf("failed to initialize policy filter state: %s", err)
 	}
 	defer st.Close()
 
-	podInformer.AddEventHandler(ts.eventHandler(st))
-
-	// Make sure informers are running.
-	informers.Start(ctx.Done())
-
-	// This is not required in tests, but it serves as a proof-of-concept by
-	// ensuring that the informer goroutine have warmed up and called List before
-	// we send any events to it.
-	cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced)
-
-	// The fake client doesn't support resource version. Any writes to the client
-	// after the informer's initial LIST and before the informer establishing the
-	// watcher will be missed by the informer. Therefore we wait until the watcher
-	// starts.
-	// Note that the fake client isn't designed to work with informer. It
-	// doesn't support resource version. It's encouraged to use a real client
-	// in an integration/E2E test if you need to test complex behavior with
-	// informer/controllers.
-	<-watcherStarted
+	require.NoError(t, st.RegisterPodHandlers(source))
 
 	t.Run("namespaces", func(t *testing.T) {
 		testNamespacePods(t, st, ts)

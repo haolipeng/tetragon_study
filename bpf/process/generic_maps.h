@@ -5,6 +5,43 @@
 #define __GENERIC_MAPS_H__
 
 #include "lib/data_msg.h"
+#include "lib/bpf_d_path.h"
+#include "errmetrics.h"
+#include "heap.h"
+
+/*
+ * The uprobe/usdt probes path in kernel do not disable preemption,
+ * we need to use hash instead of per-cpu heap.
+ */
+#ifdef USE_HASH_HEAP
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 1); // will be resized by agent
+	__type(key, heap_key_t);
+	__type(value, struct msg_generic_kprobe);
+} process_call_heap SEC(".maps");
+
+FUNC_INLINE bool heap_update(heap_key_t key)
+{
+	struct heap_ro_value *ro;
+	int zidx = 0;
+
+	if (map_lookup_elem(&process_call_heap, &key))
+		errmetrics(EEXIST);
+
+	ro = map_lookup_elem(&heap_ro_zero, &zidx);
+	if (!ro)
+		return false;
+	if (map_update_elem(&process_call_heap, &key, ro, BPF_ANY)) {
+		errmetrics(E2BIG);
+		return false;
+	}
+	return true;
+}
+
+#else
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -12,6 +49,13 @@ struct {
 	__type(key, __u32);
 	__type(value, struct msg_generic_kprobe);
 } process_call_heap SEC(".maps");
+
+FUNC_INLINE bool heap_update(heap_key_t key)
+{
+	return true;
+}
+
+#endif /* USE_HASH_HEAP */
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -55,6 +99,17 @@ struct {
 	__type(value, struct event_config);
 } config_map SEC(".maps");
 
+struct state_value {
+	__u64 data;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1); // will be resized by agent when needed
+	__type(key, __u32);
+	__type(value, struct state_value);
+} tg_state_map SEC(".maps");
+
 #ifdef GENERIC_USDT
 struct write_offload_data {
 	unsigned long addr;
@@ -68,5 +123,29 @@ struct {
 	__type(value, struct write_offload_data);
 } write_offload SEC(".maps");
 #endif
+
+#ifdef USE_HASH_HEAP
+
+FUNC_INLINE long heap_dtor(long ret)
+{
+	heap_key_t key = heap_key();
+
+	map_delete_elem(&process_call_heap, &key);
+	map_delete_elem(&buffer_heap_map, &key);
+	map_delete_elem(&string_maps_heap, &key);
+	map_delete_elem(&string_prefix_maps_heap, &key);
+	map_delete_elem(&string_postfix_maps_heap, &key);
+	map_delete_elem(&ratelimit_heap, &key);
+	return ret;
+}
+
+#else
+
+FUNC_INLINE long heap_dtor(long ret)
+{
+	return ret;
+}
+
+#endif /* USE_HASH_HEAP */
 
 #endif // __GENERIC_MAPS_H__

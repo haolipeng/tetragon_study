@@ -48,8 +48,8 @@ import (
 )
 
 var (
-	metricsAddr    = "localhost:2112"
-	metricsEnabled = false
+	metricsAddr       = "localhost:2112"
+	metricsEnableOnce sync.Once
 )
 
 type testObserverOptions struct {
@@ -130,7 +130,7 @@ func WithLib(lib string) TestOption {
 func testDone(tb testing.TB, obs *observer.Observer) {
 	if tb.Failed() {
 		bugtoolFname := "/tmp/tetragon-bugtool.tar.gz"
-		if err := bugtool.Bugtool(bugtoolFname, "", "", nil, nil); err == nil {
+		if err := bugtool.Bugtool(bugtoolFname, "", "", 1024*1024, nil, nil); err == nil {
 			logger.GetLogger().Info("Dumped bugtool info", "test", tb.Name(), "file", bugtoolFname)
 		} else {
 			logger.GetLogger().Warn("Failed to dump bugtool info", logfields.Error, err, "test", tb.Name(), "file", bugtoolFname)
@@ -208,7 +208,7 @@ func getDefaultObserver(tb testing.TB, ctx context.Context, initialSensor *senso
 
 	obs := newDefaultObserver()
 	if testing.Verbose() {
-		option.Config.Verbosity = 1
+		option.Config.VerifierLogLevel = 1
 	}
 
 	if err := loadExporter(tb, ctx, obs, &o.exporter, &o.observer); err != nil {
@@ -244,11 +244,18 @@ func getDefaultObserver(tb testing.TB, ctx context.Context, initialSensor *senso
 	// This is horrifically ugly, so we may want to figure out a better way to do this
 	// at some point in the future. I just don't see a better way that doesn't involve
 	// a lot of code changes in a lot of a files.
-	if !metricsEnabled {
-		go metricsconfig.EnableMetrics(metricsAddr)
-		metricsconfig.InitAllMetrics(metricsconfig.GetRegistry())
-		metricsEnabled = true
-	}
+	metricsEnableOnce.Do(func() {
+		// The stop function is intentionally discarded: this server is a
+		// singleton for the whole test binary, so it must outlive whichever
+		// test happened to run first, and the OS reclaims it at exit.
+		if _, err := metricsconfig.EnableMetrics(metricsAddr); err != nil {
+			logger.GetLogger().Warn("Failed to start test metrics server, continuing without it",
+				"addr", metricsAddr, logfields.Error, err)
+			return
+		}
+		metricsconfig.InitHealthMetrics(metricsconfig.GetRegistry())
+		metricsconfig.InitEventsMetrics(metricsconfig.GetRegistry())
+	})
 
 	tb.Cleanup(func() {
 		testDone(tb, obs)
@@ -317,7 +324,7 @@ func getDefaultSensors(tb testing.TB, initialSensor *sensors.Sensor, opts ...Tes
 	}
 
 	if testing.Verbose() {
-		option.Config.Verbosity = 1
+		option.Config.VerifierLogLevel = 1
 	}
 
 	var tp tracingpolicy.TracingPolicy
@@ -378,7 +385,7 @@ func loadExporter(tb testing.TB, ctx context.Context, obs *observer.Observer, op
 		procCacheGCInterval = oo.procCacheGCInterval
 	}
 
-	if err := process.InitCache(k8sWatcher, processCacheSize, procCacheGCInterval); err != nil {
+	if err := process.InitCache(ctx, k8sWatcher, processCacheSize, procCacheGCInterval); err != nil {
 		return err
 	}
 
@@ -398,7 +405,7 @@ func loadExporter(tb testing.TB, ctx context.Context, obs *observer.Observer, op
 	// report nil or a pre-defined value. So no cache needed.
 	option.Config.EnableProcessNs = true
 	option.Config.EnableProcessCred = true
-	processManager, err := tetragonGrpc.NewProcessManager(ctx, &cancelWg, sensorManager, hookRunner)
+	processManager, err := tetragonGrpc.NewProcessManager(ctx, &cancelWg, sensorManager, hookRunner, nil)
 	if err != nil {
 		return err
 	}
@@ -414,7 +421,10 @@ func loadExporter(tb testing.TB, ctx context.Context, obs *observer.Observer, op
 	encoder := encoder.NewProtojsonEncoder(outF)
 
 	req := tetragon.GetEventsRequest{AllowList: opts.allowList, DenyList: opts.denyList}
-	exporter := exporter.NewExporter(ctx, &req, processManager.Server, encoder, outF, nil)
+	exporter, err := exporter.NewExporter(ctx, &req, processManager.Server, encoder, outF, nil)
+	if err != nil {
+		return err
+	}
 	logger.GetLogger().Info("Starting JSON exporter")
 	if err := exporter.Start(); err != nil {
 		return err
@@ -429,7 +439,6 @@ func loadExporter(tb testing.TB, ctx context.Context, obs *observer.Observer, op
 
 func loadObserver(tb testing.TB, ctx context.Context, base *sensors.Sensor,
 	tp tracingpolicy.TracingPolicy) error {
-
 	if err := base.Load(option.Config.BpfDir); err != nil {
 		tb.Fatalf("Load base error: %s\n", err)
 	}
@@ -512,7 +521,6 @@ func WaitForProcess(process string) error {
 	procDir, _ := os.ReadDir(procfs)
 	for range 120 {
 		for _, d := range procDir {
-
 			cmdline, err := os.ReadFile(filepath.Join(procfs, d.Name(), "/cmdline"))
 			if err != nil {
 				continue

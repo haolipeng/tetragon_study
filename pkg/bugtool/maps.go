@@ -9,7 +9,7 @@ import (
 	"iter"
 	"maps"
 	"os"
-	"slices"
+	"path/filepath"
 	"sort"
 	"syscall"
 
@@ -20,8 +20,8 @@ import (
 )
 
 // TotalMemlockBytes iterates over the extend map info and sums the memlock field.
-func TotalMemlockBytes(infos []bpf.ExtendedMapInfo) int {
-	var sum int
+func TotalMemlockBytes(infos []bpf.ExtendedMapInfo) uint64 {
+	var sum uint64
 	for _, info := range infos {
 		sum += info.Memlock
 	}
@@ -104,6 +104,10 @@ func FindPinnedMaps(path string) ([]bpf.ExtendedMapInfo, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to retrieve extended info from map %v: %w", m, err)
 		}
+
+		// The map name returned from ExtendedInfoFromMap is truncated to 15
+		// characters. It's more helpful to the user to have the full name
+		xInfo.Name = filepath.Base(pin.Path)
 		infos = append(infos, xInfo)
 	}
 
@@ -206,28 +210,29 @@ type DiffMap struct {
 	ID           int    `json:"id,omitempty"`
 	Name         string `json:"name,omitempty"`
 	Type         string `json:"type,omitempty"`
-	KeySize      int    `json:"key_size,omitempty"`
-	ValueSize    int    `json:"value_size,omitempty"`
-	MaxEntries   int    `json:"max_entries,omitempty"`
-	MemlockBytes int    `json:"memlock_bytes,omitempty"`
+	KeySize      uint32 `json:"key_size,omitempty"`
+	ValueSize    uint32 `json:"value_size,omitempty"`
+	MaxEntries   uint32 `json:"max_entries,omitempty"`
+	MemlockBytes uint64 `json:"memlock_bytes,omitempty"`
 }
 
 type AggregatedMap struct {
 	Name              string  `json:"name,omitempty"`
 	Type              string  `json:"type,omitempty"`
-	KeySize           int     `json:"key_size,omitempty"`
-	ValueSize         int     `json:"value_size,omitempty"`
-	MaxEntries        int     `json:"max_entries,omitempty"`
-	Count             int     `json:"count,omitempty"`
-	TotalMemlockBytes int     `json:"total_memlock_bytes,omitempty"`
+	KeySize           uint32  `json:"key_size,omitempty"`
+	ValueSize         uint32  `json:"value_size,omitempty"`
+	MaxEntries        uint32  `json:"max_entries,omitempty"`
+	Count             uint64  `json:"count,omitempty"`
+	MemlockBytes      uint64  `json:"memlock_bytes,omitempty"`
+	TotalMemlockBytes uint64  `json:"total_memlock_bytes,omitempty"`
 	PercentOfTotal    float64 `json:"percent_of_total,omitempty"`
 }
 
 type MapsChecksOutput struct {
 	TotalMemlockBytes struct {
-		AllMaps         int `json:"all_maps,omitempty"`
-		PinnedProgsMaps int `json:"pinned_progs_maps,omitempty"`
-		PinnedMaps      int `json:"pinned_maps,omitempty"`
+		AllMaps         uint64 `json:"all_maps,omitempty"`
+		PinnedProgsMaps uint64 `json:"pinned_progs_maps,omitempty"`
+		PinnedMaps      uint64 `json:"pinned_maps,omitempty"`
 	} `json:"total_memlock_bytes"`
 
 	MapsStats struct {
@@ -292,7 +297,10 @@ func RunMapsChecks(path string) (*MapsChecksOutput, error) {
 	}
 
 	diff := diff(pinnedMapsSet, pinnedProgsMapsSet)
-	union := union(pinnedMapsSet, pinnedProgsMapsSet)
+
+	// put pinnedMapsSet second so full map names overwrite truncated names in
+	// pinnedProgsMapsSet when constructing the union
+	union := union(pinnedProgsMapsSet, pinnedMapsSet)
 
 	out.MapsStats.PinnedProgsMaps = len(pinnedProgsMapsSet)
 	out.MapsStats.PinnedMaps = len(pinnedMaps)
@@ -302,6 +310,7 @@ func RunMapsChecks(path string) (*MapsChecksOutput, error) {
 	out.MapsStats.Diff = len(diff)
 
 	// details on diff maps
+	out.DiffMaps = make([]DiffMap, 0, len(diff))
 	for _, d := range diff {
 		id, ok := d.ID()
 		if !ok {
@@ -311,49 +320,67 @@ func RunMapsChecks(path string) (*MapsChecksOutput, error) {
 			ID:           int(id),
 			Name:         d.Name,
 			Type:         d.Type.String(),
-			KeySize:      int(d.KeySize),
-			ValueSize:    int(d.ValueSize),
-			MaxEntries:   int(d.MaxEntries),
+			KeySize:      d.KeySize,
+			ValueSize:    d.ValueSize,
+			MaxEntries:   d.MaxEntries,
 			MemlockBytes: d.Memlock,
 		})
 	}
 
-	// aggregates maps total memory use
-	aggregatedMapsSet := map[string]struct {
-		bpf.ExtendedMapInfo
-		count int
+	// aggregates maps total memory use. key on these five fields
+	type aggregatedKey struct {
+		Name       string
+		Type       ebpf.MapType
+		KeySize    uint32
+		ValueSize  uint32
+		MaxEntries uint32
+	}
+
+	aggregatedMapsSet := map[aggregatedKey]struct {
+		Count        uint64
+		TotalMemlock uint64
 	}{}
-	var total int
+	var total uint64
 	for _, m := range union {
 		total += m.Memlock
-		if e, exist := aggregatedMapsSet[m.Name]; exist {
-			e.Memlock += m.Memlock
-			e.count++
-			aggregatedMapsSet[m.Name] = e
-		} else {
-			aggregatedMapsSet[m.Name] = struct {
-				bpf.ExtendedMapInfo
-				count int
-			}{m, 1}
+		key := aggregatedKey{
+			Name:       m.Name,
+			Type:       m.Type,
+			KeySize:    m.KeySize,
+			ValueSize:  m.ValueSize,
+			MaxEntries: m.MaxEntries,
 		}
-	}
-	aggregatedMaps := slices.Collect(maps.Values(aggregatedMapsSet))
-	sort.Slice(aggregatedMaps, func(i, j int) bool {
-		return aggregatedMaps[i].Memlock > aggregatedMaps[j].Memlock
-	})
+		if e, exists := aggregatedMapsSet[key]; exists {
+			e.Count++
+			e.TotalMemlock += m.Memlock
+			aggregatedMapsSet[key] = e
+		} else {
+			aggregatedMapsSet[key] = struct {
+				Count        uint64
+				TotalMemlock uint64
+			}{1, m.Memlock}
+		}
 
-	for _, m := range aggregatedMaps {
+	}
+
+	out.AggregatedMaps = make([]AggregatedMap, 0, len(aggregatedMapsSet))
+	for k, m := range aggregatedMapsSet {
 		out.AggregatedMaps = append(out.AggregatedMaps, AggregatedMap{
-			Name:              m.Name,
-			Type:              m.Type.String(),
-			KeySize:           int(m.KeySize),
-			ValueSize:         int(m.ValueSize),
-			MaxEntries:        int(m.MaxEntries),
-			Count:             m.count,
-			TotalMemlockBytes: m.Memlock,
-			PercentOfTotal:    float64(m.Memlock) / float64(total) * 100,
+			Name:              k.Name,
+			Type:              k.Type.String(),
+			KeySize:           k.KeySize,
+			ValueSize:         k.ValueSize,
+			MaxEntries:        k.MaxEntries,
+			Count:             m.Count,
+			MemlockBytes:      m.TotalMemlock / m.Count,
+			TotalMemlockBytes: m.TotalMemlock,
+			PercentOfTotal:    float64(m.TotalMemlock) / float64(total) * 100,
 		})
 	}
+
+	sort.Slice(out.AggregatedMaps, func(i, j int) bool {
+		return out.AggregatedMaps[i].TotalMemlockBytes > out.AggregatedMaps[j].TotalMemlockBytes
+	})
 
 	return &out, nil
 }

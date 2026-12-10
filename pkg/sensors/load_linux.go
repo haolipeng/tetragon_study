@@ -6,10 +6,10 @@ package sensors
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/btf"
 
 	cachedbtf "github.com/cilium/tetragon/pkg/btf"
 	"github.com/cilium/tetragon/pkg/kernels"
@@ -19,16 +19,20 @@ import (
 )
 
 func (s *Sensor) setMapPinPath(m *program.Map) {
+	pinName := m.PinName
+	if pinName == "" {
+		pinName = m.Name
+	}
 	policy := s.policyDir()
 	switch m.Type {
 	case program.MapTypeGlobal:
-		m.PinPath = filepath.Join(m.Name)
+		m.PinPath = filepath.Join(pinName)
 	case program.MapTypePolicy:
-		m.PinPath = filepath.Join(policy, m.Name)
+		m.PinPath = filepath.Join(policy, pinName)
 	case program.MapTypeSensor:
-		m.PinPath = filepath.Join(policy, s.Name, m.Name)
+		m.PinPath = filepath.Join(policy, s.Name, pinName)
 	case program.MapTypeProgram:
-		m.PinPath = filepath.Join(policy, s.Name, m.Prog.PinName, m.Name)
+		m.PinPath = filepath.Join(policy, s.Name, m.Prog.PinName, pinName)
 	}
 }
 
@@ -41,6 +45,14 @@ func (s *Sensor) preLoadMaps(bpfDir string, loadedMaps []*program.Map) ([]*progr
 		loadedMaps = append(loadedMaps, m)
 	}
 	return loadedMaps, nil
+}
+
+func isFirstShared(m *program.Map, pinPath string) bool {
+	if !m.IsShared() {
+		return false
+	}
+	_, err := os.Stat(pinPath)
+	return err != nil
 }
 
 // loadMap loads BPF map in the sensor.
@@ -68,7 +80,7 @@ func (s *Sensor) loadMap(bpfDir string, loaderCache *loaderCache, m *program.Map
 	s.setMapPinPath(m)
 	pinPath := filepath.Join(bpfDir, m.PinPath)
 
-	if m.IsOwner() {
+	if m.IsOwner() || isFirstShared(m, pinPath) {
 		// If map is the owner we set configured maximum entries
 		// directly to map spec.
 		if maximum, ok := m.GetMaxEntries(); ok {
@@ -80,14 +92,20 @@ func (s *Sensor) loadMap(bpfDir string, loaderCache *loaderCache, m *program.Map
 				mapSpec.InnerMap.MaxEntries = innerMax
 			}
 		}
+
+		mapSpec.Flags |= m.GetFlags()
 	} else {
 		// If map is NOT the owner we follow the maximum entries
-		// of the pinned map and update the spec with that.
-		maximum, err := program.GetMaxEntriesPinnedMap(pinPath)
+		// and the flags of the pinned map and update the spec with that.
+		pinned, err := ebpf.LoadPinnedMap(pinPath, nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("loading pinned map from path '%s' failed: %w", pinPath, err)
 		}
+		defer pinned.Close()
+
+		maximum := pinned.MaxEntries()
 		mapSpec.MaxEntries = maximum
+		mapSpec.Flags = pinned.Flags()
 
 		// 'm' is not the owner but for some reason requires maximum
 		// entries setup, make sure it matches the pinned map.
@@ -99,6 +117,7 @@ func (s *Sensor) loadMap(bpfDir string, loaderCache *loaderCache, m *program.Map
 		}
 
 		m.SetMaxEntries(int(maximum))
+		m.SetFlags(pinned.Flags())
 	}
 
 	// Disable content loading at this point, we just care about the map,
@@ -124,29 +143,29 @@ func observerLoadInstance(bpfDir string, load *program.Program, maps []*program.
 	l.Debug(fmt.Sprintf("observerLoadInstance %s %d", load.Name, version), "prog", load.Name, "kern_version", version)
 	switch load.Type {
 	case "tracepoint":
-		err = loadInstance(bpfDir, load, maps, version, option.Config.Verbosity)
+		err = loadInstance(bpfDir, load, maps, version, option.Config.VerifierLogLevel)
 		if err != nil {
 			l.Info("Failed to load, trying to remove and retrying", "tracepoint", load.Name)
 			load.Unload(true)
-			err = loadInstance(bpfDir, load, maps, version, option.Config.Verbosity)
+			err = loadInstance(bpfDir, load, maps, version, option.Config.VerifierLogLevel)
 		}
 		if err != nil {
 			return fmt.Errorf("failed prog %s kern_version %d LoadTracingProgram: %w",
 				load.Name, version, err)
 		}
 	case "raw_tracepoint", "raw_tp":
-		err = loadInstance(bpfDir, load, maps, version, option.Config.Verbosity)
+		err = loadInstance(bpfDir, load, maps, version, option.Config.VerifierLogLevel)
 		if err != nil {
 			l.Info("Failed to load, trying to remove and retrying", "raw_tracepoint", load.Name)
 			load.Unload(true)
-			err = loadInstance(bpfDir, load, maps, version, option.Config.Verbosity)
+			err = loadInstance(bpfDir, load, maps, version, option.Config.VerifierLogLevel)
 		}
 		if err != nil {
 			return fmt.Errorf("failed prog %s kern_version %d LoadRawTracepointProgram: %w",
 				load.Name, version, err)
 		}
 	default:
-		err = loadInstance(bpfDir, load, maps, version, option.Config.Verbosity)
+		err = loadInstance(bpfDir, load, maps, version, option.Config.VerifierLogLevel)
 		if err != nil && load.ErrorFatal {
 			return fmt.Errorf("failed prog %s kern_version %d loadInstance: %w",
 				load.Name, version, err)
@@ -186,10 +205,6 @@ func observerMinReqs() (bool, error) {
 		return false, errors.New("kernel version lookup failed, required for kprobe")
 	}
 	return true, nil
-}
-
-func flushKernelSpec() {
-	btf.FlushKernelSpec()
 }
 
 func getCachedBTFFile() string {

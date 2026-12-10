@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -23,6 +24,10 @@ import (
 	"time"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
+	"github.com/cilium/tetragon/pkg/policystore"
+	"github.com/cilium/tetragon/pkg/rthooks"
+	"github.com/cilium/tetragon/pkg/sensors"
+	"github.com/cilium/tetragon/pkg/server/eventlog"
 
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/config"
@@ -39,24 +44,18 @@ import (
 	tetragonGrpc "github.com/cilium/tetragon/pkg/grpc"
 	"github.com/cilium/tetragon/pkg/health"
 	"github.com/cilium/tetragon/pkg/logger"
-	"github.com/cilium/tetragon/pkg/manager"
-	"github.com/cilium/tetragon/pkg/metrics"
 	"github.com/cilium/tetragon/pkg/metricsconfig"
 	"github.com/cilium/tetragon/pkg/observer"
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/pidfile"
 	"github.com/cilium/tetragon/pkg/process"
 	"github.com/cilium/tetragon/pkg/ratelimit"
-	"github.com/cilium/tetragon/pkg/reader/node"
-	"github.com/cilium/tetragon/pkg/rthooks"
 	"github.com/cilium/tetragon/pkg/sensors/base"
 	"github.com/cilium/tetragon/pkg/sensors/exec/procevents"
 	"github.com/cilium/tetragon/pkg/server"
 	"github.com/cilium/tetragon/pkg/tracingpolicy"
 	"github.com/cilium/tetragon/pkg/unixlisten"
 	"github.com/cilium/tetragon/pkg/version"
-	"github.com/cilium/tetragon/pkg/watcher"
-	"github.com/cilium/tetragon/pkg/watcher/crdwatcher"
 
 	// Imported to allow sensors to be initialized inside init().
 	_ "github.com/cilium/tetragon/pkg/sensors"
@@ -67,9 +66,9 @@ import (
 	"github.com/spf13/cobra/doc"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/grpc/credentials"
 
-	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/certloader"
 )
 
 var (
@@ -123,18 +122,25 @@ func absPath(p string) string {
 	return ret
 }
 
-// Save daemon information so it is used by client cli but
-// also by bugtool
+// saveInitInfo writes daemon info read by tetra and bugtool. ServerAddr
+// advertises the unix listener (when one runs) so in-pod tooling
+// defaults to the trusted IPC channel rather than the TCP listener,
+// which may require TLS / mTLS.
 func saveInitInfo() error {
+	addr := ""
+	if path, ok := resolveUnixSocketPath(option.Config.ServerAddress); ok {
+		addr = "unix://" + path
+	}
 	info := bugtool.InitInfo{
 		ExportFname: absPath(option.Config.ExportFilename),
 		LibDir:      absPath(option.Config.HubbleLib),
-		BTFFname:    absPath(option.Config.BTF),
+		BTFFname:    absPath(cachedBTFFile()),
 		MetricsAddr: option.Config.MetricsServer,
-		ServerAddr:  option.Config.ServerAddress,
+		ServerAddr:  addr,
 		GopsAddr:    option.Config.GopsAddr,
 		MapDir:      absPath(bpf.MapPrefixPath()),
 		PID:         os.Getpid(),
+		LogFile:     option.Config.LogOpts[logger.FileOpt],
 	}
 	return bugtool.SaveInitInfo(&info)
 }
@@ -207,6 +213,94 @@ func tetragonExecute() error {
 	return tetragonExecuteCtx(ctx, cancel, func() {})
 }
 
+func openGRPCPolicyStore() (*policystore.Store, error) {
+	if !option.Config.PersistGRPCPolicies {
+		return nil, nil
+	}
+
+	store, err := policystore.OpenAndLoad(option.Config.PersistGRPCPoliciesDir)
+	if err != nil {
+		return nil, fmt.Errorf("open persistent policy store %q: %w", option.Config.PersistGRPCPoliciesDir, err)
+	}
+
+	log.Info("Opened persistent policy store",
+		"directory", option.Config.PersistGRPCPoliciesDir,
+		"policies", len(store.List()))
+
+	return store, nil
+}
+
+type persistedTracingPolicy struct {
+	policy  tracingpolicy.TracingPolicy
+	enabled bool
+}
+
+func restoreGRPCPolicies(ctx context.Context, store *policystore.Store, manager *sensors.Manager) error {
+	if store == nil {
+		return nil
+	}
+
+	// Validate all records before loading any of them. This avoids partially
+	// restoring a store when a later record is malformed.
+	records := store.List()
+	log.Info("Starting persisted gRPC policy restoration",
+		"policies", len(records))
+	policies := make([]persistedTracingPolicy, 0, len(records))
+	for _, entry := range records {
+		policy, err := tracingpolicy.FromYAML(entry.Pol.YAML)
+		if err != nil {
+			return fmt.Errorf("restore persisted gRPC policy %s: parse YAML: %w", entry.ID.Name, err)
+		}
+		if policy.TpName() != entry.ID.Name || policy.TpNamespace() != entry.ID.Namespace {
+			return fmt.Errorf(
+				"restore persisted gRPC policy %s: record identity does not match YAML identity %s/%s",
+				entry.ID.Name, policy.TpNamespace(), policy.TpName())
+		}
+
+		policies = append(policies, persistedTracingPolicy{
+			policy: &server.GRPCTracingPolicy{
+				TracingPolicy: policy,
+				Domain:        entry.ID.Domain,
+			},
+			enabled: entry.Pol.Enabled,
+		})
+	}
+
+	for i, persisted := range policies {
+		policy := persisted.policy
+		state := sensors.DisabledState
+		if persisted.enabled {
+			state = sensors.EnabledState
+		}
+		log.Info("Loading persisted gRPC policy",
+			"name", policy.TpName(),
+			"namespace", policy.TpNamespace(),
+			"domain", policy.TpDomain(),
+			"enabled", persisted.enabled)
+		if err := manager.AddTracingPolicyWithState(ctx, policy, state); err != nil {
+			// as we want all-or-nothing semantics a single policy load error has to
+			// delete all previously loaded policies
+			var rollbackErr error
+			for j := i - 1; j >= 0; j-- {
+				restored := policies[j].policy
+				if err := manager.DeleteTracingPolicy(ctx, restored.TpName(), restored.TpNamespace(), restored.TpDomain()); err != nil {
+					rollbackErr = errors.Join(rollbackErr, fmt.Errorf("roll back restored gRPC policy %s: %w", tracingpolicy.TpLongname(restored), err))
+				}
+			}
+			return errors.Join(fmt.Errorf("restore persisted gRPC policy %s: load: %w", tracingpolicy.TpLongname(policy), err), rollbackErr)
+		}
+		log.Info("Restored persisted gRPC policy",
+			"name", policy.TpName(),
+			"namespace", policy.TpNamespace(),
+			"domain", policy.TpDomain(),
+			"enabled", persisted.enabled)
+	}
+	log.Info("Completed persisted gRPC policy restoration",
+		"policies", len(policies))
+
+	return nil
+}
+
 func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready func()) error {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
@@ -220,6 +314,11 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 		logger.Fatal(log, fmt.Sprintf("Failed path specified by --tracing-policy-dir '%q' is not absolute", option.Config.TracingPolicyDir))
 	}
 	option.Config.TracingPolicyDir = filepath.Clean(option.Config.TracingPolicyDir)
+
+	grpcPolicyStore, err := openGRPCPolicyStore()
+	if err != nil {
+		return err
+	}
 
 	if option.Config.RBSize != 0 && option.Config.RBSizeTotal != 0 {
 		logger.Fatal(log, "Can't specify --rb-size and --rb-size-total together")
@@ -395,11 +494,24 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 	}
 
 	if option.Config.MetricsServer != "" {
-		go metricsconfig.EnableMetrics(option.Config.MetricsServer)
-		metricsconfig.InitAllMetrics(metricsconfig.GetRegistry())
-		go metrics.StartPodDeleteHandler()
-		// Handler must be registered before the watcher is started
-		metrics.RegisterPodDeleteHandler()
+		stopMetrics, err := metricsconfig.EnableMetrics(option.Config.MetricsServer)
+		if err != nil {
+			log.Error("Failed to start metrics server", "addr", option.Config.MetricsServer, logfields.Error, err)
+		} else {
+			// Deferring stopMetrics covers both the signal path (cancel()
+			// above makes tetragonExecuteCtx return normally) and any error
+			// path below, and waits for the server to actually shut down.
+			defer stopMetrics()
+		}
+
+		reg := metricsconfig.GetRegistry()
+		metricsconfig.InitHealthMetrics(reg)
+
+		if option.Config.EnableEventMetrics {
+			metricsconfig.InitEventsMetrics(reg)
+		}
+
+		initK8sMetrics()
 	}
 
 	// Probe runtime configuration and do not fail on errors
@@ -408,41 +520,9 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 	// Initialize a k8s watcher used to retrieve process metadata. This should
 	// happen before the sensors are loaded, otherwise events will be stuck
 	// waiting for metadata.
-	var controllerManager *manager.ControllerManager
-	var podAccessor watcher.PodAccessor
-	if option.K8SControlPlaneEnabled() {
-		log.Info("Enabling Kubernetes API")
-		// Start controller-runtime manager.
-		controllerManager = manager.Get()
-		controllerManager.Start(ctx)
-		crds := make(map[string]struct{})
-		if option.Config.EnableTracingPolicyCRD {
-			crds[v1alpha1.TPName] = struct{}{}
-			crds[v1alpha1.TPNamespacedName] = struct{}{}
-		}
-		if option.Config.EnablePodInfo {
-			crds[v1alpha1.PIName] = struct{}{}
-		}
-		if option.InClusterControlPlaneEnabled() {
-			if len(crds) > 0 {
-				err = controllerManager.WaitCRDs(ctx, crds)
-				if err != nil {
-					return err
-				}
-			}
-			podAccessor = controllerManager
-			k8sNode, err := controllerManager.GetNode()
-			if err != nil {
-				log.Warn("Failed to get local Kubernetes node info. node_labels field will be empty", logfields.Error, err)
-			} else {
-				node.SetNodeLabels(k8sNode.Labels)
-			}
-		} else {
-			podAccessor = watcher.NewFakeK8sWatcher(nil)
-		}
-	} else {
-		log.Info("Disabling Kubernetes API")
-		podAccessor = watcher.NewFakeK8sWatcher(nil)
+	podAccessor, err := initK8s(ctx)
+	if err != nil {
+		return err
 	}
 
 	pcGCInterval := option.Config.ProcessCacheGCInterval
@@ -450,8 +530,16 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 		pcGCInterval = defaults.DefaultProcessCacheGCInterval
 	}
 
-	if err := process.InitCache(podAccessor, option.Config.ProcessCacheSize, pcGCInterval); err != nil {
-		return err
+	if option.Config.DisableProcessCache {
+		log.Info("Process cache is disabled")
+		// The k8s watcher is used to retrieve pod metadata independently of
+		// the process cache, so it must still be set for pod info to be
+		// attached to events.
+		process.SetK8sWatcher(podAccessor)
+	} else {
+		if err := process.InitCache(ctx, podAccessor, option.Config.ProcessCacheSize, pcGCInterval); err != nil {
+			return err
+		}
 	}
 
 	// cleanupWg is needed to ensure that gRPC code cleanly finishes before we exit (e.g,
@@ -462,7 +550,7 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 
 	// The "defer cleanupWg.Wait()" above, might introduce deadlocks if an error happens.
 	// This is because cancel() will not be called until cleanupWg.Wait() returns.
-	// But, the code in server/server.go:GetEventsWG() will only call cleanupWg.Done() if ctx.Done()
+	// But, the code in server/server.go:GetEventsListener() will only call cleanupWg.Done() if ctx is done
 	// Which causes a deadlock. To fix this, we add a new ctx and we pass that to the rest of the
 	// initialization functions. This means that we can cancel them without causing a deadlock
 	// using cancel2.
@@ -481,31 +569,67 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 	if err = loadInitialSensor(ctx); err != nil {
 		return err
 	}
-	observer.GetSensorManager().LogSensorsAndProbes(ctx)
+	if err = restoreGRPCPolicies(ctx, grpcPolicyStore, observer.GetSensorManager()); err != nil {
+		observer.RemoveSensors(ctx)
+		if oldBpfDir != "" {
+			// If we failed to restore policies, here we have already renamed the tetragon bpf directory
+			// to tetragon_old. On the next try, we will also remove tetragon_old and we will miss any
+			// persistent policies that we may had. To avoid that, in the case of failed policy restore,
+			// we rename back tetragon_old to tetragon.
+			if removeErr := os.RemoveAll(observerDir); removeErr != nil {
+				return errors.Join(err, fmt.Errorf("failed to remove bpf progs %s: %w", observerDir, removeErr))
+			}
+			if renameErr := os.Rename(oldBpfDir, observerDir); renameErr != nil {
+				return errors.Join(err, fmt.Errorf("failed to restore previous bpf progs from %s to %s: %w", oldBpfDir, observerDir, renameErr))
+			}
+			log.Info("Restored previous bpf progs", "from", oldBpfDir, "to", observerDir)
+		} else {
+			os.Remove(observerDir)
+		}
+		return err
+	}
 	defer func() {
 		observer.RemoveSensors(ctx)
 		os.Remove(observerDir)
 	}()
+	observer.GetSensorManager().LogSensorsAndProbes(ctx)
 
 	pm, err := tetragonGrpc.NewProcessManager(
 		ctx,
 		&cleanupWg,
 		observer.GetSensorManager(),
-		hookRunner)
+		hookRunner,
+		grpcPolicyStore)
 	if err != nil {
 		return err
 	}
-	if err = Serve(ctx, option.Config.ServerAddress, pm.Server); err != nil {
+
+	// Fetch the exporter if needed. An export rate limit of 0 disables JSON
+	// export altogether, so avoid creating an exporter that would drop every
+	// event.
+	var exporter *exporter.Exporter
+	if option.Config.ExportFilename != "" && option.Config.ExportRateLimit != 0 {
+		exporter, err = getExporter(ctx, pm.Server)
+		if err != nil {
+			return fmt.Errorf("failed to fetch json exporter: %w", err)
+		}
+	}
+
+	logSrv := eventlog.New(exporter)
+
+	if err = Serve(ctx, option.Config.ServerAddress, pm.Server, logSrv); err != nil {
 		return err
 	}
-	if option.Config.ExportFilename != "" {
-		if err = startExporter(ctx, pm.Server); err != nil {
+
+	// Finally start exporter if needed
+	if exporter != nil {
+		if err = exporter.Start(); err != nil {
 			return err
 		}
 	}
 
 	if option.Config.HealthServerAddress != "" {
-		health.StartHealthServer(ctx, option.Config.HealthServerAddress, option.Config.HealthServerInterval)
+		_ = health.StartHealthServer(ctx, option.Config.HealthServerAddress, option.Config.HealthServerInterval)
 	}
 
 	log.Info("Exporter configuration", "enabled", option.Config.ExportFilename != "", "fileName", option.Config.ExportFilename)
@@ -515,13 +639,8 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 	// Initialize a k8s watcher used to manage policies. This should happen
 	// after the sensors are loaded, otherwise existing policies will fail to
 	// load on the first attempt.
-	if option.K8SControlPlaneEnabled() && option.Config.EnableTracingPolicyCRD {
-		// add informers for all resources
-		log.Info("Enabling policy informers")
-		err := crdwatcher.AddTracingPolicyInformer(ctx, controllerManager, observer.GetSensorManager())
-		if err != nil {
-			return err
-		}
+	if err := initK8sPolicyWatcher(); err != nil {
+		return err
 	}
 
 	obs.LogPinnedBpf(observerDir)
@@ -555,7 +674,21 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 		go logStatus(ctx, obs)
 	}
 
-	return obs.StartReady(ctx, ready)
+	// Start even if BPFDebugAreas is empty;
+	// BPF probe might've been compiled with TETRAGON_BPF_DEBUG
+	// thus all bpf_trace_printk() are forcefully enabled.
+	if option.Config.BPFDebugLog {
+		go logBPFDebug(ctx)
+	}
+
+	// Wrap the caller's ready callback so the health package also reports the
+	// agent as fully initialized once startup completes.
+	wrappedReady := func() {
+		ready()
+		health.SetReady()
+	}
+
+	return obs.StartReady(ctx, wrappedReady)
 }
 
 func loadTpFromDir(ctx context.Context, dir string) error {
@@ -616,14 +749,9 @@ func addTracingPolicy(ctx context.Context, file string) error {
 		return err
 	}
 
-	namespace := ""
-	if tpNs, ok := tp.(tracingpolicy.TracingPolicyNamespaced); ok {
-		namespace = tpNs.TpNamespace()
-	}
-
 	logger.GetLogger().Info("Added TracingPolicy with success",
 		"TracingPolicy", file,
-		"metadata.namespace", namespace,
+		"metadata.namespace", tp.TpNamespace(),
 		"metadata.name", tp.TpName())
 
 	return nil
@@ -661,6 +789,45 @@ func logStatus(ctx context.Context, obs *observer.Observer) {
 	}
 }
 
+func logBPFDebug(ctx context.Context) {
+	f, err := os.Open("/sys/kernel/debug/tracing/trace_pipe")
+	if err != nil {
+		log.Warn("failed to open /sys/kernel/debug/tracing/trace_pipe", "err", err)
+		return
+	}
+	defer f.Close()
+
+	buf := make([]byte, 4096)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		n, err := f.Read(buf)
+		if n > 0 {
+			lines := strings.SplitSeq(string(buf[:n]), "\n")
+			for line := range lines {
+				// Only print tetragon messages
+				i := strings.Index(line, "tetragon")
+				if i != -1 {
+					// Drop all stuff before tetragon prefix
+					logger.GetLogger().Info(line[i:])
+				} else if strings.Contains(line, "LOST") {
+					// Print LOST messages, eg:
+					// CPU:12 [LOST 711 EVENTS]
+					// CPU:3 [LOST 3698 EVENTS]
+					// CPU:1 [LOST 8509 EVENTS]
+					logger.GetLogger().Info(line)
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return
+			}
+		}
+	}
+}
+
 // getObserverDir returns the path to the observer directory based on the BPF
 // map root. This function relies on the map root to be set properly via
 // github.com/cilium/tetragon/pkg/bpf.CheckOrMountFS().
@@ -668,14 +835,14 @@ func getObserverDir() string {
 	return bpf.MapPrefixPath()
 }
 
-func startExporter(ctx context.Context, server *server.Server) error {
+func getExporter(ctx context.Context, server *server.Server) (*exporter.Exporter, error) {
 	allowList, denyList, err := getExportFilters()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fieldFilters, err := getFieldFilters()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	writer := &lumberjack.Logger{
 		Filename:   option.Config.ExportFilename,
@@ -694,98 +861,152 @@ func startExporter(ctx context.Context, server *server.Server) error {
 	finfo, err := os.Stat(filepath.Clean(option.Config.ExportFilename))
 	if err == nil && finfo.IsDir() {
 		// Error if exportFilename points to a directory
-		return errors.New("passed export JSON logs file point to a directory")
-	}
-	logFile := filepath.Base(option.Config.ExportFilename)
-	logsDir, err := filepath.Abs(filepath.Dir(filepath.Clean(option.Config.ExportFilename)))
-	if err != nil {
-		log.Warn(fmt.Sprintf("Failed to get absolute path of exported JSON logs '%s'", option.Config.ExportFilename), logfields.Error, err)
-		// Do not fail; we let lumberjack handle this. We want to
-		// log the rotate logs operation.
-		logsDir = filepath.Dir(option.Config.ExportFilename)
-	}
-
-	if option.Config.ExportFileRotationInterval < 0 {
-		// Passed an invalid interval let's error out
-		return fmt.Errorf("frequency '%s' at which to rotate JSON export files is negative", option.Config.ExportFileRotationInterval.String())
-	} else if option.Config.ExportFileRotationInterval > 0 {
-		log.Info("Periodically rotating JSON export files",
-			"directory", logsDir,
-			"frequency", option.Config.ExportFileRotationInterval.String())
-		go func() {
-			ticker := time.NewTicker(option.Config.ExportFileRotationInterval)
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					log.Info("Rotating JSON logs export", "file", logFile, "directory", logsDir)
-					if rotationErr := writer.Rotate(); rotationErr != nil {
-						log.Warn("Failed to rotate JSON export file", "file", option.Config.ExportFilename, logfields.Error, rotationErr)
-					}
-				}
-			}
-		}()
+		return nil, errors.New("passed export JSON logs file point to a directory")
 	}
 
 	// Track how many bytes are written to the event export location
 	encoderWriter := exporter.NewExportedBytesTotalWriter(writer)
 	encoder := encoder.NewProtojsonEncoder(encoderWriter)
 	var rateLimiter *ratelimit.RateLimiter
-	if option.Config.ExportRateLimit >= 0 {
+	if option.Config.ExportRateLimit > 0 {
 		rateLimiter = ratelimit.NewRateLimiter(ctx, 1*time.Minute, option.Config.ExportRateLimit, encoder)
 	}
-	var aggregationOptions *tetragon.AggregationOptions
-	if option.Config.EnableExportAggregation {
-		aggregationOptions = &tetragon.AggregationOptions{
-			WindowSize:        durationpb.New(option.Config.ExportAggregationWindowSize),
-			ChannelBufferSize: option.Config.ExportAggregationBufferSize,
-		}
-	}
-	req := tetragon.GetEventsRequest{AllowList: allowList, DenyList: denyList, AggregationOptions: aggregationOptions, FieldFilters: fieldFilters}
+	req := tetragon.GetEventsRequest{AllowList: allowList, DenyList: denyList, FieldFilters: fieldFilters}
 	log.Info("Configured field filters", "fieldFilters", fieldFilters)
 	log.Info("Starting JSON exporter", "logger", writer, "request", &req)
-	exporter := exporter.NewExporter(ctx, &req, server, encoder, writer, rateLimiter)
-	return exporter.Start()
+	return exporter.NewExporter(ctx, &req, server, encoder, writer, rateLimiter)
 }
 
-func Serve(ctx context.Context, listenAddr string, srv *server.Server) error {
-	// we use an empty listen address to effectively disable the gRPC server
-	if len(listenAddr) == 0 {
+// Serve starts the Tetragon gRPC server. listenAddr drives the topology:
+// "" disables gRPC; "unix://X" runs a single plaintext listener at X;
+// on Linux, a TCP address runs that listener plus an in-pod plaintext
+// unix socket at the platform default path, with --server-tls-* gating
+// the TCP path. Windows skips the sidecar unix listener.
+//
+// extraOpts apply to every listener; callers should not pass grpc.Creds
+// here. TLS is attached to the TCP path via buildServerTLSOptions.
+func Serve(ctx context.Context, listenAddr string, srv *server.Server, logSrv *eventlog.Server, extraOpts ...grpc.ServerOption) error {
+	if listenAddr == "" {
 		return nil
 	}
-	grpcServer := grpc.NewServer()
-	tetragon.RegisterFineGuidanceSensorsServer(grpcServer, srv)
+	register := func(s *grpc.Server) {
+		tetragon.RegisterFineGuidanceSensorsServer(s, srv)
+		tetragon.RegisterEventLogServiceServer(s, logSrv)
+	}
 	proto, addr, err := server.SplitListenAddr(listenAddr)
 	if err != nil {
 		return fmt.Errorf("failed to parse listen address: %w", err)
 	}
-	go func(proto, addr string) {
-		var listener net.Listener
-		var err error
-		if proto == "unix" {
-			listener, err = unixlisten.ListenWithRename(addr, 0660)
-		} else {
-			listener, err = net.Listen(proto, addr)
+
+	if proto == "unix" {
+		if err := serveOne(ctx, "unix", addr, extraOpts, register); err != nil {
+			return fmt.Errorf("starting unix gRPC listener: %w", err)
 		}
-		if err != nil {
-			logger.Fatal(log, "Failed to start gRPC server", "protocol", proto, "address", addr, logfields.Error, err)
+		return nil
+	}
+
+	if sockPath, ok := resolveUnixSocketPath(listenAddr); ok {
+		if err := serveOne(ctx, "unix", sockPath, extraOpts, register); err != nil {
+			return fmt.Errorf("starting unix gRPC listener: %w", err)
 		}
+	}
+
+	tlsOpts, tlsEnabled, err := buildServerTLSOptions(ctx)
+	if err != nil {
+		return err
+	}
+	if !tlsEnabled {
+		log.Warn("Tetragon gRPC TCP listener is exposing the API without TLS; configure --"+
+			option.KeyServerTLSCertFile+" and --"+
+			option.KeyServerTLSKeyFile+" to enable it",
+			"address", addr)
+	}
+	if !option.Config.ServerTLSRequireClientCert {
+		log.Warn("Tetragon gRPC TCP listener is exposing the API without client verification. Any unprivileged user with network access can modify Tetragon's configuration. Configure --"+
+			option.KeyServerTLSRequireClientCert+" to enable client verification or use network-level access control.",
+			"address", addr,
+		)
+	}
+	grpcOpts := append([]grpc.ServerOption{}, extraOpts...)
+	grpcOpts = append(grpcOpts, tlsOpts...)
+	if err := serveOne(ctx, proto, addr, grpcOpts, register); err != nil {
+		return fmt.Errorf("starting TCP gRPC listener: %w", err)
+	}
+	return nil
+}
+
+// serveOne binds the listener synchronously so bind failures surface as
+// a returned error rather than a runtime fatal.
+func serveOne(
+	ctx context.Context,
+	proto, addr string,
+	grpcOpts []grpc.ServerOption,
+	register func(*grpc.Server),
+) error {
+	var listener net.Listener
+	var err error
+	if proto == "unix" {
+		listener, err = unixlisten.ListenWithRename(addr, 0660)
+	} else {
+		listener, err = net.Listen(proto, addr)
+	}
+	if err != nil {
+		return fmt.Errorf("listen %s://%s: %w", proto, addr, err)
+	}
+	grpcServer := grpc.NewServer(grpcOpts...)
+	register(grpcServer)
+
+	go func() {
 		log.Info("Starting gRPC server", "protocol", proto, "address", addr)
-		if err = grpcServer.Serve(listener); err != nil {
-			log.Error("Failed to close gRPC server", logfields.Error, err)
+		if err := grpcServer.Serve(listener); err != nil {
+			log.Error("gRPC Serve returned", logfields.Error, err)
 		}
-	}(proto, addr)
-	go func(proto, addr string) {
+	}()
+	go func() {
 		<-ctx.Done()
 		grpcServer.Stop()
-		// if proto is unix, ListenWithRename() creates the socket
-		// then renames it, so explicitly clean it up.
 		if proto == "unix" {
 			os.Remove(addr)
 		}
-	}(proto, addr)
+	}()
 	return nil
+}
+
+// buildServerTLSOptions returns the credentials option for the TCP
+// listener (or nil when TLS is disabled). The boolean reports whether
+// TLS is actually active for logging accuracy.
+func buildServerTLSOptions(ctx context.Context) ([]grpc.ServerOption, bool, error) {
+	cfg := certloader.Config{
+		CertFile:          option.Config.ServerTLSCertFile,
+		KeyFile:           option.Config.ServerTLSKeyFile,
+		ClientCAFiles:     option.Config.ServerTLSClientCAFiles,
+		RequireClientCert: option.Config.ServerTLSRequireClientCert,
+	}
+	if !cfg.Enabled() {
+		return nil, false, nil
+	}
+	// Lazy load tolerates a provisioner (cert-manager, cilium-certgen Job)
+	// that writes the Secret after the agent starts; Watch promotes the
+	// Reloader to Ready as soon as the files appear.
+	reloader, err := certloader.NewReloaderLazy(cfg)
+	if err != nil {
+		return nil, false, fmt.Errorf("preparing gRPC TLS: %w", err)
+	}
+	certloader.Watch(ctx, reloader)
+	log.Info("gRPC TLS enabled",
+		"mtls", cfg.RequireClientCert,
+		"cert", cfg.CertFile,
+		"key", cfg.KeyFile,
+		"client-ca-files", len(cfg.ClientCAFiles),
+		"ready", reloader.Ready(),
+	)
+	if !reloader.Ready() {
+		log.Warn("gRPC TLS material not yet on disk; handshakes will fail until files appear at the configured paths",
+			"cert", cfg.CertFile,
+			"key", cfg.KeyFile,
+		)
+	}
+	return []grpc.ServerOption{grpc.Creds(credentials.NewTLS(reloader.ServerConfig()))}, true, nil
 }
 
 func startGopsServer() error {
@@ -833,6 +1054,9 @@ func execute() error {
 			}
 
 			if err := tetragonExecute(); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				logger.Fatal(log, "Failed to execute tetragon", logfields.Error, err)
 			}
 		},

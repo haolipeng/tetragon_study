@@ -4,12 +4,14 @@
 package base
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
 	"testing"
 	"unsafe"
 
+	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/config"
 	"github.com/cilium/tetragon/pkg/errmetrics"
 	"github.com/cilium/tetragon/pkg/execvemapupdater"
@@ -29,31 +31,40 @@ const (
 )
 
 var (
-	basePolicy = "__base__"
-
 	Execve = program.Builder(
 		config.ExecObj(),
 		"sched/sched_process_exec",
-		"tracepoint/sys_execve",
+		"raw_tracepoint/sys_execve",
 		"event_execve",
 		"execve",
-	).SetPolicy(basePolicy)
+	).SetPolicy(sensors.BaseSensorName)
 
 	ExecveMapUpdate = program.Builder(
 		config.ExecUpdateObj(),
-		"seccomp",
-		"seccomp",
+		"socket",
+		"socket",
 		"execve_map_update",
-		"seccomp",
-	).SetPolicy(basePolicy)
+		"socket",
+	).SetPolicy(sensors.BaseSensorName)
+
+	// BpfProcScan is run once at startup to populate execve_map with the
+	// processes already running, see RunProcScan. It's only loaded when
+	// BPFProcScanEnabled() is true.
+	BpfProcScan = program.Builder(
+		"bpf_proc_scan_v61.o",
+		"syscall",
+		"syscall",
+		"proc_scan",
+		"socket",
+	).SetPolicy(sensors.BaseSensorName)
 
 	ExecveBprmCommit = program.Builder(
-		"bpf_execve_bprm_commit_creds.o",
+		config.ExecveBprmCommitObj(),
 		"security_bprm_committing_creds",
 		"kprobe/security_bprm_committing_creds",
 		"tg_kp_bprm_committing_creds",
 		"kprobe",
-	).SetPolicy(basePolicy)
+	).SetPolicy(sensors.BaseSensorName)
 
 	Exit = program.Builder(
 		config.ExitObj(),
@@ -61,7 +72,7 @@ var (
 		"kprobe/acct_process",
 		"event_exit",
 		"kprobe",
-	).SetPolicy(basePolicy)
+	).SetPolicy(sensors.BaseSensorName)
 
 	Fork = program.Builder(
 		config.ForkObj(),
@@ -69,15 +80,16 @@ var (
 		"kprobe/wake_up_new_task",
 		"kprobe_pid_clear",
 		"kprobe",
-	).SetPolicy(basePolicy)
+	).SetPolicy(sensors.BaseSensorName)
 
 	/* Event Ring map */
 	TCPMonMap     = program.MapBuilder("tcpmon_map", Execve)
 	RingBufEvents = program.MapBuilder(RingBufMapName, Execve, Exit, Fork)
 	/* Networking and Process Monitoring maps */
-	ExecveMap           = program.MapBuilder("execve_map", Execve, Exit, Fork, ExecveBprmCommit, ExecveMapUpdate)
+	ExecveMap           = program.MapBuilder("execve_map", Execve, Exit, Fork, ExecveBprmCommit, ExecveMapUpdate, BpfProcScan)
 	ExecveTailCallsMap  = program.MapBuilderProgram("execve_calls", Execve)
 	ExecveMapUpdateData = program.MapBuilder("execve_map_update_data", ExecveMapUpdate)
+	BpfProcScanMap      = program.MapBuilder("tg_proc_scan_map", BpfProcScan)
 
 	ExecveJoinMap = program.MapBuilder("tg_execve_joined_info_map", ExecveBprmCommit)
 
@@ -131,41 +143,64 @@ func GetExecveEntries(configEntries int, configSize string) int {
 	return entries
 }
 
+func setExitProbe(kallsyms string) error {
+	// Prefer acct_process over disassociate_ctty.
+	hasAcctProcess, err := ksyms.HasSymbol(kallsyms, "acct_process")
+	if err != nil {
+		return err
+	}
+	if hasAcctProcess {
+		Exit.Attach = "acct_process"
+		Exit.Label = "kprobe/acct_process"
+		return nil
+	}
+
+	hasDisassociateCtty, err := ksyms.HasSymbol(kallsyms, "disassociate_ctty")
+	if err != nil {
+		return err
+	}
+	if !hasDisassociateCtty {
+		return errors.New("neither acct_process nor disassociate_ctty found in " + kallsyms)
+	}
+	Exit.Attach = "disassociate_ctty"
+	Exit.Label = "kprobe/disassociate_ctty"
+	return nil
+}
+
 func setupSensor() {
 	// exit program function
-	ks, err := ksyms.KernelSymbols()
-	if err == nil {
-		hasAcctProcess := ks.IsAvailable("acct_process")
-		hasDisassociateCtty := ks.IsAvailable("disassociate_ctty")
-
-		/* Preffer acct_process over disassociate_ctty */
-		if hasAcctProcess {
-			Exit.Attach = "acct_process"
-			Exit.Label = "kprobe/acct_process"
-		} else if hasDisassociateCtty {
-			Exit.Attach = "disassociate_ctty"
-			Exit.Label = "kprobe/disassociate_ctty"
-		} else {
-			log.Fatal("Failed to detect exit probe symbol.")
-		}
-	}
-	logger.GetLogger().Info("Exit probe on " + Exit.Attach)
+	initExitProbe()
 
 	entries := GetExecveEntries(option.Config.ExecveMapEntries, option.Config.ExecveMapSize)
 	ExecveMap.SetMaxEntries(entries)
+	if option.Config.ExecveMapNoPrealloc {
+		ExecveMap.SetFlag(bpf.BPF_F_NO_PREALLOC)
+	}
+
+	// The scan also records the processes that don't fit in execve_map, so
+	// don't go below the default execve_map size. The map is not
+	// preallocated, so it only uses memory for the running processes.
+	BpfProcScanMap.SetMaxEntries(max(entries, execveMapMaxEntries))
 
 	logger.GetLogger().Info(fmt.Sprintf("Set execve_map entries %d", entries),
-		"size", strutils.SizeWithSuffix(entries*int(unsafe.Sizeof(execvemap.ExecveValue{}))))
+		"size", strutils.SizeWithSuffix(entries*int(unsafe.Sizeof(execvemap.ExecveValue{}))),
+		"no-prealloc", option.Config.ExecveMapNoPrealloc)
 
-	if option.Config.EnableProcessEnvironmentVariables {
+	if !config.EnableV511Progs() && option.Config.EnableProcessEnvironmentVariables {
 		Execve.RewriteConstants["ENV_VARS_ENABLED"] = uint8(1)
 	}
 
-	if option.Config.ParentsMapEnabled {
+	if !config.EnableV511Progs() && option.Config.ParentsMapEnabled {
 		Execve.RewriteConstants["PARENTS_MAP_ENABLED"] = uint8(1)
 	}
 
-	if option.Config.ParentsMapEnabled {
+	if !config.EnableV511Progs() && len(option.Config.BPFDebugAreas.Values) > 0 {
+		Execve.RewriteConstants["BPF_DEBUG_ENABLED"] = option.Config.BPFDebugAreas.ToBPFConfig()
+	}
+
+	// v6.1 bpf objects use task storage for the parents map,
+	// which has no max entries.
+	if option.Config.ParentsMapEnabled && !config.EnableV61Progs() {
 		entries = GetExecveEntries(option.Config.ParentsMapEntries, option.Config.ParentsMapSize)
 		ParentBinariesMap.SetMaxEntries(entries)
 		logger.GetLogger().Info(fmt.Sprintf("Set parents_map entries %d", entries),
@@ -187,7 +222,7 @@ func GetTetragonConfMap() *program.Map {
 
 func initBaseSensor() *sensors.Sensor {
 	sensor := sensors.Sensor{
-		Name: basePolicy,
+		Name: sensors.BaseSensorName,
 	}
 	setupSensor()
 	if config.EnableLargeProgs() {

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
+//go:build !nok8s
+
 package crdutils
 
 import (
 	_ "embed"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/testutils/tempfile"
 )
 
 var writev = `
@@ -34,7 +38,7 @@ spec:
         type: "int"
       - index: 1
         type: "char_buf"
-        sizeArgIndex: 3
+        sizeFromArgIndex: 2
       - index: 2
         type: "size_t"
     selectors:
@@ -73,11 +77,6 @@ spec:
           values:
             - "CAP_CHOWN"
             - "CAP_NET_RAW"
-        - type: Inheritable
-          operator: NotIn
-          values:
-            - "CAP_SETPCAP"
-            - "CAP_SYS_ADMIN"
         matchCapabilityChanges:
         - type: Effective
           operator: In
@@ -88,11 +87,9 @@ spec:
 `
 
 var expectedWrite = GenericTracingPolicy{
-	TypeMeta: metav1.TypeMeta{
-		APIVersion: "cilium.io/v1alpha1",
-		Kind:       "TracingPolicy",
-	},
-	Metadata: metav1.ObjectMeta{Name: "sys-write"},
+	APIVersion: "cilium.io/v1alpha1",
+	Kind:       "TracingPolicy",
+	Metadata:   metav1.ObjectMeta{Name: "sys-write"},
 	Spec: v1alpha1.TracingPolicySpec{
 		KProbes: []v1alpha1.KProbeSpec{
 			{
@@ -105,9 +102,9 @@ var expectedWrite = GenericTracingPolicy{
 						Type:  "int",
 					},
 					{
-						Index:        1,
-						Type:         "char_buf",
-						SizeArgIndex: 3,
+						Index:            1,
+						Type:             "char_buf",
+						SizeFromArgIndex: new(uint32(2)),
 					},
 					{
 						Index: 2,
@@ -156,12 +153,6 @@ var expectedWrite = GenericTracingPolicy{
 								IsNamespaceCapability: true,
 								Values:                []string{"CAP_CHOWN", "CAP_NET_RAW"},
 							},
-							{
-								Type:                  "Inheritable",
-								Operator:              "NotIn",
-								IsNamespaceCapability: false,
-								Values:                []string{"CAP_SETPCAP", "CAP_SYS_ADMIN"},
-							},
 						},
 						MatchCapabilityChanges: []v1alpha1.CapabilitiesSelector{
 							{
@@ -199,6 +190,9 @@ spec:
       type: "string"
     - index: 4
       type: "skb"
+    returnArg:
+      index: 0
+      type: "int"
   - call: "another_func"
     return: false
     syscall: false
@@ -254,11 +248,9 @@ spec:
 `
 
 var expectedData = GenericTracingPolicy{
-	TypeMeta: metav1.TypeMeta{
-		APIVersion: "cilium.io/v1alpha1",
-		Kind:       "TracingPolicy",
-	},
-	Metadata: metav1.ObjectMeta{Name: "sys-write"},
+	APIVersion: "cilium.io/v1alpha1",
+	Kind:       "TracingPolicy",
+	Metadata:   metav1.ObjectMeta{Name: "sys-write"},
 	Spec: v1alpha1.TracingPolicySpec{
 		KProbes: []v1alpha1.KProbeSpec{
 			{
@@ -286,6 +278,10 @@ var expectedData = GenericTracingPolicy{
 						Index: 4,
 						Type:  "skb",
 					},
+				},
+				ReturnArg: &v1alpha1.KProbeArg{
+					Index: 0,
+					Type:  "int",
 				},
 			},
 			{
@@ -411,17 +407,19 @@ func TestReadConfigYamlInvalidName(t *testing.T) {
 }
 
 func TestEmptyTracingPolicy(t *testing.T) {
-	path := CreateTempFile(t, "")
+	path := tempfile.CreateTempFile(t, "")
 	_, err := TPContext.FromFile(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "validation failed: metadata.name: Required value: name or generateName is required")
 }
 
 func TestInvalidYAMLInTracingPolicy(t *testing.T) {
-	path := CreateTempFile(t, "<not-quite-yaml>")
+	path := tempfile.CreateTempFile(t, "<not-quite-yaml>")
 	_, err := TPContext.FromFile(path)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to unmarshal YAML: error unmarshaling JSON: while decoding JSON: json: cannot unmarshal string into Go value of type map[string]interface {}")
+	assert.Contains(t, err.Error(), "failed to unmarshal YAML")
+	var typeErr *json.UnmarshalTypeError
+	require.ErrorAs(t, err, &typeErr)
 }
 
 const tpWithoutMetadata = `
@@ -431,7 +429,7 @@ metadata: {}
 `
 
 func TestTracingPolicyWithoutMetadata(t *testing.T) {
-	path := CreateTempFile(t, tpWithoutMetadata)
+	path := tempfile.CreateTempFile(t, tpWithoutMetadata)
 	_, err := TPContext.FromFile(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "metadata.name: Required value: name or generateName is required")
@@ -447,8 +445,41 @@ spec:
 `
 
 func TestTracingPolicyNotCoveredBySpec(t *testing.T) {
-	path := CreateTempFile(t, tpNotCoveredBySpec)
+	path := tempfile.CreateTempFile(t, tpNotCoveredBySpec)
 	_, err := TPContext.FromFile(path)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to unmarshal into typed object: error unmarshaling JSON: while decoding JSON: json: unknown field \"some_field\"")
+	assert.Contains(t, err.Error(), "unknown object member name \"some_field\" within \"/spec\"")
+}
+
+// TestXValidationHostSelector tests that XValidation rules work using the
+// hostSelector field
+func TestXValidationHostSelector(t *testing.T) {
+	tpWithHostSelectorMatchLabels := `apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "test-policy"
+spec:
+  hostSelector:
+    matchLabels:
+      foo: bar
+  kprobes:
+  - call: "security_file_permission"
+    syscall: false
+`
+	_, err := TPContext.FromYAML(tpWithHostSelectorMatchLabels)
+	require.Error(t, err, "TracingPolicy with hostSelector.matchLabels should fail XValidation")
+	assert.Contains(t, err.Error(), "hostSelector should be either null or {}")
+
+	tpWithEmptyHostSelector := `apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "test-policy"
+spec:
+  hostSelector: {}
+  kprobes:
+  - call: "security_file_permission"
+    syscall: false
+`
+	_, err = TPContext.FromYAML(tpWithEmptyHostSelector)
+	assert.NoError(t, err, "TracingPolicy with empty hostSelector should pass")
 }

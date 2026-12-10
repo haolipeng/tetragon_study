@@ -6,37 +6,52 @@
 package selectors
 
 import (
+	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/logger"
 
 	"github.com/cilium/tetragon/pkg/api/processapi"
+	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/config"
+	telf "github.com/cilium/tetragon/pkg/elf"
 	gt "github.com/cilium/tetragon/pkg/generictypes"
 	"github.com/cilium/tetragon/pkg/idtable"
+	slimv1 "github.com/cilium/tetragon/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/tetragon/pkg/kernels"
 	"github.com/cilium/tetragon/pkg/mbset"
 	"github.com/cilium/tetragon/pkg/option"
+	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/reader/namespace"
 	"github.com/cilium/tetragon/pkg/reader/network"
 )
 
 const (
-	ActionTypeInvalid                     = -1
-	ActionTypePost                        = 0
-	ActionTypeFollowFd                    = 1
-	ActionTypeSigKill                     = 2
-	ActionTypeUnfollowFd                  = 3
-	ActionTypeOverride                    = 4
-	ActionTypeCopyFd                      = 5
+	StateValueSize = 8
+
+	// Mirrored by STATE_OP_* in bpf/process/types/basic.h
+	StateOpSet    = 0
+	StateOpDelete = 1
+
+	ActionTypeInvalid = -1
+	ActionTypePost    = 0
+	// ActionTypeFollowFd                    = 1 deprecated
+	ActionTypeSigKill = 2
+	// ActionTypeUnfollowFd                  = 3 deprecated
+	ActionTypeOverride = 4
+	// ActionTypeCopyFd                      = 5 deprecated
 	ActionTypeGetUrl                      = 6
 	ActionTypeDnsLookup                   = 7
 	ActionTypeNoPost                      = 8
@@ -46,15 +61,13 @@ const (
 	ActionTypeNotifyEnforcer              = 12
 	ActionTypeCleanupEnforcerNotification = 13
 	ActionTypeSet                         = 14
+	ActionTypeUpdateState                 = 15
 )
 
 var actionTypeTable = map[string]uint32{
 	"post":                        ActionTypePost,
-	"followfd":                    ActionTypeFollowFd,
-	"unfollowfd":                  ActionTypeUnfollowFd,
 	"sigkill":                     ActionTypeSigKill,
 	"override":                    ActionTypeOverride,
-	"copyfd":                      ActionTypeCopyFd,
 	"geturl":                      ActionTypeGetUrl,
 	"dnslookup":                   ActionTypeDnsLookup,
 	"nopost":                      ActionTypeNoPost,
@@ -64,15 +77,13 @@ var actionTypeTable = map[string]uint32{
 	"notifyenforcer":              ActionTypeNotifyEnforcer,
 	"cleanupenforcernotification": ActionTypeCleanupEnforcerNotification,
 	"set":                         ActionTypeSet,
+	"updatestate":                 ActionTypeUpdateState,
 }
 
 var actionTypeStringTable = map[uint32]string{
 	ActionTypePost:                        "post",
-	ActionTypeFollowFd:                    "followfd",
-	ActionTypeUnfollowFd:                  "unfollowfd",
 	ActionTypeSigKill:                     "sigkill",
 	ActionTypeOverride:                    "override",
-	ActionTypeCopyFd:                      "copyfd",
 	ActionTypeGetUrl:                      "geturl",
 	ActionTypeDnsLookup:                   "dnslookup",
 	ActionTypeNoPost:                      "nopost",
@@ -81,6 +92,7 @@ var actionTypeStringTable = map[uint32]string{
 	ActionTypeUntrackSock:                 "untracksock",
 	ActionTypeCleanupEnforcerNotification: "cleanupenforcernotification",
 	ActionTypeSet:                         "set",
+	ActionTypeUpdateState:                 "updatestate",
 }
 
 const (
@@ -210,6 +222,14 @@ const (
 	// range
 	SelectorOpInRange    = 31
 	SelectorOpNotInRange = 32
+	// match string
+	SelectorOpSubString        = 33
+	SelectorOpSubStringIgnCase = 34
+	// CEL expressions translated to BPF
+	SelectorOpCelExpr = 35
+	// file type
+	SelectorOpFileType    = 36
+	SelectorOpNotFileType = 37
 )
 
 var selectorOpStringTable = map[uint32]string{
@@ -244,6 +264,11 @@ var selectorOpStringTable = map[uint32]string{
 	SelectorOpCapabilitiesGained: "CapabilitiesGained",
 	SelectorOpInRange:            "InRange",
 	SelectorOpNotInRange:         "NotInRange",
+	SelectorOpSubString:          "SubString",
+	SelectorOpSubStringIgnCase:   "SubStringIgnCase",
+	SelectorOpCelExpr:            "CelExpr",
+	SelectorOpFileType:           "FileType",
+	SelectorOpNotFileType:        "NotFileType",
 }
 
 func SelectorOp(op string) (uint32, error) {
@@ -310,6 +335,16 @@ func SelectorOp(op string) (uint32, error) {
 		return SelectorOpInRange, nil
 	case "NotInRange":
 		return SelectorOpNotInRange, nil
+	case "SubString":
+		return SelectorOpSubString, nil
+	case "SubStringIgnCase":
+		return SelectorOpSubStringIgnCase, nil
+	case "CelExpr":
+		return SelectorOpCelExpr, nil
+	case "FileType":
+		return SelectorOpFileType, nil
+	case "NotFileType":
+		return SelectorOpNotFileType, nil
 	}
 
 	return 0, fmt.Errorf("unknown op '%s'", op)
@@ -332,14 +367,18 @@ func pidSelectorFlags(pid *v1alpha1.PIDSelector) uint32 {
 	return flags
 }
 
-func pidSelectorValue(pid *v1alpha1.PIDSelector) ([]byte, uint32) {
+func pidSelectorValue(pid *v1alpha1.PIDSelector) ([]byte, uint32, error) {
+	if len(pid.Values) > 4 {
+		return nil, 0, fmt.Errorf("matchPIDs supports up to 4 values per filter (current number of values is %d)", len(pid.Values))
+	}
+
 	b := make([]byte, len(pid.Values)*4)
 
 	for i, v := range pid.Values {
 		off := i * 4
 		binary.LittleEndian.PutUint32(b[off:], v)
 	}
-	return b, uint32(len(b))
+	return b, uint32(len(b)), nil
 }
 
 func ParseMatchPid(k *KernelSelectorState, pid *v1alpha1.PIDSelector) error {
@@ -352,7 +391,10 @@ func ParseMatchPid(k *KernelSelectorState, pid *v1alpha1.PIDSelector) error {
 	flags := pidSelectorFlags(pid)
 	WriteSelectorUint32(&k.data, flags)
 
-	value, size := pidSelectorValue(pid)
+	value, size, err := pidSelectorValue(pid)
+	if err != nil {
+		return fmt.Errorf("matchpid error: %w", err)
+	}
 	WriteSelectorUint32(&k.data, size/4)
 	WriteSelectorByteArray(&k.data, value, size)
 	return nil
@@ -366,6 +408,186 @@ func ParseMatchPids(k *KernelSelectorState, matchPids []v1alpha1.PIDSelector) er
 		}
 	}
 	WriteSelectorLength(&k.data, loff)
+	return nil
+}
+
+func ParseMatchCaller(k *KernelSelectorState, caller *v1alpha1.UserCallerSelector,
+	buildIDRef uint32, elfFile *telf.SafeELFFile, path string) error {
+	if !config.EnableLargeProgs() {
+		return errors.New("caller selector requires kernel version >= 5.3")
+	}
+
+	if !kernels.MinKernelVersion("5.9.0") {
+		notes := elfFile.SectionsByType(elf.SHT_NOTE)
+		if len(notes) > 1 && notes[0].Name != ".note.gnu.build-id" {
+			return fmt.Errorf("kernel versions <5.9 require the caller binary to have its .note.gnu.build-id section as the first notes section, but %q does not. The order of the notes sections can be influenced by linker scripts", path)
+		}
+	}
+
+	// This constant is mirrored in the BPF code in `bpf/lib/generic.h`.
+	// If you adjust this constant, you must also adjust the BPF code.
+	const maxStackDepth = 16
+
+	missingImmediateCaller := missingUprobeCaller()
+
+	var depth uint32
+	if caller.Depth == "any" {
+		if missingImmediateCaller {
+			logger.GetLogger().Warn("the immediate caller is missing from the uprobe callchain", "architecture", runtime.GOARCH)
+		}
+		depth = 0x0
+	} else {
+		d, err := strconv.ParseUint(caller.Depth, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid depth value: %w", err)
+		}
+
+		if d >= maxStackDepth || d == 0 {
+			return fmt.Errorf("caller selector depth %d must be between 1 and %d, or 'any'", d, maxStackDepth-1)
+		}
+
+		depth = uint32(d)
+		// Kernels on amd64 after 6.12 include https://github.com/torvalds/linux/commit/cfa7f3d2c526c224a6271cc78a4a27a0de06f4f0
+		// This adds the immediate caller to the callstack.
+		// amd64 kernels not containing the fix and all arm64 kernels omit the
+		// immediate caller from uprobe callchains so we have to adjust the depth
+		// accordingly.
+		if missingImmediateCaller {
+			if depth == 1 {
+				return fmt.Errorf("matching the immediate caller is not supported on %s without complete uprobe perf callchains", runtime.GOARCH)
+			}
+			depth--
+		}
+	}
+
+	WriteSelectorUint32(&k.data, depth)
+	WriteSelectorUint32(&k.data, buildIDRef)
+
+	start, end, err := findCallerRange(caller, elfFile)
+	if err != nil {
+		return err
+	}
+
+	WriteSelectorUint64(&k.data, start)
+	WriteSelectorUint64(&k.data, end)
+
+	return nil
+}
+
+func missingUprobeCaller() bool {
+	return runtime.GOARCH == "arm64" ||
+		(runtime.GOARCH == "amd64" && !bpf.HasUprobeImmediateCallerAddressAMD64())
+}
+
+func findCallerRange(caller *v1alpha1.UserCallerSelector, elfFile *telf.SafeELFFile) (uint64, uint64, error) {
+	if caller.Symbol != "" && (caller.StartRange == 0 && caller.EndRange == 0) {
+		offset, err := elfFile.Offset(caller.Symbol)
+		if err != nil {
+			return 0, 0, fmt.Errorf("failed to get offset for symbol %s: %w", caller.Symbol, err)
+		}
+
+		size, err := elfFile.SymbolSize(caller.Symbol)
+		if err != nil {
+			return 0, 0, fmt.Errorf("failed to get size for symbol %s: %w", caller.Symbol, err)
+		}
+		// Size 0 is valid according to the ELF spec, reject it here.
+		if size == 0 {
+			return 0, 0, fmt.Errorf("caller selector symbol %s has size 0", caller.Symbol)
+		}
+
+		return offset, offset + size - 1, nil // The eBPF range check will include both bounds
+	} else if caller.StartRange != 0 && caller.EndRange != 0 && (caller.Symbol == "") {
+		if caller.StartRange >= caller.EndRange {
+			return 0, 0, fmt.Errorf("caller selector range start %d must be less than range end %d", caller.StartRange, caller.EndRange)
+		}
+		return caller.StartRange, caller.EndRange, nil
+	}
+	return 0, 0, errors.New("caller selector must have either symbol or range specified")
+}
+
+func ParseMatchCallers(k *KernelSelectorState, matchUserCallers []v1alpha1.UserCallerSelector, binaryPath string) error {
+	if len(matchUserCallers) > 0 && !k.isUprobe {
+		return errors.New("matchUserCallers is only supported for uprobes")
+	}
+
+	// should match the value of MAX_MATCH_CALLERS in caller_filter.h
+	const maxMatchCallers = 5
+	if len(matchUserCallers) > maxMatchCallers {
+		return fmt.Errorf("caller selector does not support more than %d matchCallers", maxMatchCallers)
+	}
+
+	matchCallerLenOff := AdvanceSelectorLength(&k.data)
+
+	// At buildIDsLenOff we will write the total length of the buildID array, which holds up to 5 buildIDs.
+	// Each buildID has size `KernelBuildIDSize`.
+	buildIDsLenOff := AdvanceSelectorLength(&k.data)
+
+	if len(matchUserCallers) == 0 {
+		WriteSelectorLength(&k.data, buildIDsLenOff)
+		WriteSelectorLength(&k.data, matchCallerLenOff)
+		return nil
+	}
+
+	paths := map[string]struct{}{}
+	if binaryPath != "" {
+		paths[binaryPath] = struct{}{}
+	}
+	for _, p := range matchUserCallers {
+		if p.Path != "" {
+			paths[p.Path] = struct{}{}
+		}
+	}
+
+	// Make paths and buildIDs order deterministic
+	pathsSlice := make([]string, 0, len(paths))
+	for p := range paths {
+		pathsSlice = append(pathsSlice, p)
+	}
+	slices.Sort(pathsSlice)
+
+	// build map from path to pathToBuildIDRef
+	pathToBuildIDRef := map[string]uint32{}
+	pathToELFFile := map[string]*telf.SafeELFFile{}
+	for _, binPath := range pathsSlice {
+		callerELFFile, err := telf.OpenSafeELFFile(binPath)
+		if err != nil {
+			return fmt.Errorf("failed to open ELF file for caller selector %q: %w", binPath, err)
+		}
+		defer callerELFFile.Close()
+		pathToELFFile[binPath] = callerELFFile
+
+		normalizedBuildID, err := pathToELFFile[binPath].NormalizedBuildID()
+		if err != nil {
+			return fmt.Errorf("failed to get build ID for caller selector %q: %w", binPath, err)
+		}
+
+		WriteSelectorByteArray(&k.data, normalizedBuildID[:], telf.KernelBuildIDSize)
+		pathToBuildIDRef[binPath] = uint32(len(pathToBuildIDRef))
+	}
+
+	WriteSelectorLength(&k.data, buildIDsLenOff)
+
+	for _, p := range matchUserCallers {
+		binPath := binaryPath
+		if p.Path != "" {
+			binPath = p.Path
+		}
+
+		buildIDRef, ok := pathToBuildIDRef[binPath]
+		if !ok {
+			return fmt.Errorf("failed to find build ID for caller selector %q for symbol %q", binPath, p.Symbol)
+		}
+		elfFile, ok := pathToELFFile[binPath]
+		if !ok {
+			return fmt.Errorf("failed to find ELF file for caller selector %q for symbol %q", binPath, p.Symbol)
+		}
+
+		if err := ParseMatchCaller(k, &p, buildIDRef, elfFile, binPath); err != nil {
+			return err
+		}
+	}
+	WriteSelectorLength(&k.data, matchCallerLenOff)
+
 	return nil
 }
 
@@ -441,20 +663,26 @@ func writeRangeInMap(v string, ty uint32, op uint32, m *ValueMap) error {
 		if sRangeVal[0] > sRangeVal[1] {
 			sRangeVal[0], sRangeVal[1] = sRangeVal[1], sRangeVal[0]
 		}
-		for val := sRangeVal[0]; val <= sRangeVal[1]; val++ {
+		for val := sRangeVal[0]; ; val++ {
 			var valByte [8]byte
 			binary.LittleEndian.PutUint64(valByte[:], uint64(val))
 			m.Data[valByte] = struct{}{}
+			if val >= sRangeVal[1] {
+				break
+			}
 		}
 
 	case gt.GenericU64Type, gt.GenericU32Type, gt.GenericU16Type, gt.GenericU8Type:
 		if uRangeVal[0] > uRangeVal[1] {
 			uRangeVal[0], uRangeVal[1] = uRangeVal[1], uRangeVal[0]
 		}
-		for val := uRangeVal[0]; val <= uRangeVal[1]; val++ {
+		for val := uRangeVal[0]; ; val++ {
 			var valByte [8]byte
 			binary.LittleEndian.PutUint64(valByte[:], val)
 			m.Data[valByte] = struct{}{}
+			if val >= uRangeVal[1] {
+				break
+			}
 		}
 	}
 	return nil
@@ -658,7 +886,6 @@ func writeMatchValues(k *KernelSelectorState, values []string, ty, op uint32) er
 
 	for _, v := range values {
 		switch ty {
-
 		case gt.GenericIntType, gt.GenericS32Type, gt.GenericSizeType, gt.GenericS16Type, gt.GenericS8Type:
 			if (ty == gt.GenericS16Type || ty == gt.GenericS8Type) && !config.EnableLargeProgs() {
 				return fmt.Errorf("MatchArgs type %s is only supported in kernels supporting large programs (normally versions >= 5.3)", gt.GenericTypeString(int(ty)))
@@ -770,6 +997,9 @@ func writePrefixStrings(k *KernelSelectorState, values []string) error {
 func writePostfix(k *KernelSelectorState, values []string, ty uint32, selector string) (uint32, error) {
 	mid, m := k.newStringPostfixMap()
 	for _, v := range values {
+		if len(v) == 0 {
+			return 0, fmt.Errorf("%s value invalid: empty value not allowed", selector)
+		}
 		var value []byte
 		var size uint32
 		if ty == gt.GenericCharBuffer {
@@ -778,9 +1008,19 @@ func writePostfix(k *KernelSelectorState, values []string, ty uint32, selector s
 			value, size = ArgPostfixSelectorValue(v, true)
 		}
 		// Due to the constraints of the reverse copy in BPF, we will not be able to match a postfix
-		// longer than 127 characters, so throw an error if the user specified one.
-		if size >= StringPostfixMaxLength {
-			return 0, fmt.Errorf("%s value %s invalid: string is longer than %d characters", selector, v, StringPostfixMaxLength-1)
+		// longer than STRING_POSTFIX_MAX_MATCH_LENGTH-1 characters (127 with large programs, 87
+		// without), so throw an error if the user specified one.
+		maxLength := uint32(StringPostfixMaxLength)
+		if !config.EnableLargeProgs() {
+			maxLength = StringPostfixMaxMatchLengthSmall
+		}
+		if size >= maxLength {
+			return 0, fmt.Errorf("%s value %s invalid: string is longer than %d characters", selector, v, maxLength-1)
+		}
+		// An empty value (or one stripped down to nothing) would widen
+		// to a match-all entry; reject it instead.
+		if size == 0 {
+			return 0, fmt.Errorf("%s value invalid: empty value not allowed", selector)
 		}
 		val := KernelLPMTrieStringPostfix{prefixLen: size * 8} // postfix is in bits, but size is in bytes
 		// Copy postfix in reverse order, so that it can be used in LPM map
@@ -803,6 +1043,34 @@ func writePostfixStrings(k *KernelSelectorState, values []string, ty uint32) err
 	}
 	WriteSelectorUint32(&k.data, mid)
 	return nil
+}
+
+var fileTypeTable = map[string]uint32{
+	"sock":    syscall.S_IFSOCK,
+	"socket":  syscall.S_IFSOCK,
+	"lnk":     syscall.S_IFLNK,
+	"link":    syscall.S_IFLNK,
+	"reg":     syscall.S_IFREG,
+	"regular": syscall.S_IFREG,
+	"blk":     syscall.S_IFBLK,
+	"block":   syscall.S_IFBLK,
+	"dir":     syscall.S_IFDIR,
+	"chr":     syscall.S_IFCHR,
+	"char":    syscall.S_IFCHR,
+	"fifo":    syscall.S_IFIFO,
+	"pipe":    syscall.S_IFIFO,
+}
+
+func writeMatchFileType(k *KernelSelectorState, values []string, op uint32) error {
+	sValues := make([]string, 0, len(values))
+	for _, v := range values {
+		val, ok := fileTypeTable[v]
+		if !ok {
+			return fmt.Errorf("unknown file type: %s", v)
+		}
+		sValues = append(sValues, strconv.FormatUint(uint64(val), 10))
+	}
+	return writeMatchValues(k, sValues, gt.GenericU32Type, op)
 }
 
 func checkOp(op uint32) error {
@@ -866,12 +1134,22 @@ func dataIndexType(arg *v1alpha1.ArgSelector, data []v1alpha1.KProbeArg) (uint32
 }
 
 func ParseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1alpha1.KProbeArg) error {
+	if op, err := SelectorOp(arg.Operator); err != nil {
+		return fmt.Errorf("ParseMatchArg: %w", err)
+	} else if op == SelectorOpCelExpr {
+		return parseMatchCelExpr(k, arg, sig, nil)
+	}
+
 	index, ty, err := argIndexType(arg, sig)
 	if err != nil {
 		return err
 	}
 	WriteSelectorUint32(&k.data, index)
-	return parseMatchArg(k, arg, sig, ty)
+	if err := parseMatchArg(k, arg, sig, ty); err != nil {
+		return err
+	}
+	k.usage.MatchArgFilters = true
+	return nil
 }
 
 func ParseMatchData(k *KernelSelectorState, arg *v1alpha1.ArgSelector, data []v1alpha1.KProbeArg, base uint32) error {
@@ -880,7 +1158,99 @@ func ParseMatchData(k *KernelSelectorState, arg *v1alpha1.ArgSelector, data []v1
 		return err
 	}
 	WriteSelectorUint32(&k.data, index+base)
-	return parseMatchArg(k, arg, data, ty)
+	if err := parseMatchArg(k, arg, data, ty); err != nil {
+		return err
+	}
+	k.usage.MatchArgFilters = true
+	return nil
+}
+
+// Keep in sync with CMD_ARGS_MAX - 1 in bpf/process/pfilter.h.
+const maxMatchCmdArgIndex = 31
+
+func ParseMatchCmdArg(k *KernelSelectorState, cmdArg *v1alpha1.CmdArgSelector) error {
+	if cmdArg.Index > maxMatchCmdArgIndex {
+		return fmt.Errorf("matchCmdArgs index %d exceeds maximum %d",
+			cmdArg.Index, maxMatchCmdArgIndex)
+	}
+
+	op, err := SelectorOp(cmdArg.Operator)
+	if err != nil {
+		return fmt.Errorf("matchCmdArgs: %w", err)
+	}
+
+	switch op {
+	case SelectorOpEQ, SelectorOpNEQ,
+		SelectorOpPrefix, SelectorOpNotPrefix,
+		SelectorOpPostfix, SelectorOpNotPostfix:
+	default:
+		return fmt.Errorf("matchCmdArgs operator %q is not supported", cmdArg.Operator)
+	}
+
+	WriteSelectorUint32(&k.data, cmdArg.Index)
+	arg := v1alpha1.ArgSelector{
+		Operator: cmdArg.Operator,
+		Values:   cmdArg.Values,
+	}
+	return parseMatchArg(k, &arg, nil, gt.GenericStringType)
+}
+
+func matchCmdArgsEnabled() bool {
+	return config.EnableLargeProgs()
+}
+
+func ParseMatchCmdArgs(k *KernelSelectorState, matchCmdArgs []v1alpha1.CmdArgSelector) error {
+	if !matchCmdArgsEnabled() {
+		if len(matchCmdArgs) > 0 {
+			return errors.New("matchCmdArgs requires kernels supporting large BPF programs (normally versions >= 5.3)")
+		}
+		return nil
+	}
+
+	const maxCmdArgs = 5
+	if len(matchCmdArgs) > maxCmdArgs {
+		return fmt.Errorf("matchCmdArgs supports up to %d filters (%d provided)", maxCmdArgs, len(matchCmdArgs))
+	}
+
+	sectionOffset := GetCurrentOffset(&k.data)
+	lengthOffset := AdvanceSelectorLength(&k.data)
+	argOffsets := make([]uint32, maxCmdArgs)
+	for i := range maxCmdArgs {
+		argOffsets[i] = AdvanceSelectorLength(&k.data)
+		WriteSelectorOffsetUint32(&k.data, argOffsets[i], 0)
+	}
+
+	for i := range matchCmdArgs {
+		WriteSelectorOffsetUint32(&k.data, argOffsets[i], GetCurrentOffset(&k.data)-sectionOffset)
+		if err := ParseMatchCmdArg(k, &matchCmdArgs[i]); err != nil {
+			return err
+		}
+	}
+
+	WriteSelectorLength(&k.data, lengthOffset)
+	return nil
+}
+
+const (
+	substringMaxLen = 100
+)
+
+func writeMatchSubString(k *KernelSelectorState, values []string) error {
+	for _, v := range values {
+		if len(v) >= substringMaxLen {
+			return fmt.Errorf("substring error: Substring is bigger than 100 chars (%d) %s", len(v), v)
+		}
+		id := slices.Index(k.maps.subStrs, v)
+		if id < 0 {
+			id = len(k.maps.subStrs)
+			if id >= SubstringMapEntries {
+				return fmt.Errorf("substring error: Only %d substrings allowed", SubstringMapEntries)
+			}
+			k.maps.subStrs = append(k.maps.subStrs, v)
+		}
+		WriteSelectorUint32(&k.data, uint32(id))
+	}
+	return nil
 }
 
 func parseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1alpha1.KProbeArg, ty uint32) error {
@@ -895,6 +1265,7 @@ func parseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1al
 	WriteSelectorUint32(&k.data, op)
 	moff := AdvanceSelectorLength(&k.data)
 	WriteSelectorUint32(&k.data, ty)
+
 	switch op {
 	case SelectorOpInRange, SelectorOpNotInRange:
 		err := writeMatchValuesRange(k, arg.Values, ty)
@@ -906,9 +1277,16 @@ func parseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1al
 		if err != nil {
 			return fmt.Errorf("writeMatchRangesInMap error: %w", err)
 		}
+	case SelectorOpSubStringIgnCase, SelectorOpSubString:
+		switch ty {
+		case gt.GenericFdType, gt.GenericFileType, gt.GenericPathType, gt.GenericDentryType, gt.GenericStringType, gt.GenericCharBuffer, gt.GenericLinuxBinprmType, gt.GenericDataLoc, gt.GenericNetDev, gt.GenericSockaddrUnType:
+			if err := writeMatchSubString(k, arg.Values); err != nil {
+				return fmt.Errorf("writeMatchSubString error: %w", err)
+			}
+		}
 	case SelectorOpEQ, SelectorOpNEQ:
 		switch ty {
-		case gt.GenericFdType, gt.GenericFileType, gt.GenericPathType, gt.GenericStringType, gt.GenericCharBuffer, gt.GenericLinuxBinprmType, gt.GenericDataLoc, gt.GenericNetDev:
+		case gt.GenericFdType, gt.GenericFileType, gt.GenericPathType, gt.GenericDentryType, gt.GenericStringType, gt.GenericCharBuffer, gt.GenericLinuxBinprmType, gt.GenericDataLoc, gt.GenericNetDev, gt.GenericSockaddrUnType:
 			err := writeMatchStrings(k, arg.Values, ty)
 			if err != nil {
 				return fmt.Errorf("writeMatchStrings error: %w", err)
@@ -930,8 +1308,11 @@ func parseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1al
 			return fmt.Errorf("writePostfixStrings error: %w", err)
 		}
 	case SelectorOpSport, SelectorOpDport, SelectorOpNotSport, SelectorOpNotDport, SelectorOpProtocol, SelectorOpFamily, SelectorOpState:
-		if ty != gt.GenericSockType && ty != gt.GenericSkbType && ty != gt.GenericSockaddrType && ty != gt.GenericSocketType {
-			return errors.New("sock/socket/skb/sockaddr operators specified for non-sock/socket/skb/sockaddr type")
+		if ty != gt.GenericSockType && ty != gt.GenericSkbType && ty != gt.GenericSockaddrType && ty != gt.GenericSocketType && ty != gt.GenericSockaddrUnType {
+			return errors.New("sock/socket/skb/sockaddr/sockaddr_un operators specified for non-sock/socket/skb/sockaddr/sockaddr_un type")
+		}
+		if ty == gt.GenericSockaddrUnType && op != SelectorOpFamily {
+			return errors.New("sockaddr_un only supports Family and string operators (Equal, NotEqual, Prefix, NotPrefix)")
 		}
 		if ty == gt.GenericSockaddrType && (op == SelectorOpDport || op == SelectorOpNotDport || op == SelectorOpProtocol || op == SelectorOpState) {
 			return errors.New("sockaddr only supports [not]saddr, [not]sport[priv], and family")
@@ -959,6 +1340,14 @@ func parseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1al
 		if ty == gt.GenericSockaddrType && (op == SelectorOpDportPriv || op == SelectorOpNotDportPriv) {
 			return errors.New("sockaddr only supports [not]saddr, [not]sport[priv], and family")
 		}
+	case SelectorOpFileType, SelectorOpNotFileType:
+		if ty != gt.GenericFileType && ty != gt.GenericPathType {
+			return errors.New("FileType operators specified for non-file/path type")
+		}
+		err := writeMatchFileType(k, arg.Values, op)
+		if err != nil {
+			return fmt.Errorf("writeMatchFileType error: %w", err)
+		}
 	case SelectorOpCapabilitiesGained:
 		if len(arg.Args) != 2 {
 			return errors.New("CapabilitiesGained operator requires two args: the new and the old capability")
@@ -984,14 +1373,22 @@ func parseMatchArg(k *KernelSelectorState, arg *v1alpha1.ArgSelector, sig []v1al
 	return nil
 }
 
-func ParseMatchArgs(k *KernelSelectorState, matchArgs []v1alpha1.ArgSelector, matchData []v1alpha1.ArgSelector,
-	args []v1alpha1.KProbeArg, data []v1alpha1.KProbeArg) error {
+func ParseMatchArgs(
+	k *KernelSelectorState,
+	matchArgs []v1alpha1.ArgSelector, matchData []v1alpha1.ArgSelector,
+	matchCEL *v1alpha1.CELExprSelector,
+	args []v1alpha1.KProbeArg, data []v1alpha1.KProbeArg,
+) error {
 	maxArgs := 1
 	if config.EnableLargeProgs() {
 		maxArgs = 5 // we support up 5 argument filters under matchArgs with kernels >= 5.3, otherwise 1 argument
 	}
-	if len(matchArgs)+len(matchData) > maxArgs {
-		return fmt.Errorf("parseMatchArgs: supports up to %d filters (%d provided)", maxArgs, len(matchArgs)+len(matchData))
+	nArgs := len(matchArgs) + len(matchData)
+	if matchCEL != nil {
+		nArgs++
+	}
+	if nArgs > maxArgs {
+		return fmt.Errorf("parseMatchArgs: supports up to %d filters (%d provided)", maxArgs, nArgs)
 	}
 	actionOffset := GetCurrentOffset(&k.data)
 	loff := AdvanceSelectorLength(&k.data)
@@ -1023,6 +1420,21 @@ func ParseMatchArgs(k *KernelSelectorState, matchArgs []v1alpha1.ArgSelector, ma
 		}
 		i = i + 1
 	}
+
+	// NB: for now we need to support both the MatchCEL selector and the CelExprs matchArgs
+	// operator, so we use the CelExpr imlementation for both. Once CelExpr is removed
+	// (planned for v1.9.0) we can adjust.
+	if matchCEL != nil {
+		WriteSelectorOffsetUint32(&k.data, argOff[i], GetCurrentOffset(&k.data)-actionOffset)
+		arg := &v1alpha1.ArgSelector{
+			Operator: selectorOpStringTable[SelectorOpCelExpr],
+			Values:   []string{matchCEL.Expr},
+		}
+		if err := parseMatchCelExpr(k, arg, args, data); err != nil {
+			return err
+		}
+	}
+
 	WriteSelectorLength(&k.data, loff)
 	return nil
 }
@@ -1065,7 +1477,7 @@ func parseRateLimit(str string, scopeStr string) (uint32, uint32, error) {
 	return uint32(rateLimit), scope, nil
 }
 
-func ParseMatchAction(k *KernelSelectorState, action *v1alpha1.ActionSelector, actionArgTable *idtable.Table) error {
+func ParseMatchAction(k *KernelSelectorState, action *v1alpha1.ActionSelector, actionArgTable *idtable.Table, selIdx int, args []v1alpha1.KProbeArg, data []v1alpha1.KProbeArg, stateIDs map[string]uint32) error {
 	act, ok := actionTypeTable[strings.ToLower(action.Action)]
 	if !ok {
 		return fmt.Errorf("parseMatchAction: ActionType %s unknown", action.Action)
@@ -1086,19 +1498,13 @@ func ParseMatchAction(k *KernelSelectorState, action *v1alpha1.ActionSelector, a
 	}
 
 	switch act {
-	case ActionTypeFollowFd, ActionTypeCopyFd:
-		WriteSelectorUint32(&k.data, action.ArgFd)
-		WriteSelectorUint32(&k.data, action.ArgName)
-	case ActionTypeUnfollowFd:
-		WriteSelectorUint32(&k.data, action.ArgFd)
-		WriteSelectorUint32(&k.data, action.ArgName)
 	case ActionTypeOverride:
 		if k.isUprobe {
-			id, err := parseOverrideRegs(k, action.ArgRegs, uint64(action.ArgError))
+			err := parseOverrideRegs(k, selIdx, action.ArgRegs, uint64(action.ArgError), k.overrideActionIPDeltas[selIdx], args, data)
 			if err != nil {
 				return err
 			}
-			WriteSelectorUint32(&k.data, id)
+			WriteSelectorUint32(&k.data, k.UprobeRegsMapID(selIdx))
 		} else {
 			WriteSelectorInt32(&k.data, action.ArgError)
 		}
@@ -1152,21 +1558,168 @@ func ParseMatchAction(k *KernelSelectorState, action *v1alpha1.ActionSelector, a
 	case ActionTypeCleanupEnforcerNotification:
 		// no arguments
 	case ActionTypeSet:
-		WriteSelectorUint32(&k.data, action.ArgIndex)
-		WriteSelectorUint32(&k.data, action.ArgValue)
+		if k.isUprobe {
+			err := parseSetRegs(k, selIdx, action.ArgIndex, action.ArgValue)
+			if err != nil {
+				return err
+			}
+			WriteSelectorUint32(&k.data, k.UprobeRegsMapID(selIdx))
+			// value is discarded since we use `regs_map` to pass the assignments.
+			WriteSelectorUint32(&k.data, 0)
+		} else {
+			// usdt
+			WriteSelectorUint32(&k.data, action.ArgIndex)
+			WriteSelectorUint32(&k.data, uint32(action.ArgValue))
+		}
+	case ActionTypeUpdateState:
+		if action.State == nil {
+			return errors.New("UpdateState action requires state")
+		}
+		state := action.State
+		stateID, ok := stateIDs[state.Name]
+		if !ok {
+			return fmt.Errorf("UpdateState action references undefined state %q", state.Name)
+		}
+
+		var op uint32
+		var value uint64
+		switch state.Operator {
+		case "Set":
+			op = StateOpSet
+			if state.Value == nil {
+				return errors.New("UpdateState action with state.operator Set requires state.value")
+			}
+			var err error
+			value, err = strconv.ParseUint(*state.Value, 10, 64)
+			if err != nil {
+				return fmt.Errorf("UpdateState value %q is not a valid u64: %w", *state.Value, err)
+			}
+		case "Delete":
+			op = StateOpDelete
+			if state.Value != nil {
+				return errors.New("UpdateState action with state.operator Delete does not accept state.value")
+			}
+		default:
+			return errors.New("UpdateState action requires state.operator Set or Delete")
+		}
+		WriteSelectorUint32(&k.data, op)
+		WriteSelectorUint32(&k.data, stateID)
+		WriteSelectorUint64(&k.data, value)
 	default:
 		return fmt.Errorf("ParseMatchAction: act %d (%s) is missing a handler", act, actionTypeStringTable[act])
 	}
 	return nil
 }
 
-func ParseMatchActions(k *KernelSelectorState, actions []v1alpha1.ActionSelector, actionArgTable *idtable.Table) error {
+func ParseMatchWorkloads(k *KernelSelectorState, workload *v1alpha1.WorkloadsSelector, selIdx int) error {
+	if workload == nil {
+		return nil
+	}
+
+	state, err := policyfilter.GetState()
+	if err != nil {
+		return fmt.Errorf("parseMatchWorkloads: failed to get policyfilter state: %w", err)
+	}
+
+	podSelector := workload.PodSelector
+	containerSelector := workload.ContainerSelector
+	hostSelector := workload.HostSelector
+
+	// If the user specifies a podSelector but doesn't specify a containerSelector,
+	// we assume that the user cares for all containers inside the pods that match.
+	if podSelector != nil && MatchNothingLabelSelector(containerSelector) {
+		containerSelector = &slimv1.LabelSelector{}
+	}
+
+	// If the user specifies a containerSelector but doesn't specify a podSelector,
+	// we assume that the user cares for containers that match inside all pods.
+	if containerSelector != nil && MatchNothingLabelSelector(podSelector) {
+		podSelector = &slimv1.LabelSelector{}
+	}
+
+	// The user explicitly defined all podSelector, containerSelector, and hostSelector
+	// to be {}. This will match everything and for this reason we should not use
+	// a policyfilter at all.
+	if MatchAllLabelSelector(podSelector) && MatchAllLabelSelector(containerSelector) && MatchAllLabelSelector(hostSelector) {
+		return nil
+	}
+
+	// This covers the "special" case where all of podSelector, containerSelector, hostSelector
+	// are nil (default). In that case we match everything so no need to apply a policyfilter.
+	if MatchNothingLabelSelector(podSelector) && MatchNothingLabelSelector(containerSelector) && MatchNothingLabelSelector(hostSelector) {
+		return nil
+	}
+
+	selPolId := policyfilter.GetSelectorPolicyID()
+	err = state.AddPolicy(selPolId, "", podSelector, containerSelector, hostSelector)
+	if err != nil {
+		return fmt.Errorf("parseMatchWorkloads: failed to add policy: %w", err)
+	}
+
+	k.matchWorkloadIDs[selIdx] = selPolId
+
+	return nil
+}
+
+func ParseMatchStates(k *KernelSelectorState, states []v1alpha1.StateSelector, stateIDs map[string]uint32) error {
+	if !config.EnableLargeProgs() {
+		if len(states) > 0 {
+			return errors.New("matchStates requires kernels supporting large BPF programs (normally versions >= 5.3)")
+		}
+		return nil
+	}
+
+	if len(states) > 4 {
+		return fmt.Errorf("only %d state predicates are supported per selector", 4)
+	}
+
+	loff := AdvanceSelectorLength(&k.data)
+	for _, state := range states {
+		stateID, ok := stateIDs[state.Name]
+		if !ok {
+			return fmt.Errorf("matchStates references undefined state %q", state.Name)
+		}
+
+		op, err := SelectorOp(state.Operator)
+		if err != nil {
+			return fmt.Errorf("matchStates operator %q is not supported: %w", state.Operator, err)
+		}
+		switch op {
+		case SelectorOpEQ, SelectorOpNEQ:
+		default:
+			return fmt.Errorf("matchStates operator %q is not supported", state.Operator)
+		}
+
+		value, err := strconv.ParseUint(state.Value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("matchStates value %q is not a valid u64: %w", state.Value, err)
+		}
+
+		WriteSelectorUint32(&k.data, stateID)
+		WriteSelectorUint32(&k.data, op)
+		WriteSelectorUint64(&k.data, value)
+	}
+	WriteSelectorLength(&k.data, loff)
+	return nil
+}
+
+// KernelFiltersSize is the size of the buffer prefix where the selector filters
+// (i.e., all the sections preceding matchActions) must fit: BPF masks their
+// offsets with INDEX_MASK (0x3ff, see bpf/process/types/basic.h).
+const KernelFiltersSize = 1024
+
+func ParseMatchActions(k *KernelSelectorState, actions []v1alpha1.ActionSelector, actionArgTable *idtable.Table, selIdx int, args []v1alpha1.KProbeArg, data []v1alpha1.KProbeArg, stateIDs map[string]uint32) error {
 	if len(actions) > 3 {
 		return fmt.Errorf("only %d actions are support for selector (current number of values is %d)", 3, len(actions))
 	}
 	loff := AdvanceSelectorLength(&k.data)
+	// The filters of this selector, and of the ones preceding it, end where
+	// its actions start.
+	if loff > KernelFiltersSize {
+		return fmt.Errorf("selector filters encoding overflow: filters end at byte %d, exceeding the %d bytes addressable by BPF", loff, KernelFiltersSize)
+	}
 	for _, a := range actions {
-		if err := ParseMatchAction(k, &a, actionArgTable); err != nil {
+		if err := ParseMatchAction(k, &a, actionArgTable, selIdx, args, data, stateIDs); err != nil {
 			return err
 		}
 	}
@@ -1278,9 +1831,6 @@ func ParseMatchNamespaceChange(k *KernelSelectorState, action *v1alpha1.Namespac
 }
 
 func ParseMatchNamespaceChanges(k *KernelSelectorState, actions []v1alpha1.NamespaceChangesSelector) error {
-	if len(actions) > 1 {
-		return fmt.Errorf("matchNamespaceChanges supports only a single filter (current number of filters is %d)", len(actions))
-	}
 	if (len(actions) == 1) && !config.EnableLargeProgs() {
 		return errors.New("matchNamespaceChanges is only supported in kernels >= 5.3")
 	}
@@ -1399,9 +1949,15 @@ func ParseMatchBinary(k *KernelSelectorState, b *v1alpha1.BinarySelector, selIdx
 		return fmt.Errorf("%s error: %w", selectorType, err)
 	}
 
-	// ignore matchBinaries selectors with no values
+	// An empty list or an empty entry would match every binary. The CRD
+	// schema rejects both already, but this check is kept for policies that
+	// skip schema validation.
 	if len(b.Values) == 0 {
-		return nil
+		return fmt.Errorf("%s error: values must not be empty", selectorType)
+	}
+
+	if slices.Contains(b.Values, "") {
+		return fmt.Errorf("%s error: values must not contain empty strings", selectorType)
 	}
 
 	// prepare the selector options
@@ -1477,6 +2033,15 @@ type KernelSelectorArgs struct {
 	ListReader     ValueReader
 	Maps           *KernelSelectorMaps
 	IsUprobe       bool
+	UprobeID       int
+	// For Override argNew{Symbol,Addr,Offset} this will hold
+	// the instruction pointer delta of each selector, keyed by
+	// selector index, that will be stored by ParseMatchAction().
+	OverrideActionIPDeltas map[int]int64
+	CelExprs               *CelExprFunctions
+	// BinaryPath is used as default binary path for matchCaller selectors.
+	BinaryPath string
+	StateIDs   map[string]uint32
 }
 
 // The byte array storing the selector configuration has the following format
@@ -1496,6 +2061,9 @@ type KernelSelectorArgs struct {
 //	[matchCapabilities]
 //	[matchNamespaceChanges]
 //	[matchCapabilityChanges]
+//	[matchStates]
+//	[matchCmdArgs]
+//	[matchCallers]
 //	[matchArgs]
 //	[matchActions]
 //
@@ -1504,17 +2072,22 @@ type KernelSelectorArgs struct {
 // matchCapabilities := [length][CAx][CAy]...[CAn]
 // matchNamespaceChanges := [length][NCx][NCy]...[NCn]
 // matchCapabilityChanges := [length][CAx][CAy]...[CAn]
+// matchStates := [length][STATEx]...[STATEn]
+// matchCmdArgs := [length][CMDARGx][CMDARGy]...[CMDARGn]
+// matchCallers := [length u32][BuildIDLength u32][BuildID1 [20]byte]...[BuildIDn][CAL1]...[CALn]
 // matchArgs := [length][ARGx][ARGy]...[ARGn]
 // PIDn := [op][flags][nValues][v1]...[vn]
 // Argn := [index][op][valueGen]
 // NSn := [namespace][op][valueInt]
 // NCn := [op][valueInt]
 // CAn := [type][op][namespacecap][valueInt]
+// CALn := [depth uint32][BuildIDRef uint32][startRange uint64][endRange uint64]
+// STATEn := [stateID u32][op u32][valueInt u64]
 // valueGen := [type][len][v]
 // valueInt := [len][v]
 //
 // For some examples, see kernel_test.go
-func InitKernelSelectors(selectors []v1alpha1.KProbeSelector, args []v1alpha1.KProbeArg, data []v1alpha1.KProbeArg, actionArgTable *idtable.Table) ([4096]byte, error) {
+func InitKernelSelectors(selectors []v1alpha1.KProbeSelector, args []v1alpha1.KProbeArg, data []v1alpha1.KProbeArg, actionArgTable *idtable.Table) ([KernelBufferSize]byte, error) {
 	state, err := InitKernelSelectorState(&KernelSelectorArgs{
 		Selectors:      selectors,
 		Args:           args,
@@ -1522,17 +2095,17 @@ func InitKernelSelectors(selectors []v1alpha1.KProbeSelector, args []v1alpha1.KP
 		ActionArgTable: actionArgTable,
 	})
 	if err != nil {
-		return [4096]byte{}, err
+		return [KernelBufferSize]byte{}, err
 	}
-	return state.data.e, nil
+	return state.CopyToFixedBuffer(), nil
 }
 
-func InitKernelReturnSelectors(selectors []v1alpha1.KProbeSelector, returnArg *v1alpha1.KProbeArg, actionArgTable *idtable.Table) ([4096]byte, error) {
-	state, err := InitKernelReturnSelectorState(selectors, returnArg, actionArgTable, nil, nil)
+func InitKernelReturnSelectors(selectors []v1alpha1.KProbeSelector, returnArg *v1alpha1.KProbeArg, actionArgTable *idtable.Table) ([KernelBufferSize]byte, error) {
+	state, err := InitKernelReturnSelectorState(selectors, returnArg, actionArgTable, nil, nil, nil)
 	if err != nil {
-		return [4096]byte{}, err
+		return [KernelBufferSize]byte{}, err
 	}
-	return state.data.e, nil
+	return state.CopyToFixedBuffer(), nil
 }
 
 func createKernelSelectorState(
@@ -1540,12 +2113,15 @@ func createKernelSelectorState(
 	listReader ValueReader,
 	maps *KernelSelectorMaps,
 	isUprobe bool,
+	uprobeID int,
+	overrideActionIPDeltas map[int]int64,
+	celExprs *CelExprFunctions,
 	parseSelector func(k *KernelSelectorState, selectors *v1alpha1.KProbeSelector, selIdx int) error,
 ) (*KernelSelectorState, error) {
 	if len(selectors) > MaxSelectors {
 		return nil, fmt.Errorf("no more than %d selectors supported (%d provided)", MaxSelectors, len(selectors))
 	}
-	state := NewKernelSelectorState(listReader, maps, isUprobe)
+	state := NewKernelSelectorState(listReader, maps, isUprobe, uprobeID, overrideActionIPDeltas, celExprs)
 
 	WriteSelectorUint32(&state.data, uint32(len(selectors)))
 	soff := make([]uint32, len(selectors))
@@ -1560,11 +2136,13 @@ func createKernelSelectorState(
 		}
 		WriteSelectorLength(&state.data, loff)
 	}
+	if len(state.data.e) > KernelBufferSize {
+		return nil, fmt.Errorf("selector encoding overflow: %d bytes exceeds %d byte buffer", len(state.data.e), KernelBufferSize)
+	}
 	return state, nil
 }
 
 func InitKernelSelectorState(args *KernelSelectorArgs) (*KernelSelectorState, error) {
-
 	parse := func(k *KernelSelectorState, selector *v1alpha1.KProbeSelector, selIdx int) error {
 		if err := ParseMatchPids(k, selector.MatchPIDs); err != nil {
 			return fmt.Errorf("parseMatchPids error: %w", err)
@@ -1581,49 +2159,99 @@ func InitKernelSelectorState(args *KernelSelectorArgs) (*KernelSelectorState, er
 		if err := ParseMatchCapabilityChanges(k, selector.MatchCapabilityChanges); err != nil {
 			return fmt.Errorf("parseMatchCapabilityChanges error: %w", err)
 		}
+		if err := ParseMatchStates(k, selector.MatchStates, args.StateIDs); err != nil {
+			return fmt.Errorf("parseMatchStates error: %w", err)
+		}
 		if err := ParseMatchBinaries(k, selector.MatchBinaries, selIdx, matchBinaries); err != nil {
 			return fmt.Errorf("parseMatchBinaries error: %w", err)
 		}
 		if err := ParseMatchBinaries(k, selector.MatchParentBinaries, selIdx, matchParentBinaries); err != nil {
 			return fmt.Errorf("parseMatchParentBinaries error: %w", err)
 		}
-		if err := ParseMatchArgs(k, selector.MatchArgs, selector.MatchData, args.Args, args.Data); err != nil {
+		if err := ParseMatchCmdArgs(k, selector.MatchCmdArgs); err != nil {
+			return fmt.Errorf("parseMatchCmdArgs error: %w", err)
+		}
+		if err := ParseMatchCallers(k, selector.MatchUserCallers, args.BinaryPath); err != nil {
+			return fmt.Errorf("parseMatchCallers error: %w", err)
+		}
+		if err := ParseMatchArgs(k, selector.MatchArgs, selector.MatchData, selector.MatchCEL, args.Args, args.Data); err != nil {
 			return fmt.Errorf("parseMatchArgs  error: %w", err)
 		}
-		if err := ParseMatchActions(k, selector.MatchActions, args.ActionArgTable); err != nil {
+		if err := ParseMatchWorkloads(k, selector.MatchWorkloads, selIdx); err != nil {
+			return fmt.Errorf("parseMatchWorkloads  error: %w", err)
+		}
+		if err := ParseMatchActions(k, selector.MatchActions, args.ActionArgTable, selIdx, args.Args, args.Data, args.StateIDs); err != nil {
 			return fmt.Errorf("parseMatchActions error: %w", err)
 		}
+		k.usage.MatchPIDs = k.usage.MatchPIDs || len(selector.MatchPIDs) > 0
+		k.usage.MatchNamespaces = k.usage.MatchNamespaces || len(selector.MatchNamespaces) > 0
+		k.usage.MatchCapabilities = k.usage.MatchCapabilities || len(selector.MatchCapabilities) > 0
+		k.usage.MatchNamespaceChanges = k.usage.MatchNamespaceChanges || len(selector.MatchNamespaceChanges) > 0
+		k.usage.MatchCapabilityChanges = k.usage.MatchCapabilityChanges || len(selector.MatchCapabilityChanges) > 0
+		k.usage.MatchBinaries = k.usage.MatchBinaries || len(selector.MatchBinaries) > 0
+		k.usage.MatchParentBinaries = k.usage.MatchParentBinaries || len(selector.MatchParentBinaries) > 0
+		k.usage.MatchCmdArgs = k.usage.MatchCmdArgs || len(selector.MatchCmdArgs) > 0
+		k.usage.MatchWorkloads = k.usage.MatchWorkloads || selector.MatchWorkloads != nil
+		k.usage.MatchUserCallers = k.usage.MatchUserCallers || len(selector.MatchUserCallers) > 0
+		k.usage.MatchStates = k.usage.MatchStates || len(selector.MatchStates) > 0
 		return nil
 	}
 
-	return createKernelSelectorState(args.Selectors, args.ListReader, args.Maps, args.IsUprobe, parse)
+	return createKernelSelectorState(args.Selectors, args.ListReader, args.Maps, args.IsUprobe, args.UprobeID, args.OverrideActionIPDeltas, args.CelExprs, parse)
 }
 
 func InitKernelReturnSelectorState(selectors []v1alpha1.KProbeSelector, returnArg *v1alpha1.KProbeArg,
-	actionArgTable *idtable.Table, listReader ValueReader, maps *KernelSelectorMaps) (*KernelSelectorState, error) {
-
-	parse := func(k *KernelSelectorState, selector *v1alpha1.KProbeSelector, _ int) error {
-		if err := ParseMatchArgs(k, selector.MatchReturnArgs, []v1alpha1.ArgSelector{}, []v1alpha1.KProbeArg{*returnArg}, []v1alpha1.KProbeArg{}); err != nil {
+	actionArgTable *idtable.Table, listReader ValueReader, maps *KernelSelectorMaps, stateIDs map[string]uint32) (*KernelSelectorState, error) {
+	parse := func(k *KernelSelectorState, selector *v1alpha1.KProbeSelector, selIdx int) error {
+		// matchStates is evaluated by the entry probe only, the return
+		// probe just needs an empty section to keep the layout.
+		if err := ParseMatchStates(k, nil, nil); err != nil {
+			return fmt.Errorf("parseMatchStates error: %w", err)
+		}
+		if err := ParseMatchCmdArgs(k, nil); err != nil {
+			return fmt.Errorf("parseMatchCmdArgs error: %w", err)
+		}
+		if err := ParseMatchArgs(k, selector.MatchReturnArgs, []v1alpha1.ArgSelector{}, nil, []v1alpha1.KProbeArg{*returnArg}, []v1alpha1.KProbeArg{}); err != nil {
 			return fmt.Errorf("parseMatchArgs  error: %w", err)
 		}
-		if err := ParseMatchActions(k, selector.MatchReturnActions, actionArgTable); err != nil {
+		if err := ParseMatchActions(k, selector.MatchReturnActions, actionArgTable, selIdx, []v1alpha1.KProbeArg{*returnArg}, nil, stateIDs); err != nil {
 			return fmt.Errorf("parseMatchActions error: %w", err)
 		}
 		return nil
 	}
 
-	return createKernelSelectorState(selectors, listReader, maps, false, parse)
+	return createKernelSelectorState(selectors, listReader, maps, false, 0, nil, nil, parse)
 }
 
 func CleanupKernelSelectorState(state *KernelSelectorState) error {
 	var errs error
 
+	if state == nil || state.Destroyed() {
+		return nil
+	}
+
 	for selectorID, paths := range state.MatchBinariesPaths() {
 		sel := state.MatchBinaries()[selectorID]
+		if sel.MBSetID == mbset.InvalidID {
+			continue
+		}
 		if err := mbset.RemoveID(sel.MBSetID, paths); err != nil {
 			errs = errors.Join(errs, err)
 		}
 	}
+
+	s, err := policyfilter.GetState()
+	if err != nil {
+		errs = errors.Join(errs, err)
+		return errs
+	}
+
+	for _, polID := range state.MatchWorkloadIDs() {
+		if err := s.DelPolicy(polID); err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+
 	return errs
 }
 
@@ -1639,29 +2267,84 @@ func HasOverride(selectors []v1alpha1.KProbeSelector) bool {
 	return false
 }
 
-func HasSetArgIndex(spec *v1alpha1.UsdtSpec) (bool, uint32) {
-	for _, s := range spec.Selectors {
+func HasGetUrlOrDnsLookup(selectors []v1alpha1.KProbeSelector) bool {
+	for _, s := range selectors {
 		for _, action := range s.MatchActions {
 			act := actionTypeTable[strings.ToLower(action.Action)]
-			if act == ActionTypeSet {
-				return true, action.ArgIndex
+			if act == ActionTypeGetUrl || act == ActionTypeDnsLookup {
+				return true
 			}
 		}
 	}
-	return false, 0
+	return false
 }
 
-func HasSet(spec *v1alpha1.UsdtSpec) bool {
-	ok, _ := HasSetArgIndex(spec)
+// CountOverrideArgNewSymbolAddrOffset returns the highest number of
+// argNewSymbol, argNewAddr and argNewOffset set on a single Override action,
+// across all selectors.
+func CountOverrideArgNewSymbolAddrOffset(selectors []v1alpha1.KProbeSelector) int {
+	maxArgNewArgs := 0
+	for _, s := range selectors {
+		for _, action := range s.MatchActions {
+			act, ok := actionTypeTable[strings.ToLower(action.Action)]
+			if !ok || act != ActionTypeOverride {
+				continue
+			}
+			numArgNewArgs := 0
+			if action.ArgNewSymbol != "" {
+				numArgNewArgs++
+			}
+			if action.ArgNewAddr != 0 {
+				numArgNewArgs++
+			}
+			if action.ArgNewOffset != 0 {
+				numArgNewArgs++
+			}
+			maxArgNewArgs = max(maxArgNewArgs, numArgNewArgs)
+		}
+	}
+	return maxArgNewArgs
+}
+
+func HasOperator(selectors []v1alpha1.KProbeSelector, op uint32) bool {
+	for _, s := range selectors {
+		for _, a := range slices.Concat(s.MatchArgs, s.MatchData, s.MatchReturnArgs) {
+			argOp, err := SelectorOp(a.Operator)
+			if err != nil {
+				return false
+			}
+			if argOp == op {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func HasSetArgIndexValue(selectors []v1alpha1.KProbeSelector) (bool, uint32, uint64) {
+	for _, s := range selectors {
+		for _, action := range s.MatchActions {
+			act := actionTypeTable[strings.ToLower(action.Action)]
+			if act == ActionTypeSet {
+				return true, action.ArgIndex, action.ArgValue
+			}
+		}
+	}
+	return false, 0, 0
+}
+
+func HasSet(selectors []v1alpha1.KProbeSelector) bool {
+	ok, _, _ := HasSetArgIndexValue(selectors)
 	return ok
 }
 
-func HasSigkillAction(kspec *v1alpha1.KProbeSpec) bool {
-	for i := range kspec.Selectors {
-		s := &kspec.Selectors[i]
-		for j := range s.MatchActions {
-			act := strings.ToLower(s.MatchActions[j].Action)
-			if act == "sigkill" {
+// HasSignalAction returns true if any selector sends a signal (Sigkill or
+// Signal), in either matchActions or matchReturnActions.
+func HasSignalAction(selectors []v1alpha1.KProbeSelector) bool {
+	for _, s := range selectors {
+		for _, action := range slices.Concat(s.MatchActions, s.MatchReturnActions) {
+			switch actionTypeTable[strings.ToLower(action.Action)] {
+			case ActionTypeSigKill, ActionTypeSignal:
 				return true
 			}
 		}
@@ -1671,7 +2354,7 @@ func HasSigkillAction(kspec *v1alpha1.KProbeSpec) bool {
 
 func HasEnforcementAction(selectors []v1alpha1.KProbeSelector) bool {
 	for _, s := range selectors {
-		for _, action := range s.MatchActions {
+		for _, action := range slices.Concat(s.MatchActions, s.MatchReturnActions) {
 			act := actionTypeTable[strings.ToLower(action.Action)]
 			if act == ActionTypeSigKill || act == ActionTypeSignal || act == ActionTypeNotifyEnforcer || act == ActionTypeOverride || act == ActionTypeSet {
 				return true
@@ -1692,9 +2375,9 @@ func HasFilter(selectors []v1alpha1.KProbeSelector, index uint32) bool {
 	return false
 }
 
-// HasNotifyEnforcerAction returns true if any selector in the KProbeSpec has a NotifyEnforcer action
-func HasNotifyEnforcerAction(kspec *v1alpha1.KProbeSpec) bool {
-	for _, s := range kspec.Selectors {
+// HasNotifyEnforcerAction returns true if any selector has a NotifyEnforcer action
+func HasNotifyEnforcerAction(selectors []v1alpha1.KProbeSelector) bool {
+	for _, s := range selectors {
 		for _, action := range s.MatchActions {
 			if action.Action == "NotifyEnforcer" {
 				return true
@@ -1704,12 +2387,14 @@ func HasNotifyEnforcerAction(kspec *v1alpha1.KProbeSpec) bool {
 	return false
 }
 
-func HasFDInstall(sel []v1alpha1.KProbeSelector) bool {
-	for _, selector := range sel {
-		for _, matchAction := range selector.MatchActions {
-			if a := ActionTypeFromString(matchAction.Action); a == ActionTypeFollowFd ||
-				a == ActionTypeUnfollowFd ||
-				a == ActionTypeCopyFd {
+// HasEnforcerAction returns true if any selector has an action that needs the
+// enforcer sensor. Unlike HasNotifyEnforcerAction it also covers
+// CleanupEnforcerNotification and matchReturnActions.
+func HasEnforcerAction(selectors []v1alpha1.KProbeSelector) bool {
+	for _, s := range selectors {
+		for _, action := range slices.Concat(s.MatchActions, s.MatchReturnActions) {
+			switch actionTypeTable[strings.ToLower(action.Action)] {
+			case ActionTypeNotifyEnforcer, ActionTypeCleanupEnforcerNotification:
 				return true
 			}
 		}

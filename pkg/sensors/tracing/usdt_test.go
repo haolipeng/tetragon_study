@@ -7,153 +7,123 @@ package tracing
 
 import (
 	"context"
-	"os"
+	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
 	"testing"
 
-	"github.com/cilium/ebpf"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	api "github.com/cilium/tetragon/pkg/api/tracingapi"
+	"github.com/cilium/tetragon/pkg/elf"
+	"github.com/cilium/tetragon/pkg/idtable"
+	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
+	"github.com/cilium/tetragon/pkg/policyfilter"
+	"github.com/cilium/tetragon/pkg/selectors"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	ec "github.com/cilium/tetragon/api/v1/tetragon/codegen/eventchecker"
 	"github.com/cilium/tetragon/pkg/bpf"
 	"github.com/cilium/tetragon/pkg/config"
+	"github.com/cilium/tetragon/pkg/defaults"
 	"github.com/cilium/tetragon/pkg/jsonchecker"
 	lc "github.com/cilium/tetragon/pkg/matchers/listmatcher"
 	sm "github.com/cilium/tetragon/pkg/matchers/stringmatcher"
+	"github.com/cilium/tetragon/pkg/observer"
 	"github.com/cilium/tetragon/pkg/observer/observertesthelper"
 	"github.com/cilium/tetragon/pkg/sensors"
+	"github.com/cilium/tetragon/pkg/sensors/program"
 	"github.com/cilium/tetragon/pkg/testutils"
+	"github.com/cilium/tetragon/pkg/testutils/policytest"
 	tus "github.com/cilium/tetragon/pkg/testutils/sensors"
+	"github.com/cilium/tetragon/pkg/tracingpolicy"
 )
 
-func TestUsdtLoadSensor(t *testing.T) {
-	if !config.EnableLargeProgs() || !bpf.HasUprobeRefCtrOffset() {
-		t.Skip("Need 5.3 or newer kernel for usdt and uprobe ref_ctr_off support for this test.")
-	}
-
-	var (
-		sensorProgs []tus.SensorProg
-		sensorMaps  []tus.SensorMap
-	)
-
-	if config.EnableV61Progs() {
-		sensorProgs = []tus.SensorProg{
-			0: {Name: "generic_usdt_event", Type: ebpf.Kprobe},
-			1: {Name: "generic_usdt_setup_event", Type: ebpf.Kprobe},
-			2: {Name: "generic_usdt_process_event", Type: ebpf.Kprobe},
-			3: {Name: "generic_usdt_filter_arg", Type: ebpf.Kprobe},
-			4: {Name: "generic_usdt_process_filter", Type: ebpf.Kprobe},
-			5: {Name: "generic_usdt_actions", Type: ebpf.Kprobe},
-			6: {Name: "generic_usdt_output", Type: ebpf.Kprobe},
-		}
-
-		sensorMaps = []tus.SensorMap{
-			// all usdt programs
-			{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5, 6}},
-
-			// all but generic_usdt_output
-			{Name: "usdt_calls", Progs: []uint{0, 1, 2, 3, 4, 5}},
-
-			// generic_usdt_process_filter
-			// generic_usdt_filter_arg
-			// generic_usdt_actions
-			{Name: "filter_map", Progs: []uint{3, 4, 5}},
-
-			// generic_usdt_process_event
-			// generic_usdt_output
-			{Name: "tcpmon_map", Progs: []uint{2, 6}},
-			{Name: "tg_rb_events", Progs: []uint{2, 6}},
-
-			// generic_usdt_event
-			{Name: "tg_conf_map", Progs: []uint{0, 2, 6}},
-
-			// shared with base sensor
-			{Name: "execve_map", Progs: []uint{4, 5, 6}},
-		}
-	} else {
-		sensorProgs = []tus.SensorProg{
-			0: {Name: "generic_usdt_event", Type: ebpf.Kprobe},
-			1: {Name: "generic_usdt_setup_event", Type: ebpf.Kprobe},
-			2: {Name: "generic_usdt_process_event", Type: ebpf.Kprobe},
-			3: {Name: "generic_usdt_filter_arg", Type: ebpf.Kprobe},
-			4: {Name: "generic_usdt_process_filter", Type: ebpf.Kprobe},
-			5: {Name: "generic_usdt_actions", Type: ebpf.Kprobe},
-			6: {Name: "generic_usdt_output", Type: ebpf.Kprobe},
-			7: {Name: "generic_usdt_path", Type: ebpf.Kprobe},
-		}
-
-		sensorMaps = []tus.SensorMap{
-			// all usdt programs
-			{Name: "process_call_heap", Progs: []uint{0, 1, 2, 3, 4, 5, 6, 7}},
-
-			// all but generic_usdt_output
-			{Name: "usdt_calls", Progs: []uint{0, 1, 2, 3, 4, 5, 7}},
-
-			// generic_usdt_process_filter
-			// generic_usdt_filter_arg
-			// generic_usdt_actions
-			{Name: "filter_map", Progs: []uint{3, 4, 5}},
-
-			// generic_usdt_process_event
-			// generic_usdt_output
-			{Name: "tcpmon_map", Progs: []uint{2, 6}},
-		}
-
-		if config.EnableLargeProgs() {
-			// shared with base sensor
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "execve_map", Progs: []uint{4, 5, 6}})
-			if config.EnableV511Progs() {
-				sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0, 2, 6}})
-				sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_rb_events", Progs: []uint{2, 6}})
-			} else {
-				sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0}})
-			}
-		} else {
-			// shared with base sensor
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "execve_map", Progs: []uint{4}})
-			sensorMaps = append(sensorMaps, tus.SensorMap{Name: "tg_conf_map", Progs: []uint{0}})
-		}
-	}
-
-	usdt := testutils.RepoRootPath("contrib/tester-progs/usdt")
-
-	nopHook := `
+// The purpose of the GetUrl and DnsLookup tests is to check that Tetragon does
+// not crash, and instead returns an error, if a GetUrl or DnsLookup action is
+// specified in a usdt policy.
+func TestUsdtCheckGetUrlAction(t *testing.T) {
+	usdtGetUrlHook := `
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
-  name: "usdts"
+  name: check-geturl-action
 spec:
   usdts:
-  - path: "` + usdt + `"
+  - path: "/bin/ls"
     provider: "test"
-    name: "usdt0"
+    name: "geturl"
+    selectors:
+    - matchActions:
+      - action: GetUrl
+        argUrl: "http://127.0.0.1/x"
 `
 
-	var sens []*sensors.Sensor
-	var err error
+	noConfig := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "noconfig"
+spec: {}
+`
 
-	nopConfigHook := []byte(nopHook)
-	err = os.WriteFile(testConfigFile, nopConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
-	sens, err = observertesthelper.GetDefaultSensorsWithFile(t, testConfigFile, tus.Conf().TetragonLib,
-		observertesthelper.WithMyPid(), observertesthelper.WithKeepCollection())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
+	createCrdFile(t, noConfig)
 
-	tus.CheckSensorLoad(sens, sensorMaps, sensorProgs, t)
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
 
-	sensi := make([]sensors.SensorIface, 0, len(sens))
-	for _, s := range sens {
-		sensi = append(sensi, s)
-	}
-	sensors.UnloadSensors(sensi)
+	_, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	tp, err := tracingpolicy.FromYAML(usdtGetUrlHook)
+	require.NoError(t, err)
+	err = observer.GetSensorManager().AddTracingPolicy(ctx, tp)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "GetUrl and DnsLookup actions not supported")
+}
+
+func TestUsdtCheckDnsLookupAction(t *testing.T) {
+	usdtDnsLookupHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: check-dnslookup-action
+spec:
+  usdts:
+  - path: "/bin/ls"
+    provider: "test"
+    name: "dnslookup"
+    selectors:
+    - matchActions:
+      - action: DnsLookup
+        argFqdn: "ebpf.io"
+`
+
+	noConfig := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "noconfig"
+spec: {}
+`
+
+	createCrdFile(t, noConfig)
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	_, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	require.NoError(t, err)
+
+	tp, err := tracingpolicy.FromYAML(usdtDnsLookupHook)
+	require.NoError(t, err)
+	err = observer.GetSensorManager().AddTracingPolicy(ctx, tp)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "GetUrl and DnsLookup actions not supported")
 }
 
 func TestUsdtGeneric(t *testing.T) {
@@ -174,11 +144,7 @@ spec:
     name: "usdt0"
 `
 
-	usdtConfigHook := []byte(usdtHook)
-	err := os.WriteFile(testConfigFile, usdtConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, usdtHook)
 
 	upChecker := ec.NewProcessUsdtChecker("USDT_GENERIC").
 		WithProcess(ec.NewProcessChecker().
@@ -283,11 +249,7 @@ spec:
 `
 	}
 
-	usdtConfigHook := []byte(usdtHook)
-	err := os.WriteFile(testConfigFile, usdtConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, usdtHook)
 
 	upChecker_0 := ec.NewProcessUsdtChecker("USDT_GENERIC_0").
 		WithProcess(ec.NewProcessChecker().
@@ -391,6 +353,77 @@ spec:
 	require.NoError(t, err)
 }
 
+func TestUsdtStringArg(t *testing.T) {
+	if !config.EnableLargeProgs() || !bpf.HasUprobeRefCtrOffset() {
+		t.Skip("Need 5.3 or newer kernel for usdt and uprobe ref_ctr_off support for this test.")
+	}
+
+	if !bpf.HasKfunc("bpf_copy_from_user_str") {
+		t.Skip("this test requires bpf_copy_from_user_str kfunc support")
+	}
+
+	usdt := testutils.RepoRootPath("contrib/tester-progs/usdt-args")
+	argType := "string"
+	argValue := "hello world!"
+	usdtHook := `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "usdt-args"
+spec:
+  usdts:
+  - path: "` + usdt + `"
+    provider: "tetragon"
+    name: "string_test"
+    args:
+    - index: 0
+      type: "` + argType + `"
+    selectors:
+    - matchArgs:
+        - index: 0
+          operator: "Equal"
+          values:
+          - "` + argValue + `"
+`
+
+	createCrdFile(t, usdtHook)
+
+	upChecker_0 := ec.NewProcessUsdtChecker("USDT").
+		WithProcess(ec.NewProcessChecker().
+			WithBinary(sm.Full(usdt))).
+		WithProvider(sm.Full("tetragon")).
+		WithName(sm.Full("string_test")).
+		WithArgs(ec.NewKprobeArgumentListMatcher().
+			WithOperator(lc.Ordered).
+			WithValues(
+				ec.NewKprobeArgumentChecker().WithStringArg(sm.Full(argValue)),
+			))
+
+	checkers := []ec.EventChecker{upChecker_0}
+
+	checker := ec.NewUnorderedEventChecker(checkers...)
+
+	var doneWG, readyWG sync.WaitGroup
+	defer doneWG.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
+	defer cancel()
+
+	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
+	if err != nil {
+		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
+	}
+	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
+	readyWG.Wait()
+
+	if err := exec.Command(usdt, argType, argValue).Run(); err != nil {
+		t.Fatalf("Failed to execute test binary: %s\n", err)
+	}
+
+	err = jsonchecker.JsonTestCheck(t, checker)
+	require.NoError(t, err)
+}
+
 func TestUsdtGenericActionSigkill(t *testing.T) {
 	if !config.EnableLargeProgs() || !bpf.HasUprobeRefCtrOffset() {
 		t.Skip("Need 5.3 or newer kernel for usdt and uprobe ref_ctr_off support for this test.")
@@ -432,11 +465,7 @@ spec:
       - action: Sigkill
 `
 
-	usdtConfigHook := []byte(usdtHook)
-	err := os.WriteFile(testConfigFile, usdtConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, usdtHook)
 
 	upChecker := ec.NewProcessUsdtChecker("USDT_GENERIC").
 		WithProcess(ec.NewProcessChecker().
@@ -475,80 +504,11 @@ spec:
 }
 
 func TestUsdtSet(t *testing.T) {
-	if !config.EnableLargeProgs() || !bpf.HasUprobeRefCtrOffset() {
-		t.Skip("Need 5.3 or newer kernel for usdt and uprobe ref_ctr_off support for this test.")
-	}
+	policytest.AllPolicyTests.DoObserverTest(t, "usdt-set", nil)
+}
 
-	if !bpf.HasProbeWriteUserHelper() {
-		t.Skip("need bpf_probe_write_user() for this test")
-	}
-
-	usdt := testutils.RepoRootPath("contrib/tester-progs/usdt-override")
-	usdtHook := `
-apiVersion: cilium.io/v1alpha1
-kind: TracingPolicy
-metadata:
-  name: "usdts"
-spec:
-  usdts:
-  - path: "` + usdt + `"
-    provider: "tetragon"
-    name: "test_4B"
-    args:
-    - index: 0
-      type: "int32"
-    - index: 1
-      type: "int32"
-    - index: 2
-      type: "int32"
-    selectors:
-    - matchActions:
-      - action: Set
-        argIndex: 0
-        argValue: 240
-`
-
-	usdtConfigHook := []byte(usdtHook)
-	err := os.WriteFile(testConfigFile, usdtConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
-
-	upChecker := ec.NewProcessUsdtChecker("USDT").
-		WithProcess(ec.NewProcessChecker().
-			WithBinary(sm.Full(usdt))).
-		WithProvider(sm.Full("tetragon")).
-		WithName(sm.Full("test_4B")).
-		WithArgs(ec.NewKprobeArgumentListMatcher().
-			WithOperator(lc.Ordered).
-			WithValues(
-				ec.NewKprobeArgumentChecker().WithIntArg(0),
-				ec.NewKprobeArgumentChecker().WithIntArg(321),
-				ec.NewKprobeArgumentChecker().WithIntArg(123),
-			)).
-		WithAction(tetragon.KprobeAction_KPROBE_ACTION_SET)
-
-	checker := ec.NewUnorderedEventChecker(upChecker)
-
-	var doneWG, readyWG sync.WaitGroup
-	defer doneWG.Wait()
-
-	ctx, cancel := context.WithTimeout(context.Background(), tus.Conf().CmdWaitTime)
-	defer cancel()
-
-	obs, err := observertesthelper.GetDefaultObserverWithFile(t, ctx, testConfigFile, tus.Conf().TetragonLib, observertesthelper.WithMyPid())
-	if err != nil {
-		t.Fatalf("GetDefaultObserverWithFile error: %s", err)
-	}
-	observertesthelper.LoopEvents(ctx, t, &doneWG, &readyWG, obs)
-	readyWG.Wait()
-
-	cmd := exec.Command(usdt, "321", "123")
-	require.Error(t, cmd.Run())
-	require.Equal(t, 240, cmd.ProcessState.ExitCode())
-
-	err = jsonchecker.JsonTestCheck(t, checker)
-	require.NoError(t, err)
+func TestUsdtLoadSelectorMaps(t *testing.T) {
+	policytest.AllPolicyTests.DoObserverTest(t, "usdt-load-selector-maps", nil)
 }
 
 func TestUsdtResolve(t *testing.T) {
@@ -646,11 +606,7 @@ spec:
         argValue: ` + strconv.Itoa(tt[2].returnVal) + `
 `
 
-	usdtConfigHook := []byte(usdtHook)
-	err := os.WriteFile(testConfigFile, usdtConfigHook, 0644)
-	if err != nil {
-		t.Fatalf("writeFile(%s): err %s", testConfigFile, err)
-	}
+	createCrdFile(t, usdtHook)
 
 	var checkers []ec.EventChecker
 	for i := range tt {
@@ -696,4 +652,145 @@ spec:
 
 	err = jsonchecker.JsonTestCheck(t, ec.NewUnorderedEventChecker(checkers...))
 	require.NoError(t, err)
+}
+
+func TestUsdtHeapMapConfig(t *testing.T) {
+	if !config.EnableLargeProgs() || !bpf.HasUprobeRefCtrOffset() {
+		t.Skip("Need 5.3 or newer kernel for usdt and uprobe ref_ctr_off support for this test.")
+	}
+	usdt := testutils.RepoRootPath("contrib/tester-progs/usdt")
+
+	// usdt policy; opts is the options block (may be empty)
+	policy := func(opts string) string {
+		return `
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "usdt-heap"
+spec:` + opts + `
+  usdts:
+  - path: "` + usdt + `"
+    provider: "test"
+    name: "usdt0"
+`
+	}
+
+	loadSensors := func(t *testing.T, config string) []*sensors.Sensor {
+		createCrdFile(t, config)
+		sens, err := observertesthelper.GetDefaultSensorsWithFile(t, testConfigFile,
+			tus.Conf().TetragonLib, observertesthelper.WithKeepCollection())
+		require.NoError(t, err)
+		return sens
+	}
+
+	unloadSensors := func(sens []*sensors.Sensor) {
+		sensi := make([]sensors.SensorIface, 0, len(sens))
+		for _, s := range sens {
+			sensi = append(sensi, s)
+		}
+		sensors.UnloadSensors(sensi)
+	}
+
+	// all the per-process heap maps resized by the uprobe-heap-size option
+	// (see getHeapMaps in generic.go)
+	heapMapNames := []string{
+		"process_call_heap",
+		"buffer_heap_map",
+		"string_maps_heap",
+		"string_prefix_maps_heap",
+		"string_postfix_maps_heap",
+		"ratelimit_heap",
+	}
+
+	findHeapMaps := func(sens []*sensors.Sensor) map[string]*program.Map {
+		maps := make(map[string]*program.Map)
+		for _, s := range sens {
+			for _, m := range s.Maps {
+				for _, name := range heapMapNames {
+					if m.Name == name {
+						maps[name] = m
+					}
+				}
+			}
+		}
+		return maps
+	}
+
+	getMaxEntries := func(m *program.Map) uint32 {
+		path := filepath.Join(bpf.MapPrefixPath(), m.PinPath)
+		val, err := program.GetMaxEntriesPinnedMap(path)
+		require.NoError(t, err)
+		return val
+	}
+
+	// heap maps as MapShared at global scope (/sys/fs/bpf/tetragon/uprobe_<name>)
+	t.Run("shared", func(t *testing.T) {
+		sens := loadSensors(t, policy(""))
+		defer unloadSensors(sens)
+
+		mapsByName := findHeapMaps(sens)
+		for _, name := range heapMapNames {
+			m := mapsByName[name]
+			require.NotNil(t, m, "%s map not found in sensor", name)
+			assert.Equal(t, "uprobe_"+name, m.PinPath)
+			assert.Equal(t, uint32(defaults.DefaultUprobeHeapSize), getMaxEntries(m))
+		}
+	})
+
+	// heap maps as MapBuilderProgram at program scope
+	// (.../policy/sensor/prog/<name>)
+	t.Run("program", func(t *testing.T) {
+		sens := loadSensors(t, policy(`
+  options:
+  - name: "uprobe-heap-size"
+    value: "1024"`))
+		defer unloadSensors(sens)
+
+		mapsByName := findHeapMaps(sens)
+		for _, name := range heapMapNames {
+			m := mapsByName[name]
+			require.NotNil(t, m, "%s map not found in sensor", name)
+			assert.NotEqual(t, name, m.PinPath)
+			assert.Equal(t, name, filepath.Base(m.PinPath))
+			assert.Equal(t, uint32(1024), getMaxEntries(m))
+		}
+	})
+}
+
+// USDT provider/name come from the target ELF note and may contain '.',
+// which is replaced with '_' in the pin name; the usdt table ID suffix is
+// what keeps otherwise colliding probes apart.
+func TestUsdtPinNameSanitizedSymbols(t *testing.T) {
+	polInfo, err := newPolicyInfoFromSpec("", "", "usdt-pin-name", policyfilter.NoFilterID,
+		&v1alpha1.TracingPolicySpec{}, nil)
+	require.NoError(t, err)
+
+	var ids []idtable.EntryID
+	t.Cleanup(func() {
+		require.NoError(t, cleanupUsdtEntries(ids))
+	})
+
+	for _, name := range []string{"foo_lala", "foo.lala"} {
+		state, err := selectors.InitKernelSelectorState(&selectors.KernelSelectorArgs{})
+		require.NoError(t, err)
+		entry := &genericUsdt{
+			tableId:    idtable.UninitializedEntryID,
+			config:     &api.EventConfig{},
+			path:       "/proc/self/exe",
+			target:     &elf.UsdtTarget{Spec: &elf.UsdtSpec{Provider: "test", Name: name}},
+			policyName: polInfo.name,
+			selectors:  state,
+		}
+		usdtTable.AddEntry(entry)
+		ids = append(ids, entry.tableId)
+	}
+
+	progs, _, err := createSingleUsdtSensor(polInfo, ids, usdtHas{})
+	require.NoError(t, err)
+	require.Len(t, progs, 2)
+
+	require.NotEqual(t, ids[0].ID, ids[1].ID)
+	require.Equal(t, fmt.Sprintf("test_foo_lala_%d", ids[0].ID), progs[0].PinName)
+	require.Equal(t, fmt.Sprintf("test_foo_lala_%d", ids[1].ID), progs[1].PinName)
+	require.NotEqual(t, progs[0].PinName, progs[1].PinName)
 }

@@ -51,6 +51,7 @@ const (
 
 var eventHandlerErrorLabelValues = map[EventHandlerError]string{
 	HandlePerfUnknownOp:    "unknown_opcode",
+	HandlePerfEmptyData:    "perf_empty_data",
 	HandlePerfHandlerError: "event_handler_failed",
 }
 
@@ -61,26 +62,12 @@ func (e EventHandlerError) String() string {
 var (
 	// Constrained label for error type
 	errorTypeLabel = metrics.ConstrainedLabel{
-		Name:   "type",
+		Name:   "error",
 		Values: slices.Collect(maps.Values(errorTypeLabelValues)),
-	}
-	// Constrained label for opcode (numeric strings)
-	opcodeLabel = metrics.ConstrainedLabel{
-		Name: "opcode",
-		Values: func() []string {
-			res := make([]string, 0, len(ops.OpCodeStrings))
-			for opcode := range ops.OpCodeStrings {
-				if opcode != ops.MSG_OP_TEST {
-					// include UNDEF (0) to represent unknown opcodes in docs/metrics
-					res = append(res, strconv.Itoa(int(int32(opcode))))
-				}
-			}
-			return res
-		}(),
 	}
 	// Constrained label for handler error type
 	handlerErrTypeLabel = metrics.ConstrainedLabel{
-		Name:   "error_type",
+		Name:   "error",
 		Values: slices.Collect(maps.Values(eventHandlerErrorLabelValues)),
 	}
 
@@ -97,7 +84,11 @@ var (
 		metrics.NewOpts(
 			consts.MetricsNamespace, "", "handler_errors_total",
 			"The total number of event handler errors. For internal use only.",
-			nil, []metrics.ConstrainedLabel{opcodeLabel, handlerErrTypeLabel}, nil,
+			nil, []metrics.ConstrainedLabel{
+				metrics.OpCodeLabelWithUndef,
+				metrics.OpCodeNameLabelWithUndef,
+				handlerErrTypeLabel,
+			}, nil,
 		),
 		nil,
 	)
@@ -122,6 +113,7 @@ func InitMetrics() {
 	// NB: We initialize only ops.MSG_OP_UNDEF here, but unknown_opcode can occur for any opcode
 	// that is not explicitly handled.
 	GetHandlerErrors(ops.MSG_OP_UNDEF, HandlePerfUnknownOp).Add(0)
+	GetHandlerErrors(ops.MSG_OP_UNDEF, HandlePerfEmptyData).Add(0)
 
 	for er := range debugTypeLabelValues {
 		GetDebugTotal(er).Add(0)
@@ -140,7 +132,7 @@ func ErrorTotalInc(er ErrorType) {
 
 // Get a new handle on the HandlerErrors metric
 func GetHandlerErrors(opcode ops.OpCode, er EventHandlerError) prometheus.Counter {
-	return HandlerErrors.WithLabelValues(strconv.Itoa(int(int32(opcode))), er.String())
+	return HandlerErrors.WithLabelValues(strconv.Itoa(int(opcode)), opcode.String(), er.String())
 }
 
 // Increment the HandlerErrors metric

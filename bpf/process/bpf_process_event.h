@@ -11,10 +11,79 @@
 #include "bpf_d_path.h"
 #include "bpf_tracing.h"
 #include "bpf_ktime.h"
+#include "config.h"
 
 #include "cgroup/cgtracker.h"
+#include "errmetrics.h"
 
 #define MATCH_BINARIES_PATH_MAX_LENGTH 256
+#define DEBUG_PROCESS(__fmt, ...)      DEBUG_AREA(BPF_AREA_PROCESS, __fmt, ##__VA_ARGS__)
+
+/* Find the current task's command-line arguments, excluding argv[0]. */
+FUNC_INLINE int
+read_task_args_source(struct task_struct *task, struct args_source *source)
+{
+	unsigned long arg_start, arg_end;
+	struct execve_heap *heap;
+	struct mm_struct *mm;
+	__u32 zero = 0;
+	long off;
+
+	source->start = 0;
+	source->len = 0;
+
+	with_errmetrics(probe_read, &mm, sizeof(mm), _(&task->mm));
+	if (!mm)
+		return 0;
+
+	with_errmetrics(probe_read, &arg_start, sizeof(arg_start), _(&mm->arg_start));
+	with_errmetrics(probe_read, &arg_end, sizeof(arg_end), _(&mm->arg_end));
+
+	if (!arg_start || !arg_end)
+		return 0;
+
+	/* Use the existing execve heap as scratch space to find argv[0]'s end. */
+	heap = map_lookup_elem(&execve_heap, &zero);
+	if (!heap)
+		return 0;
+
+	/* poor man's strlen */
+	off = probe_read_str(&heap->maxpath, 4096, (char *)arg_start);
+	if (off <= 0)
+		return 0;
+
+	arg_start += off;
+	if (arg_start > arg_end)
+		return 0;
+
+	source->start = arg_start;
+	source->len = arg_end - arg_start;
+	return 1;
+}
+
+#ifdef __LARGE_BPF_PROG
+FUNC_INLINE void
+copy_args(const struct args_source *source, struct args *args)
+{
+	__u64 source_start = source->start;
+	__u64 source_len = source->len;
+	__u32 len;
+
+	/* Reset the heap storage from leftovers. */
+	args->len = 0;
+
+	if (!source_start || !source_len)
+		return;
+
+	if (source_len > sizeof(args->buf))
+		len = sizeof(args->buf);
+	else
+		len = source_len;
+
+	if (with_errmetrics(probe_read, args->buf, len, (void *)source_start) >= 0)
+		args->len = len;
+}
+#endif
 
 FUNC_INLINE __u64 __get_auid(struct task_struct *t)
 {
@@ -136,7 +205,7 @@ get_current_subj_caps(struct msg_capabilities *msg, struct task_struct *task)
 	const struct cred *cred;
 
 	/* Get the task's subjective creds */
-	probe_read(&cred, sizeof(cred), _(&task->cred));
+	with_errmetrics(probe_read, &cred, sizeof(cred), _(&task->cred));
 	__get_caps(msg, cred);
 }
 
@@ -197,7 +266,7 @@ get_namespaces(struct msg_ns *msg, struct task_struct *task)
 	} else {
 		struct mnt_namespace___rhel7 *ns = (struct mnt_namespace___rhel7 *)_(nsp.mnt_ns);
 
-		probe_read(&msg->ipc_inum, sizeof(msg->ipc_inum),
+		probe_read(&msg->mnt_inum, sizeof(msg->mnt_inum),
 			   _(&ns->proc_inum));
 	}
 
@@ -262,7 +331,9 @@ get_namespaces(struct msg_ns *msg, struct task_struct *task)
 			probe_read(&msg->user_inum, sizeof(msg->user_inum),
 				   _(&user_ns->ns.inum));
 		} else {
-			msg->user_inum = 0;
+			// Since kernel 7.1 user_ns was dropped from mm_struct;
+			// read it from the task credentials instead.
+			msg->user_inum = BPF_CORE_READ(task, cred, user_ns, ns.inum);
 		}
 	}
 }
@@ -281,16 +352,22 @@ __event_get_current_cgroup_name(struct cgroup *cgrp, struct msg_k8s *kube)
 }
 
 /**
- * __event_get_cgroup_info() Collect cgroup info from current task.
- * @task: must be current task.
- * @msg: the msg_execve_event where to store collected information.
+ * __event_get_task_cgroup_info() Collect cgroup info from a task.
+ * @task: target task.
+ * @kube: the msg_k8s where to store collected information.
+ * @is_current: true if @task is the current task. Only then the
+ *   bpf_get_current_cgroup_id() helper can be used, otherwise the cgroup id
+ *   is read from the task cgroup.
  *
  * Checks the tg_conf_map BPF map for cgroup and runtime configurations then
- * collects cgroup information from current task. This allows to operate on
+ * collects cgroup information from @task. This allows to operate on
  * different machines and workflows.
+ *
+ * Return 0 on success, or a bitmask of EVENT_ERROR_* flags on failures.
+ *
  */
 FUNC_INLINE __u32
-__event_get_cgroup_info(struct task_struct *task, struct msg_k8s *kube)
+__event_get_task_cgroup_info(struct task_struct *task, struct msg_k8s *kube, bool is_current)
 {
 	__u64 cgrpfs_magic = 0;
 	int zero = 0, subsys_idx = 0;
@@ -299,7 +376,7 @@ __event_get_cgroup_info(struct task_struct *task, struct msg_k8s *kube)
 	__u32 flags = 0;
 
 	/* Clear cgroup info at the beginning, so if we return early we do not pass previous data */
-	memset(kube, 0, sizeof(struct msg_k8s));
+	__bpf_memset_builtin(kube, 0, sizeof(struct msg_k8s));
 
 	conf = map_lookup_elem(&tg_conf_map, &zero);
 	if (conf) {
@@ -310,10 +387,13 @@ __event_get_cgroup_info(struct task_struct *task, struct msg_k8s *kube)
 
 	cgrp = get_task_cgroup(task, cgrpfs_magic, subsys_idx, &flags);
 	if (!cgrp)
-		return 0;
+		return flags;
 
 	/* Collect event cgroup ID */
-	kube->cgrpid = __tg_get_current_cgroup_id(cgrp, cgrpfs_magic);
+	if (is_current)
+		kube->cgrpid = __tg_get_current_cgroup_id(cgrp, cgrpfs_magic);
+	else
+		kube->cgrpid = get_cgroup_id(cgrp);
 	if (kube->cgrpid)
 		kube->cgrp_tracker_id = cgrp_get_tracker_id(kube->cgrpid);
 	else
@@ -324,38 +404,100 @@ __event_get_cgroup_info(struct task_struct *task, struct msg_k8s *kube)
 	return flags;
 }
 
+/**
+ * __event_get_cgroup_info() Collect cgroup info from current task.
+ * @task: must be current task.
+ * @kube: the msg_k8s where to store collected information.
+ */
+FUNC_INLINE __u32
+__event_get_cgroup_info(struct task_struct *task, struct msg_k8s *kube)
+{
+	return __event_get_task_cgroup_info(task, kube, true);
+}
+
 FUNC_INLINE void
 set_in_init_tree(struct execve_map_value *curr, struct execve_map_value *parent)
 {
 	if (parent && parent->flags & EVENT_IN_INIT_TREE) {
 		curr->flags |= EVENT_IN_INIT_TREE;
-		DEBUG("%s: parent in init tree", __func__);
+		DEBUG_PROCESS("%s: parent in init tree", __func__);
 		return;
 	}
 
 	if (curr->nspid == 1) {
 		curr->flags |= EVENT_IN_INIT_TREE;
-		DEBUG("%s: nspid=1", __func__);
+		DEBUG_PROCESS("%s: nspid=1", __func__);
 	}
 }
 
 #ifdef __LARGE_BPF_PROG
+/* copy_exe_to_bin copies the executable path from a heap_exe into a binary
+ * struct. bin must have been zeroed by binary_reset() beforehand. Sets
+ * bin->path_length to the path length on success, or a negative value to
+ * signal that matchBinaries should treat the binary as unknown (basic.h's
+ * match_binaries() rejects such events).
+ */
+FUNC_INLINE void
+copy_exe_to_bin(struct heap_exe *exe, struct binary *bin)
+{
+	__u32 len = exe->len;
+	__u32 revlen;
+
+	if (len == 0 || len > BINARY_PATH_MAX_LEN) {
+		bin->path_length = -1;
+		return;
+	}
+
+	asm volatile("%[len] &= %1;\n"
+		     : [len] "+r"(len)
+		     : "i"(BINARY_PATH_MAX_LEN - 1));
+	bin->path_length = with_errmetrics(probe_read, bin->path, len, exe->buf);
+	if (bin->path_length == 0)
+		bin->path_length = len;
+
+	revlen = len > STRING_POSTFIX_MAX_LENGTH - 1 ? STRING_POSTFIX_MAX_LENGTH - 1 : len;
+	asm volatile("%[revlen] &= %1;\n"
+		     : [revlen] "+r"(revlen)
+		     : "i"(STRING_POSTFIX_MAX_LENGTH - 1));
+	with_errmetrics(probe_read, bin->end, revlen, exe->end);
+}
+
 FUNC_INLINE struct execve_map_value *
 event_find_curr_probe(struct msg_generic_kprobe *msg)
 {
 	struct task_struct *task = (struct task_struct *)get_current_task();
 	struct execve_map_value *curr;
+	struct args_source source;
 
 	curr = &msg->curr;
 	curr->key.pid = BPF_CORE_READ(task, tgid);
 	curr->key.ktime = tg_get_ktime();
+	/* msg lives in a percpu heap and may carry stale data from a prior
+	 * event. Reset the fields that aren't populated below so that
+	 * matchBinaries / matchCmdArgs / matchPid / EVENT_IN_INIT_TREE checks
+	 * don't observe leftovers from a previous invocation.
+	 */
+	curr->pkey.pid = 0;
+	curr->pkey.ktime = 0;
+	curr->flags = 0;
 	curr->nspid = get_task_pid_vnr_by_task(task);
+	curr->args.len = 0;
+	curr->args.pad = 0;
 
 	get_current_subj_caps(&curr->caps, task);
 	get_namespaces(&curr->ns, task);
 	set_in_init_tree(curr, NULL);
 
-	read_exe((struct task_struct *)get_current_task(), &msg->exe);
+	/* Populate bin from the task's exe path so matchBinaries selectors
+	 * can filter events for processes that are missing from execve_map
+	 * (e.g. processes started before Tetragon). Without this, bin->path
+	 * is empty and NotIn selectors incorrectly pass.
+	 */
+	binary_reset(&curr->bin);
+	read_exe(task, &msg->exe);
+	copy_exe_to_bin(&msg->exe, &curr->bin);
+	read_task_args_source(task, &source);
+	copy_args(&source, &curr->args);
 	return curr;
 }
 #else
@@ -367,11 +509,9 @@ event_find_curr_probe(struct msg_generic_kprobe *msg)
 #endif
 
 #ifdef __LARGE_BPF_PROG
-volatile const __u8 PARENTS_MAP_ENABLED;
-
 FUNC_INLINE void update_parents_map(struct msg_execve_event *event, struct execve_map_value *curr)
 {
-	if (PARENTS_MAP_ENABLED) {
+	if (CONFIG(PARENTS_MAP_ENABLED)) {
 		__u32 zero = 0;
 		struct binary *bin = map_lookup_elem(&tg_binary_heap, &zero);
 
@@ -379,13 +519,13 @@ FUNC_INLINE void update_parents_map(struct msg_execve_event *event, struct execv
 			// use current binary as parent binary if exec events is not preceded
 			// by clone, i.e. exec call was invoked in the same process.
 			if (!(event->process.flags & EVENT_CLONE)) {
-				memcpy(bin, &curr->bin, sizeof(curr->bin));
-				map_update_elem(&tg_parents_bin, &curr->key.pid, bin, BPF_ANY);
+				__bpf_memcpy_builtin(bin, &curr->bin, sizeof(curr->bin));
+				parents_bin_update(curr->key.pid, bin);
 			} else {
 				struct execve_map_value *parent = event_find_parent();
 
 				if (parent)
-					map_update_elem(&tg_parents_bin, &curr->key.pid, &parent->bin, BPF_ANY);
+					parents_bin_update(curr->key.pid, &parent->bin);
 			}
 		}
 	}

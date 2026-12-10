@@ -4,6 +4,7 @@
 package base
 
 import (
+	"github.com/cilium/tetragon/pkg/sensors"
 	"github.com/cilium/tetragon/pkg/sensors/program"
 )
 
@@ -14,12 +15,15 @@ var (
 		"ProcessMonitor",
 		"process__program",
 		"windows",
-	).SetPolicy(basePolicy)
+	).SetPolicy(sensors.BaseSensorName)
 
 	ProcessRingBufMap = program.MapBuilder("process_ringbuf", CreateProcess)
 	ProcessPidMap     = program.MapBuilder("process_map", CreateProcess)
 	ProcessCmdMap     = program.MapBuilder("command_map", CreateProcess)
 )
+
+// initExitProbe does nothing: Windows has no exit probe to select.
+func initExitProbe() {}
 
 func GetDefaultPrograms() []*program.Program {
 	progs := []*program.Program{
@@ -36,4 +40,10 @@ func GetDefaultMaps() []*program.Map {
 	}
 	return maps
 
+}
+
+// BPFProcScanEnabled returns false, the BPF process scan is only supported on
+// Linux.
+func BPFProcScanEnabled() bool {
+	return false
 }

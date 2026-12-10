@@ -18,6 +18,7 @@ import (
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/api/processapi"
+	"github.com/cilium/tetragon/pkg/build"
 	"github.com/cilium/tetragon/pkg/defaults"
 	"github.com/cilium/tetragon/pkg/grpc/exec"
 	"github.com/cilium/tetragon/pkg/option"
@@ -27,17 +28,15 @@ import (
 )
 
 func TestProcessManager_getPodInfo(t *testing.T) {
-	controller := true
+	build.SkipIfK8sDisabled(t)
 	podA := corev1.Pod{
-		ObjectMeta: v1.ObjectMeta{
-			Name:         "pod-a",
-			Namespace:    "namespace-a",
-			GenerateName: "test-workload-",
-			OwnerReferences: []v1.OwnerReference{
-				{
-					Name:       "test-workload",
-					Controller: &controller,
-				},
+		Name:         "pod-a",
+		Namespace:    "namespace-a",
+		GenerateName: "test-workload-",
+		OwnerReferences: []v1.OwnerReference{
+			{
+				Name:       "test-workload",
+				Controller: new(true),
 			},
 		},
 		Status: corev1.PodStatus{
@@ -60,7 +59,7 @@ func TestProcessManager_getPodInfo(t *testing.T) {
 	}
 
 	pods := []any{&podA}
-	err := process.InitCache(watcher.NewFakeK8sWatcher(pods), 10, defaults.DefaultProcessCacheGCInterval)
+	err := process.InitCache(t.Context(), watcher.NewFakeK8sWatcher(pods), 10, defaults.DefaultProcessCacheGCInterval)
 	require.NoError(t, err)
 	defer process.FreeCache()
 	pod := process.GetPodInfo("container-id-not-found", "", "", 0)
@@ -89,17 +88,15 @@ func TestProcessManager_getPodInfo(t *testing.T) {
 }
 
 func TestProcessManager_getPodInfoMaybeExecProbe(t *testing.T) {
-	controller := true
+	build.SkipIfK8sDisabled(t)
 	var podA = corev1.Pod{
-		ObjectMeta: v1.ObjectMeta{
-			Name:         "pod-a",
-			Namespace:    "namespace-a",
-			GenerateName: "test-workload-",
-			OwnerReferences: []v1.OwnerReference{
-				{
-					Name:       "test-workload",
-					Controller: &controller,
-				},
+		Name:         "pod-a",
+		Namespace:    "namespace-a",
+		GenerateName: "test-workload-",
+		OwnerReferences: []v1.OwnerReference{
+			{
+				Name:       "test-workload",
+				Controller: new(true),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -107,10 +104,8 @@ func TestProcessManager_getPodInfoMaybeExecProbe(t *testing.T) {
 				{
 					Name: "pod-a-container-a-name",
 					LivenessProbe: &corev1.Probe{
-						ProbeHandler: corev1.ProbeHandler{
-							Exec: &corev1.ExecAction{
-								Command: []string{"command", "arg-a", "arg-b"},
-							},
+						Exec: &corev1.ExecAction{
+							Command: []string{"command", "arg-a", "arg-b"},
 						},
 					},
 				},
@@ -126,7 +121,7 @@ func TestProcessManager_getPodInfoMaybeExecProbe(t *testing.T) {
 		},
 	}
 	pods := []any{&podA}
-	err := process.InitCache(watcher.NewFakeK8sWatcher(pods), 10, defaults.DefaultProcessCacheGCInterval)
+	err := process.InitCache(t.Context(), watcher.NewFakeK8sWatcher(pods), 10, defaults.DefaultProcessCacheGCInterval)
 	require.NoError(t, err)
 	defer process.FreeCache()
 	pod := process.GetPodInfo("aaaaaaa", "/bin/command", "arg-a arg-b", 1234)
@@ -147,7 +142,7 @@ func TestProcessManager_getPodInfoMaybeExecProbe(t *testing.T) {
 }
 
 func TestProcessManager_GetProcessExec(t *testing.T) {
-	err := process.InitCache(watcher.NewFakeK8sWatcher(nil), 10, defaults.DefaultProcessCacheGCInterval)
+	err := process.InitCache(t.Context(), watcher.NewFakeK8sWatcher(nil), 10, defaults.DefaultProcessCacheGCInterval)
 	require.NoError(t, err)
 	defer process.FreeCache()
 	var wg sync.WaitGroup
@@ -158,11 +153,12 @@ func TestProcessManager_GetProcessExec(t *testing.T) {
 		context.Background(),
 		&wg,
 		nil,
-		&rthooks.Runner{})
+		&rthooks.Runner{},
+		nil)
 	require.NoError(t, err)
 	pi := &exec.MsgExecveEventUnix{
-		Unix: &processapi.MsgExecveEventUnix{
-			Msg: &processapi.MsgExecveEvent{
+		Unix: processapi.MsgExecveEventUnix{
+			Msg: processapi.MsgExecveEvent{
 				Common: processapi.MsgCommon{
 					Ktime: 1234,
 				},

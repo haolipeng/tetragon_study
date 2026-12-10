@@ -12,6 +12,14 @@
     - [ProcessPrivilegesChanged](#tetragon-ProcessPrivilegesChanged)
     - [SecureBitsType](#tetragon-SecureBitsType)
   
+- [tetragon/eventlogservice.proto](#tetragon_eventlogservice-proto)
+    - [GetEventLogParamsRequest](#tetragon-GetEventLogParamsRequest)
+    - [GetEventLogParamsResponse](#tetragon-GetEventLogParamsResponse)
+    - [SetEventLogParamsRequest](#tetragon-SetEventLogParamsRequest)
+    - [SetEventLogParamsResponse](#tetragon-SetEventLogParamsResponse)
+  
+    - [EventLogService](#tetragon-EventLogService)
+  
 - [tetragon/tetragon.proto](#tetragon_tetragon-proto)
     - [BinaryProperties](#tetragon-BinaryProperties)
     - [Capabilities](#tetragon-Capabilities)
@@ -32,6 +40,7 @@
     - [KprobeBpfProg](#tetragon-KprobeBpfProg)
     - [KprobeCapability](#tetragon-KprobeCapability)
     - [KprobeCred](#tetragon-KprobeCred)
+    - [KprobeError](#tetragon-KprobeError)
     - [KprobeFile](#tetragon-KprobeFile)
     - [KprobeLinuxBinprm](#tetragon-KprobeLinuxBinprm)
     - [KprobeNetDev](#tetragon-KprobeNetDev)
@@ -40,6 +49,7 @@
     - [KprobeSkb](#tetragon-KprobeSkb)
     - [KprobeSock](#tetragon-KprobeSock)
     - [KprobeSockaddr](#tetragon-KprobeSockaddr)
+    - [KprobeSockaddrUn](#tetragon-KprobeSockaddrUn)
     - [KprobeTruncatedBytes](#tetragon-KprobeTruncatedBytes)
     - [KprobeUserNamespace](#tetragon-KprobeUserNamespace)
     - [Mount](#tetragon-Mount)
@@ -73,8 +83,6 @@
     - [TaintedBitsType](#tetragon-TaintedBitsType)
   
 - [tetragon/events.proto](#tetragon_events-proto)
-    - [AggregationInfo](#tetragon-AggregationInfo)
-    - [AggregationOptions](#tetragon-AggregationOptions)
     - [CapFilter](#tetragon-CapFilter)
     - [CapFilterSet](#tetragon-CapFilterSet)
     - [FieldFilter](#tetragon-FieldFilter)
@@ -89,12 +97,6 @@
     - [EventType](#tetragon-EventType)
     - [FieldFilterAction](#tetragon-FieldFilterAction)
     - [ThrottleType](#tetragon-ThrottleType)
-  
-- [tetragon/stack.proto](#tetragon_stack-proto)
-    - [StackAddress](#tetragon-StackAddress)
-    - [StackTrace](#tetragon-StackTrace)
-    - [StackTraceLabel](#tetragon-StackTraceLabel)
-    - [StackTraceNode](#tetragon-StackTraceNode)
   
 - [tetragon/sensors.proto](#tetragon_sensors-proto)
     - [AddTracingPolicyRequest](#tetragon-AddTracingPolicyRequest)
@@ -115,10 +117,16 @@
     - [EnableTracingPolicyResponse](#tetragon-EnableTracingPolicyResponse)
     - [GetDebugRequest](#tetragon-GetDebugRequest)
     - [GetDebugResponse](#tetragon-GetDebugResponse)
-    - [GetStackTraceTreeRequest](#tetragon-GetStackTraceTreeRequest)
-    - [GetStackTraceTreeResponse](#tetragon-GetStackTraceTreeResponse)
+    - [GetInfoRequest](#tetragon-GetInfoRequest)
+    - [GetInfoResponse](#tetragon-GetInfoResponse)
+    - [GetInfoResponse.BuildInfo](#tetragon-GetInfoResponse-BuildInfo)
+    - [GetInfoResponse.ConfVal](#tetragon-GetInfoResponse-ConfVal)
+    - [GetInfoResponse.Probe](#tetragon-GetInfoResponse-Probe)
     - [GetVersionRequest](#tetragon-GetVersionRequest)
     - [GetVersionResponse](#tetragon-GetVersionResponse)
+    - [HookStatus](#tetragon-HookStatus)
+    - [ListDomainsRequest](#tetragon-ListDomainsRequest)
+    - [ListDomainsResponse](#tetragon-ListDomainsResponse)
     - [ListSensorsRequest](#tetragon-ListSensorsRequest)
     - [ListSensorsResponse](#tetragon-ListSensorsResponse)
     - [ListTracingPoliciesRequest](#tetragon-ListTracingPoliciesRequest)
@@ -131,10 +139,12 @@
     - [SetDebugRequest](#tetragon-SetDebugRequest)
     - [SetDebugResponse](#tetragon-SetDebugResponse)
     - [TracingPolicyActionCounters](#tetragon-TracingPolicyActionCounters)
+    - [TracingPolicySelectorActionCounters](#tetragon-TracingPolicySelectorActionCounters)
     - [TracingPolicyStats](#tetragon-TracingPolicyStats)
     - [TracingPolicyStatus](#tetragon-TracingPolicyStatus)
   
     - [ConfigFlag](#tetragon-ConfigFlag)
+    - [HookState](#tetragon-HookState)
     - [LogLevel](#tetragon-LogLevel)
     - [TracingPolicyMode](#tetragon-TracingPolicyMode)
     - [TracingPolicyState](#tetragon-TracingPolicyState)
@@ -346,6 +356,87 @@ Reasons of why the process privileges changed.
  
 
  
+
+ 
+
+
+
+<a name="tetragon_eventlogservice-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## tetragon/eventlogservice.proto
+
+
+
+<a name="tetragon-GetEventLogParamsRequest"></a>
+
+### GetEventLogParamsRequest
+
+
+
+
+
+
+
+<a name="tetragon-GetEventLogParamsResponse"></a>
+
+### GetEventLogParamsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| max_size | [int32](#int32) |  |  |
+| rotation_interval | [string](#string) |  |  |
+| max_backups | [int32](#int32) |  |  |
+
+
+
+
+
+
+<a name="tetragon-SetEventLogParamsRequest"></a>
+
+### SetEventLogParamsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| max_size | [int32](#int32) | optional |  |
+| rotation_interval | [string](#string) | optional |  |
+| max_backups | [int32](#int32) | optional |  |
+
+
+
+
+
+
+<a name="tetragon-SetEventLogParamsResponse"></a>
+
+### SetEventLogParamsResponse
+
+
+
+
+
+
+ 
+
+ 
+
+ 
+
+
+<a name="tetragon-EventLogService"></a>
+
+### EventLogService
+
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| SetEventLogParams | [SetEventLogParamsRequest](#tetragon-SetEventLogParamsRequest) | [SetEventLogParamsResponse](#tetragon-SetEventLogParamsResponse) |  |
+| GetEventLogParams | [GetEventLogParamsRequest](#tetragon-GetEventLogParamsRequest) | [GetEventLogParamsResponse](#tetragon-GetEventLogParamsResponse) |  |
 
  
 
@@ -627,6 +718,8 @@ Environment variable
 | syscall_id | [SyscallId](#tetragon-SyscallId) |  |  |
 | sockaddr_arg | [KprobeSockaddr](#tetragon-KprobeSockaddr) |  |  |
 | bpf_prog_arg | [KprobeBpfProg](#tetragon-KprobeBpfProg) |  |  |
+| error_arg | [KprobeError](#tetragon-KprobeError) |  |  |
+| sockaddrun_arg | [KprobeSockaddrUn](#tetragon-KprobeSockaddrUn) |  |  |
 | label | [string](#string) |  |  |
 
 
@@ -714,6 +807,21 @@ Environment variable
 | permitted | [CapabilitiesType](#tetragon-CapabilitiesType) | repeated |  |
 | effective | [CapabilitiesType](#tetragon-CapabilitiesType) | repeated |  |
 | inheritable | [CapabilitiesType](#tetragon-CapabilitiesType) | repeated |  |
+
+
+
+
+
+
+<a name="tetragon-KprobeError"></a>
+
+### KprobeError
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| Message | [string](#string) |  |  |
 
 
 
@@ -869,6 +977,22 @@ Environment variable
 | family | [string](#string) |  |  |
 | addr | [string](#string) |  |  |
 | port | [uint32](#uint32) |  |  |
+
+
+
+
+
+
+<a name="tetragon-KprobeSockaddrUn"></a>
+
+### KprobeSockaddrUn
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| family | [string](#string) |  |  |
+| path | [string](#string) |  |  |
 
 
 
@@ -1234,6 +1358,7 @@ loader sensor event triggered for loaded binary/library
 | ref_ctr_offset | [uint64](#uint64) |  | uprobe ref_ctr_offset |
 | action | [KprobeAction](#tetragon-KprobeAction) |  | Action performed when the uprobe hook matched. |
 | data | [KprobeArgument](#tetragon-KprobeArgument) | repeated | Data definition of the observed uprobe. |
+| user_stack_trace | [StackTraceEntry](#tetragon-StackTraceEntry) | repeated | User-mode stack trace to the call. |
 
 
 
@@ -1404,6 +1529,7 @@ User records
 | HEALTH_STATUS_RUNNING | 1 |  |
 | HEALTH_STATUS_STOPPED | 2 |  |
 | HEALTH_STATUS_ERROR | 3 |  |
+| HEALTH_STATUS_INITIALIZING | 4 |  |
 
 
 
@@ -1428,11 +1554,11 @@ User records
 | ---- | ------ | ----------- |
 | KPROBE_ACTION_UNKNOWN | 0 | Unknown action |
 | KPROBE_ACTION_POST | 1 | Post action creates an event (default action). |
-| KPROBE_ACTION_FOLLOWFD | 2 | Post action creates a mapping between file descriptors and file names. |
+| KPROBE_ACTION_FOLLOWFD | 2 | Post action creates a mapping between file descriptors and file names. Deprecated and no more supported. |
 | KPROBE_ACTION_SIGKILL | 3 | Sigkill action synchronously terminates the process. |
-| KPROBE_ACTION_UNFOLLOWFD | 4 | Post action removes a mapping between file descriptors and file names. |
+| KPROBE_ACTION_UNFOLLOWFD | 4 | Post action removes a mapping between file descriptors and file names. Deprecated and no more supported. |
 | KPROBE_ACTION_OVERRIDE | 5 | Override action modifies the return value of the call. |
-| KPROBE_ACTION_COPYFD | 6 | Post action dupplicates a mapping between file descriptors and file names. |
+| KPROBE_ACTION_COPYFD | 6 | Post action dupplicates a mapping between file descriptors and file names. Deprecated and no more supported. |
 | KPROBE_ACTION_GETURL | 7 | GetURL action issue an HTTP Get request against an URL from userspace. |
 | KPROBE_ACTION_DNSLOOKUP | 8 | GetURL action issue a DNS lookup against an URL from userspace. |
 | KPROBE_ACTION_NOPOST | 9 | NoPost action suppresses the transmission of the event to userspace. |
@@ -1442,6 +1568,7 @@ User records
 | KPROBE_ACTION_NOTIFYENFORCER | 13 | NotifyEnforcer action notifies enforcer sensor. |
 | KPROBE_ACTION_CLEANUPENFORCERNOTIFICATION | 14 | CleanupEnforcerNotification action cleanups any state left by NotifyEnforcer |
 | KPROBE_ACTION_SET | 15 | Set action sets first USDT argument |
+| KPROBE_ACTION_UPDATE_STATE | 16 | UpdateState action updates a policy state variable. |
 
 
 
@@ -1475,37 +1602,6 @@ Tainted bits to indicate if the kernel was tainted. For further details: https:/
 <p align="right"><a href="#top">Top</a></p>
 
 ## tetragon/events.proto
-
-
-
-<a name="tetragon-AggregationInfo"></a>
-
-### AggregationInfo
-AggregationInfo contains information about aggregation results.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| count | [uint64](#uint64) |  | Total count of events in this aggregation time window. |
-
-
-
-
-
-
-<a name="tetragon-AggregationOptions"></a>
-
-### AggregationOptions
-AggregationOptions defines configuration options for aggregating events.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| window_size | [google.protobuf.Duration](#google-protobuf-Duration) |  | Aggregation window size. Defaults to 15 seconds if this field is not set. |
-| channel_buffer_size | [uint64](#uint64) |  | Size of the buffer for the aggregator to receive incoming events. If the buffer becomes full, the aggregator will log a warning and start dropping incoming events. |
-
-
-
 
 
 
@@ -1608,7 +1704,6 @@ Capability set to filter over. NOTE: you may specify only ONE set here.
 | ----- | ---- | ----- | ----------- |
 | allow_list | [Filter](#tetragon-Filter) | repeated | allow_list specifies a list of filters to apply to only return certain events. If multiple filters are specified, at least one of them has to match for an event to be included in the results. |
 | deny_list | [Filter](#tetragon-Filter) | repeated | deny_list specifies a list of filters to apply to exclude certain events from the results. If multiple filters are specified, at least one of them has to match for an event to be excluded. If both allow_list and deny_list are specified, the results contain the set difference allow_list - deny_list. |
-| aggregation_options | [AggregationOptions](#tetragon-AggregationOptions) |  | aggregation_options configures aggregation options for this request. If this field is not set, responses will not be aggregated. Note that currently only process_accept and process_connect events are aggregated. Other events remain unaggregated. |
 | field_filters | [FieldFilter](#tetragon-FieldFilter) | repeated | Fields to include or exclude for events in the GetEventsResponse. Omitting this field implies that all fields will be included. Exclusion always takes precedence over inclusion in the case of conflicts. |
 
 
@@ -1636,8 +1731,7 @@ Capability set to filter over. NOTE: you may specify only ONE set here.
 | test | [Test](#tetragon-Test) |  |  |
 | rate_limit_info | [RateLimitInfo](#tetragon-RateLimitInfo) |  |  |
 | node_name | [string](#string) |  | Name of the node where this event was observed. |
-| time | [google.protobuf.Timestamp](#google-protobuf-Timestamp) |  | Timestamp at which this event was observed. For an aggregated response, this field to set to the timestamp at which the event was observed for the first time in a given aggregation time window. |
-| aggregation_info | [AggregationInfo](#tetragon-AggregationInfo) |  | aggregation_info contains information about aggregation results. This field is set only for aggregated responses. |
+| time | [google.protobuf.Timestamp](#google-protobuf-Timestamp) |  | Timestamp at which this event was observed. |
 | cluster_name | [string](#string) |  | Name of the cluster where this event was observed. |
 | node_labels | [GetEventsResponse.NodeLabelsEntry](#tetragon-GetEventsResponse-NodeLabelsEntry) | repeated | Labels associated with the node where this event was observed. |
 
@@ -1704,6 +1798,7 @@ Capability set to filter over. NOTE: you may specify only ONE set here.
 | match | [Filter](#tetragon-Filter) | repeated | **Deprecated.** Deprecated, do not use. |
 | redact | [string](#string) | repeated | RE2 regular expressions to use for redaction. Strings inside capture groups are redacted. |
 | binary_regex | [string](#string) | repeated | RE2 regular expression to match binary name. If supplied, redactions will only be applied to matching processes. |
+| redact_str | [string](#string) |  | Optional replacement string for redacted content. Defaults to &#34;*****&#34; if not specified. |
 
 
 
@@ -1769,87 +1864,6 @@ Determines the behavior of a field filter
 
 
 
-<a name="tetragon_stack-proto"></a>
-<p align="right"><a href="#top">Top</a></p>
-
-## tetragon/stack.proto
-
-
-
-<a name="tetragon-StackAddress"></a>
-
-### StackAddress
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| address | [uint64](#uint64) |  |  |
-| symbol | [string](#string) |  |  |
-
-
-
-
-
-
-<a name="tetragon-StackTrace"></a>
-
-### StackTrace
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| addresses | [StackAddress](#tetragon-StackAddress) | repeated |  |
-
-
-
-
-
-
-<a name="tetragon-StackTraceLabel"></a>
-
-### StackTraceLabel
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| key | [string](#string) |  |  |
-| count | [uint64](#uint64) |  |  |
-
-
-
-
-
-
-<a name="tetragon-StackTraceNode"></a>
-
-### StackTraceNode
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| address | [StackAddress](#tetragon-StackAddress) |  |  |
-| count | [uint64](#uint64) |  |  |
-| labels | [StackTraceLabel](#tetragon-StackTraceLabel) | repeated |  |
-| children | [StackTraceNode](#tetragon-StackTraceNode) | repeated |  |
-
-
-
-
-
- 
-
- 
-
- 
-
- 
-
-
-
 <a name="tetragon_sensors-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -1866,6 +1880,7 @@ Determines the behavior of a field filter
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | yaml | [string](#string) |  |  |
+| domain | [string](#string) |  |  |
 
 
 
@@ -1894,6 +1909,7 @@ Determines the behavior of a field filter
 | namespace | [string](#string) |  |  |
 | enable | [bool](#bool) | optional |  |
 | mode | [TracingPolicyMode](#tetragon-TracingPolicyMode) | optional |  |
+| domain | [string](#string) |  |  |
 
 
 
@@ -1920,6 +1936,7 @@ Determines the behavior of a field filter
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  |  |
 | namespace | [string](#string) |  |  |
+| domain | [string](#string) |  |  |
 
 
 
@@ -1971,6 +1988,7 @@ Determines the behavior of a field filter
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  |  |
 | namespace | [string](#string) |  |  |
+| domain | [string](#string) |  |  |
 
 
 
@@ -2053,6 +2071,7 @@ Determines the behavior of a field filter
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  |  |
 | namespace | [string](#string) |  |  |
+| domain | [string](#string) |  |  |
 
 
 
@@ -2102,30 +2121,79 @@ Determines the behavior of a field filter
 
 
 
-<a name="tetragon-GetStackTraceTreeRequest"></a>
+<a name="tetragon-GetInfoRequest"></a>
 
-### GetStackTraceTreeRequest
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| name | [string](#string) |  |  |
+### GetInfoRequest
 
 
 
 
 
 
-<a name="tetragon-GetStackTraceTreeResponse"></a>
 
-### GetStackTraceTreeResponse
+<a name="tetragon-GetInfoResponse"></a>
+
+### GetInfoResponse
 
 
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| root | [StackTraceNode](#tetragon-StackTraceNode) |  |  |
+| version | [string](#string) |  | version is the version of the agent tetragon (same as GetVersionResponse()) |
+| name | [string](#string) |  | name is the name of the agent |
+| probes | [GetInfoResponse.Probe](#tetragon-GetInfoResponse-Probe) | repeated | probes is a list of kernel features that have been probed by the agent |
+| conf | [GetInfoResponse.ConfVal](#tetragon-GetInfoResponse-ConfVal) | repeated | conf is the agent configuration |
+| build | [GetInfoResponse.BuildInfo](#tetragon-GetInfoResponse-BuildInfo) |  | build is the agent build information |
+
+
+
+
+
+
+<a name="tetragon-GetInfoResponse-BuildInfo"></a>
+
+### GetInfoResponse.BuildInfo
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| go_version | [string](#string) |  |  |
+| commit | [string](#string) |  |  |
+| time | [string](#string) |  |  |
+| modified | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="tetragon-GetInfoResponse-ConfVal"></a>
+
+### GetInfoResponse.ConfVal
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [google.protobuf.Any](#google-protobuf-Any) |  |  |
+
+
+
+
+
+
+<a name="tetragon-GetInfoResponse-Probe"></a>
+
+### GetInfoResponse.Probe
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| Name | [string](#string) |  |  |
+| Enabled | [google.protobuf.BoolValue](#google-protobuf-BoolValue) |  |  |
 
 
 
@@ -2151,6 +2219,49 @@ Determines the behavior of a field filter
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | version | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="tetragon-HookStatus"></a>
+
+### HookStatus
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| section | [string](#string) |  | hook&#39;s section within the policy |
+| state | [HookState](#tetragon-HookState) |  | hook state |
+| hook_description | [string](#string) |  | description of hook |
+| hook_idx | [uint32](#uint32) |  | the index at which this hook is configured within its section |
+
+
+
+
+
+
+<a name="tetragon-ListDomainsRequest"></a>
+
+### ListDomainsRequest
+
+
+
+
+
+
+
+<a name="tetragon-ListDomainsResponse"></a>
+
+### ListDomainsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| domains | [string](#string) | repeated |  |
 
 
 
@@ -2186,6 +2297,11 @@ Determines the behavior of a field filter
 
 ### ListTracingPoliciesRequest
 
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| domain | [string](#string) |  | domain to be listed; empty to list all domains |
 
 
 
@@ -2330,6 +2446,28 @@ Determines the behavior of a field filter
 | monitor_override | [uint64](#uint64) |  | number of return overrides that did not occur because the policy was in monitor mode |
 | notify_enforcer | [uint64](#uint64) |  | number of enforcer notifications triggered from the policy |
 | monitor_notify_enforcer | [uint64](#uint64) |  | number of enforcer notifications that did not occur because the policy was in monitor mode |
+| set | [uint64](#uint64) |  | number of set actions triggered from the policy |
+| monitor_set | [uint64](#uint64) |  | number of set actions that did not occur because the policy was in monitor mode |
+| nopost | [uint64](#uint64) |  | number of events suppressed by NoPost actions |
+
+
+
+
+
+
+<a name="tetragon-TracingPolicySelectorActionCounters"></a>
+
+### TracingPolicySelectorActionCounters
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| hook | [string](#string) |  | hook is the policy hook that owns the selector |
+| hook_index | [google.protobuf.UInt32Value](#google-protobuf-UInt32Value) |  | hook_index is the hook index withing a policy |
+| selector_index | [google.protobuf.UInt32Value](#google-protobuf-UInt32Value) |  | selector_index is the selector index within the hook |
+| action_counters | [TracingPolicyActionCounters](#tetragon-TracingPolicyActionCounters) |  | action counters for the selector |
+| selector_label | [string](#string) |  | selector_label is an optional user-provided selector label |
 
 
 
@@ -2345,6 +2483,7 @@ Determines the behavior of a field filter
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | action_counters | [TracingPolicyActionCounters](#tetragon-TracingPolicyActionCounters) |  |  |
+| selector_action_counters | [TracingPolicySelectorActionCounters](#tetragon-TracingPolicySelectorActionCounters) | repeated |  |
 
 
 
@@ -2371,6 +2510,8 @@ Determines the behavior of a field filter
 | kernel_memory_bytes | [uint64](#uint64) |  | the amount of kernel memory in bytes used by policy&#39;s sensors non-shared BPF maps (memlock) |
 | mode | [TracingPolicyMode](#tetragon-TracingPolicyMode) |  | current mode of the tracing policy |
 | stats | [TracingPolicyStats](#tetragon-TracingPolicyStats) | optional | stats of the tracing policy |
+| domain | [string](#string) |  | domain of the policy |
+| hook_statuses | [HookStatus](#tetragon-HookStatus) | repeated | status of policy&#39;s hooks |
 
 
 
@@ -2388,6 +2529,21 @@ For now, we only want to support debug-related config flags to be configurable.
 | ---- | ------ | ----------- |
 | CONFIG_FLAG_LOG_LEVEL | 0 |  |
 | CONFIG_FLAG_DUMP_PROCESS_CACHE | 1 |  |
+
+
+
+<a name="tetragon-HookState"></a>
+
+### HookState
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| STATUS_UNSPECIFIED | 0 | unknown or unspecified state |
+| STATUS_LOADED | 1 | probe was loaded |
+| STATUS_DIGEST_REJECTED | 2 | probe was not loaded due to digest mismatch |
+| STATUS_CALL_NOT_FOUND | 3 | probe was not loaded due to call was not found |
+| STATUS_PARTIAL_CALL_NOT_FOUND | 4 | probe was partially loaded due to call not found |
 
 
 
@@ -2436,6 +2592,8 @@ For now, we only want to support debug-related config flags to be configurable.
 | TP_STATE_ERROR | 4 | failed during lifetime |
 | TP_STATE_LOADING | 5 | in the process of loading |
 | TP_STATE_UNLOADING | 6 | in the process of unloading |
+| TP_STATE_SKIPPED | 7 | tracked but not loaded on this node, e.g. its nodeSelector does not match |
+| TP_STATE_PARTIALLY_ENABLED | 8 | some hooks were not loaded |
 
 
  
@@ -2462,8 +2620,9 @@ For now, we only want to support debug-related config flags to be configurable.
 | EnableSensor | [EnableSensorRequest](#tetragon-EnableSensorRequest) | [EnableSensorResponse](#tetragon-EnableSensorResponse) |  |
 | DisableSensor | [DisableSensorRequest](#tetragon-DisableSensorRequest) | [DisableSensorResponse](#tetragon-DisableSensorResponse) |  |
 | RemoveSensor | [RemoveSensorRequest](#tetragon-RemoveSensorRequest) | [RemoveSensorResponse](#tetragon-RemoveSensorResponse) |  |
-| GetStackTraceTree | [GetStackTraceTreeRequest](#tetragon-GetStackTraceTreeRequest) | [GetStackTraceTreeResponse](#tetragon-GetStackTraceTreeResponse) |  |
+| ListDomains | [ListDomainsRequest](#tetragon-ListDomainsRequest) | [ListDomainsResponse](#tetragon-ListDomainsResponse) |  |
 | GetVersion | [GetVersionRequest](#tetragon-GetVersionRequest) | [GetVersionResponse](#tetragon-GetVersionResponse) |  |
+| GetInfo | [GetInfoRequest](#tetragon-GetInfoRequest) | [GetInfoResponse](#tetragon-GetInfoResponse) |  |
 | RuntimeHook | [RuntimeHookRequest](#tetragon-RuntimeHookRequest) | [RuntimeHookResponse](#tetragon-RuntimeHookResponse) |  |
 | GetDebug | [GetDebugRequest](#tetragon-GetDebugRequest) | [GetDebugResponse](#tetragon-GetDebugResponse) |  |
 | SetDebug | [SetDebugRequest](#tetragon-SetDebugRequest) | [SetDebugResponse](#tetragon-SetDebugResponse) |  |

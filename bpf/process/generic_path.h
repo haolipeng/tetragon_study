@@ -34,9 +34,9 @@ FUNC_INLINE long path_init(void *ctx, struct generic_path *gp, struct bpf_map_de
 	struct dentry *dentry;
 	struct fs_struct *fs;
 	char *buffer, *buf;
-	int zero = 0, buflen = MAX_BUF_LEN;
+	int buflen = MAX_BUF_LEN;
 
-	buffer = map_lookup_elem(&buffer_heap_map, &zero);
+	buffer = buffer_heap_map_get();
 	if (!buffer)
 		return 0;
 
@@ -84,9 +84,8 @@ FUNC_INLINE long path_work(void *ctx, struct generic_path *gp, struct bpf_map_de
 		.mnt = gp->mnt,
 	};
 	char *buffer;
-	int zero = 0;
 
-	buffer = map_lookup_elem(&buffer_heap_map, &zero);
+	buffer = buffer_heap_map_get();
 	if (!buffer)
 		return 0;
 
@@ -119,9 +118,9 @@ FUNC_INLINE long path_work(void *ctx, struct generic_path *gp, struct bpf_map_de
 FUNC_INLINE long generic_path(void *ctx, struct bpf_map_def *tailcals)
 {
 	struct msg_generic_kprobe *e;
-	int zero = 0;
+	heap_key_t key = heap_key();
 
-	e = map_lookup_elem(&process_call_heap, &zero);
+	e = map_lookup_elem(&process_call_heap, &key);
 	if (!e)
 		return 0;
 
@@ -139,6 +138,9 @@ FUNC_INLINE void generic_path_init(struct msg_generic_kprobe *e)
 {
 	e->path.state = STATE_INIT;
 }
+
+FUNC_INLINE long write_arg_status(struct msg_generic_kprobe *e, unsigned long offset,
+				  arg_status_t status);
 
 /*
  * The path offload is plugged in roughly as follows:
@@ -173,9 +175,10 @@ FUNC_INLINE long generic_path_offload(void *ctx, long ty, unsigned long arg,
 	struct generic_path *gp;
 	const struct path *path;
 	char *args, *buffer, *buf;
-	int zero = 0;
+	heap_key_t key = heap_key();
+	int ret;
 
-	e = map_lookup_elem(&process_call_heap, &zero);
+	e = map_lookup_elem(&process_call_heap, &key);
 	if (!e)
 		return 0;
 
@@ -192,14 +195,27 @@ FUNC_INLINE long generic_path_offload(void *ctx, long ty, unsigned long arg,
 	/* initialize for next argument */
 	generic_path_init(e);
 
-	buffer = map_lookup_elem(&buffer_heap_map, &zero);
+	buffer = buffer_heap_map_get();
 	if (!buffer)
 		return 0;
 
-	e->argsoff[index & MAX_SELECTORS_MASK] = orig_off;
+	orig_off = write_arg_status(e, orig_off, e->arg_status[index & MAX_POSSIBLE_ARGS_MASK]);
+	e->argsoff[index & MAX_POSSIBLE_ARGS_MASK] = orig_off;
+
+	if (!is_arg_ok(e, index))
+		return sizeof(arg_status_t);
+
 	args = args_off(e, orig_off);
 	buf = get_buf(buffer, gp->off);
-	return store_path(args, buf, gp->path, MAX_BUF_LEN - gp->off - 1, 0);
+	ret = store_path(args, buf, gp->path, MAX_BUF_LEN - gp->off - 1, 0);
+	if (ret < 0) {
+		/* update the arg status to reflect the detected fault */
+		e->arg_status[index & MAX_POSSIBLE_ARGS_MASK] = -1;
+		write_arg_status(e, orig_off - sizeof(arg_status_t), e->arg_status[index & MAX_POSSIBLE_ARGS_MASK]);
+		return sizeof(arg_status_t);
+	} else {
+		return ret + sizeof(arg_status_t);
+	}
 }
 
 FUNC_INLINE bool should_offload_path(long type)
@@ -210,6 +226,7 @@ FUNC_INLINE bool should_offload_path(long type)
 	case path_ty:
 	case dentry_type:
 	case linux_binprm_type:
+	case fd_ty:
 		return true;
 	}
 	return false;

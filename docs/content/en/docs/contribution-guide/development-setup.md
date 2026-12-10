@@ -116,6 +116,39 @@ Verify that Tetragon is installed by running:
 kubectl get pods -n tetragon
 ```
 
+## Working on the nok8s build
+
+Building the nok8s version of tetragon relies on setting the `nok8s` tag in builds. This means that
+editor or IDE would need to be configured appropriately so that features such as "goto-definition"
+operate in the full build.
+
+You can find some configuration examples below.
+
+{{< tabpane text=true >}}
+{{% tab vim %}}
+
+For neovim lsp, you can use:
+
+```lua
+vim.lsp.config.gopls = {
+  cmd =     { "gopls" },
+  cmd_env = {GOFLAGS = "-tags=nok8s"}
+}
+```
+
+For `fatih/vim-go`, you can use:
+
+```vim
+let g:go_build_tags = 'nok8s'
+```
+
+There is also the `:GoBuildTags` convenience command to change or remove build
+tags.
+
+{{% /tab %}}
+{{< /tabpane >}}
+
+
 ## Local Development with Apple Silicon Mac
 
 Use [Lima](https://lima-vm.io/) to create a Linux VM if you are using a Mac with
@@ -156,6 +189,53 @@ You can now build Tetragon in your VM:
 ```shell
 make -j3 tetragon-bpf tetragon tetra
 ```
+
+## Development container
+
+As an alternative to the setup above, `contrib/devcontainer` holds a
+[devcontainer](https://containers.dev/) configuration that provides a
+pre-configured development environment with all required tooling (Go,
+Clang/LLVM, bpftool, golangci-lint, etc.).
+
+### VS Code
+
+1. Install the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers).
+2. VS Code does not find the configuration under `contrib/`, so link it from
+   the repository root:
+   ```shell
+   ln -s contrib/devcontainer .devcontainer
+   ```
+3. Open the Tetragon repository in VS Code.
+4. When prompted, click **Reopen in Container** (or run the command
+   `Dev Containers: Reopen in Container`).
+5. The container will build and automatically compile BPF programs and Go
+   binaries on first start.
+
+### CLI (devcontainer CLI)
+
+```shell
+devcontainer up --workspace-folder . --config contrib/devcontainer/devcontainer.json
+devcontainer exec --workspace-folder . --config contrib/devcontainer/devcontainer.json bash
+```
+
+### What's included
+
+The devcontainer runs a Debian-based image with:
+
+- Go matching the version in `go.mod`
+- Clang/LLVM 22 for BPF compilation (`LOCAL_CLANG=1`)
+- bpftool, golangci-lint, gops
+- kubectl, helm, kind for Kubernetes development
+- Docker-outside-of-Docker for building container images
+
+The container runs in privileged mode with kernel mounts (`/sys/kernel/debug`,
+`/sys/fs/bpf`, `/lib/modules`) for eBPF development and testing.
+
+{{< note >}}
+The devcontainer requires a Linux host (or a Linux VM on macOS) with a
+BTF-enabled kernel (5.0+). Docker Desktop on macOS and Windows provides a
+suitable Linux kernel.
+{{< /note >}}
 
 ## What's next
 

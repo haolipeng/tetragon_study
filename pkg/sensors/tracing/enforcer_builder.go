@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Tetragon
 
-//go:build !windows
+//go:build !windows && !nok8s
 
 package tracing
 
@@ -11,7 +11,6 @@ import (
 	"log"
 	"strconv"
 
-	k8sv1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/cilium/tetragon/pkg/k8s/apis/cilium.io/v1alpha1"
@@ -45,14 +44,12 @@ func (ksb *EnforcerSpecBuilder) WithKill(sig uint32) *EnforcerSpecBuilder {
 }
 
 func (ksb *EnforcerSpecBuilder) WithMultiKprobe() *EnforcerSpecBuilder {
-	multi := true
-	ksb.multiKprobe = &multi
+	ksb.multiKprobe = new(true)
 	return ksb
 }
 
 func (ksb *EnforcerSpecBuilder) WithoutMultiKprobe() *EnforcerSpecBuilder {
-	multi := false
-	ksb.multiKprobe = &multi
+	ksb.multiKprobe = new(false)
 	return ksb
 }
 
@@ -104,7 +101,6 @@ func (ksb *EnforcerSpecBuilder) MustYAML() string {
 }
 
 func (ksb *EnforcerSpecBuilder) Build() (*v1alpha1.TracingPolicy, error) {
-
 	var listNames []string
 	var lists []v1alpha1.ListSpec
 	var enforcers []v1alpha1.EnforcerSpec
@@ -170,13 +166,9 @@ func (ksb *EnforcerSpecBuilder) Build() (*v1alpha1.TracingPolicy, error) {
 	operator := "InMap"
 
 	return &v1alpha1.TracingPolicy{
-		TypeMeta: k8sv1.TypeMeta{
-			Kind:       "TracingPolicy",
-			APIVersion: "cilium.io/v1alpha1",
-		},
-		ObjectMeta: k8sv1.ObjectMeta{
-			Name: ksb.name,
-		},
+		Kind:       "TracingPolicy",
+		APIVersion: "cilium.io/v1alpha1",
+		Name:       ksb.name,
 		Spec: v1alpha1.TracingPolicySpec{
 			Lists: lists,
 			Tracepoints: []v1alpha1.TracepointSpec{{

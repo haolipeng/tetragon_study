@@ -3,6 +3,8 @@
 
 // code for connecting to the cri
 
+//go:build !nok8s
+
 package cri
 
 import (
@@ -44,7 +46,6 @@ func NewClient(ctx context.Context, endpoint string) (criapi.RuntimeServiceClien
 }
 
 func newClientTry(ctx context.Context, endpoint string) (criapi.RuntimeServiceClient, error) {
-
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, err
