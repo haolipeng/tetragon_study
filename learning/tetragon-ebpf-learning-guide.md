@@ -1,12 +1,21 @@
 # Tetragon eBPF 内核态学习指南
 
+学习从一条真实的 `process_exec` 事件开始，依次追踪进程生命周期、文件访问和 TCP 出站连接。用同一组本地实验贯穿四项，最后能解释一个工具进程由谁启动、读取了哪个文件、尝试连接到哪里。 [eBPF 能力评估报告](../ebpf-skill-assessment.md)
+
 ## 目录
+
 - [1. Tetragon eBPF 功能概览](#1-tetragon-ebpf-功能概览)
 - [2. 学习路线图](#2-学习路线图)
+- [2.1 `process_exec` 事件链路](#21-process_exec-事件链路)
+- [2.2 进程生命周期](#22-进程生命周期)
+- [2.3 文件访问与进程关联](#23-文件访问与进程关联)
+- [2.4 TCP 出站连接](#24-tcp-出站连接)
 - [3. Demo 实践系列](#3-demo-实践系列)
 - [4. Git Commit 学习要点](#4-git-commit-学习要点)
 - [5. eBPF 新特性应用](#5-ebpf-新特性应用)
 - [6. 常见 Bug 和优化](#6-常见-bug-和优化)
+- [7. 学习资源](#7-学习资源)
+- [8. 下一步行动](#8-下一步行动)
 
 ---
 
@@ -16,9 +25,11 @@
 
 | 功能模块 | 实现文件 | eBPF 技术 | 难度 |
 |---------|---------|----------|------|
-| 进程执行监控 | `bpf_execve_event.c` | Tracepoint | ⭐⭐ |
-| 进程退出监控 | `bpf_exit.c` | Tracepoint | ⭐ |
-| 进程创建监控 | `bpf_fork.c` | Tracepoint | ⭐⭐ |
+| 进程执行监控 | `bpf_execve_event.c` | Raw Tracepoint | ⭐⭐ |
+| 进程退出监控 | `bpf_exit.c` | Kprobe | ⭐ |
+| 进程创建监控 | `bpf_fork.c` | Kprobe | ⭐⭐ |
+| 文件访问监控 | `bpf_generic_kprobe.c` | Kprobe（`security_file_permission`） | ⭐⭐⭐ |
+| TCP 出站连接监控 | `bpf_generic_kprobe.c` | Kprobe（`tcp_connect`） | ⭐⭐⭐ |
 | 内核函数监控 | `bpf_generic_kprobe.c` | Kprobe/Kretprobe | ⭐⭐⭐ |
 | 用户态函数监控 | `bpf_generic_uprobe.c` | Uprobe/Uretprobe | ⭐⭐⭐ |
 | 追踪点监控 | `bpf_generic_tracepoint.c` | Tracepoint | ⭐⭐ |
@@ -50,41 +61,39 @@
 
 ## 2. 学习路线图
 
-### 阶段一：eBPF 基础（1-2周）
+把主要时间放在下面四项。已有的 tracepoint、Map 和 Go 经验可以直接用于第一项。每次专注一项，按该项的验收标准推进。遇到具体的 Map、Ring Buffer、BTF、CO-RE 或 verifier 问题时，再查阅相关 Demo 和专题。
 
-```
-Week 1-2: 基础概念
-├── Day 1-2: BPF Map 类型和操作
-├── Day 3-4: Tracepoint 基础
-├── Day 5-7: Kprobe 基础
-├── Day 8-10: 数据传递（perf buffer, ring buffer）
-└── Day 11-14: CO-RE 和 BTF
-```
+### 2.1 `process_exec` 事件链路
 
-### 阶段二：进阶技术（2-3周）
+**练习**　在本地启动一个测试程序，从 `tetra getevents` 取一条 `process_exec` 事件。沿 `sched/sched_process_exec` 的挂载配置，追到 BPF 事件构造、事件通道、Go 解码、gRPC 事件流和 CLI 输出。已有的最小版进程监控可用来对照。 [挂载配置](../pkg/sensors/base/base.go) · [BPF 事件入口](../bpf/process/bpf_execve_event.c) · [事件构造](../bpf/process/bpf_execve_event.h) · [Go 事件接收](../pkg/observer/observer_linux.go) · [exec 解码](../pkg/sensors/exec/exec_linux.go) · [gRPC 事件流](../pkg/server/server.go) · [CLI](../cmd/tetra/getevents/getevents.go)
 
-```
-Week 3-5: 进阶特性
-├── Tail Calls 链式调用
-├── Uprobe 用户态探针
-├── Raw Tracepoint
-├── BPF Iterators
-└── LSM 钩子
-```
+**验收**　拿着同一条真实事件，沿源码讲清触发点、PID、父进程和可执行路径的来源，以及事件如何到达 `tetra getevents`。
 
-### 阶段三：Tetragon 实战（2-3周）
+### 2.2 进程生命周期
 
-```
-Week 6-8: 项目实战
-├── 复现 execve 监控
-├── 实现 kprobe 过滤器
-├── 添加自定义策略
-└── 性能优化实践
-```
+**练习**　用一个 shell 启动另一个 shell 作为子进程，再让子进程用 `exec` 把自身替换为测试程序。沿 `fork → exec → exit` 看父子关系如何建立，同一 PID 执行新程序时进程标识如何更新，以及退出事件如何影响进程缓存。 [进程创建](../bpf/process/bpf_fork.c) · [进程退出](../bpf/process/bpf_exit.c) · [Go 生命周期处理](../pkg/grpc/exec/exec.go) · [进程标识](../pkg/process/process_id_linux.go) · [进程缓存](../pkg/process/process.go)
+
+**验收**　用样本中的 PID、`exec_id` 和 `parent_exec_id` 解释进程的前后两次执行、父子关系和退出后的记录处理。
+
+### 2.3 文件访问与进程关联
+
+**练习**　沿用这个子进程，让它读取自建的测试文件。从仓库的文件监控策略取 `security_file_permission` 的读取规则，将路径匹配限定到测试文件。追踪 `struct file` 携带的路径如何进入事件，再通过 `process.exec_id` 把文件事件关联到这次 `process_exec`。 [文件监控策略](../examples/quickstart/file_monitoring.yaml) · [文件系统监控分析](tetragon-filesystem-monitoring.md) · [Go 事件处理](../pkg/grpc/tracing/tracing.go)
+
+**验收**　用一条文件事件指出哪个进程访问了哪个文件，说明路径来源和进程关联依据，并说明这个挂载点能观察到的动作。
+
+### 2.4 TCP 出站连接
+
+**练习**　让同一个测试进程分别连接本机一个正在监听的端口和一个未监听的端口。使用仓库示例中 `tcp_connect` 的观测规则，记录两次连接的实际结果与各自出现的事件，追踪目标地址和端口如何从 `sock` 参数进入输出。 [TCP 观测策略](../examples/tracingpolicy/tcp-connect.yaml)
+
+**验收**　能从事件里核对测试进程和目标端口，并根据两次连接结果、挂载时机和字段说明当前事件能证明连接尝试还是连接建立。
+
+独立工具的异常重启、丢事件统计、压测和跨内核验证安排在后续工程化练习中。TracingPolicy 的通用过滤机制，以及 Iterator、LSM 和 fmod_ret 等专题，可以按实际需求继续阅读。
 
 ---
 
 ## 3. Demo 实践系列
+
+按学习路线遇到的具体问题选读。Demo 1–2 可用于环境检查或回顾基础，Demo 3 可对照第一项，Demo 10 可在后续独立工具练习时参考。
 
 ### Demo 1: Hello World - 最简单的 eBPF 程序
 
@@ -193,9 +202,9 @@ int count_execve(void *ctx)
 
 ### Demo 3: Tracepoint 详解 - execve 监控
 
-**学习目标**: 理解 tracepoint 上下文、参数读取、数据结构
+**学习目标**　用最小示例理解常规 tracepoint 的上下文、参数和事件结构。
 
-**对应 Tetragon 代码**: `bpf/process/bpf_execve_event.c:254-328`
+Tetragon 的基础 sensor 使用 raw tracepoint。对照时从挂载配置和 `event_execve` 入口开始。 [挂载配置](../pkg/sensors/base/base.go) · [BPF 事件入口](../bpf/process/bpf_execve_event.c)
 
 ```c
 // demo3_execve.bpf.c
@@ -221,8 +230,7 @@ struct {
     __uint(max_entries, 256 * 1024);
 } events SEC(".maps");
 
-// Tetragon 使用的 tracepoint 上下文结构
-// 参考: trace_event_raw_sched_process_exec
+// 常规 sched_process_exec tracepoint 的上下文
 SEC("tracepoint/sched/sched_process_exec")
 int trace_execve(struct trace_event_raw_sched_process_exec *ctx)
 {
@@ -245,7 +253,7 @@ int trace_execve(struct trace_event_raw_sched_process_exec *ctx)
     // 读取父进程 PID (CO-RE 方式)
     event->ppid = BPF_CORE_READ(task, real_parent, tgid);
 
-    // 读取文件名 - Tetragon 的方式
+    // 从 tracepoint 上下文读取动态文件名
     // ctx->__data_loc_filename 包含偏移量和长度
     // 低 16 位是偏移量，高 16 位是长度
     unsigned short offset = ctx->__data_loc_filename & 0xFFFF;
@@ -258,14 +266,7 @@ int trace_execve(struct trace_event_raw_sched_process_exec *ctx)
 }
 ```
 
-**关键点解析**:
-
-1. **`__data_loc_filename`**: Tracepoint 使用动态定位的字符串
-   - 低 16 位: 字符串在上下文中的偏移量
-   - 高 16 位: 字符串长度
-   - Tetragon 代码: `char *filename = (char *)ctx + (_(ctx->__data_loc_filename) & 0xFFFF);`
-
-2. **CO-RE 读取**: 使用 `BPF_CORE_READ` 安全读取内核结构
+`__data_loc_filename` 的低 16 位是字符串在上下文中的偏移量，高 16 位是字符串长度。示例通过 `BPF_CORE_READ` 读取父进程的 `tgid`。
 
 ---
 
@@ -826,9 +827,9 @@ int BPF_PROG(lsm_bprm_check, struct linux_binprm *bprm)
 
 ---
 
-### Demo 10: 完整的进程监控系统
+### Demo 10 进程监控的 BPF 侧示例
 
-**学习目标**: 综合运用以上技术构建完整系统
+**学习目标**　观察过滤、数据补全和事件输出如何通过 Tail Call 串联。这个示例可以用来练习后续的 Go 消费、资源清理和丢失统计。
 
 ```c
 // demo10_process_monitor.bpf.c
@@ -1262,8 +1263,6 @@ if (len > 0) {
 
 ## 8. 下一步行动
 
-1. **环境搭建**: 准备 Linux 开发环境，安装 clang、llvm、libbpf
-2. **运行 Demo**: 从 Demo 1 开始，逐个运行和理解
-3. **阅读源码**: 结合本指南阅读 Tetragon BPF 代码
-4. **动手修改**: 尝试修改 Demo，添加自己的功能
-5. **分析 Commit**: 挑选感兴趣的 commit 深入分析
+1. 运行本地 Tetragon，启动一个容易辨认的测试程序，用 `tetra getevents` 保存一条 `process_exec` 事件。
+2. 按第一项的源码入口追踪事件，在样本旁记下 PID、父进程和路径的来源。
+3. 达到当前项的验收标准后，依次验证子进程的生命周期、测试文件读取和本地 TCP 连接。

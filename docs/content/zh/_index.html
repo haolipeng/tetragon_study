@@ -1,0 +1,742 @@
++++
+title = "Tetragon - 基于 eBPF 的安全可观测性与运行时安全策略执行"
+linkTitle = "Tetragon - 基于 eBPF 的安全可观测性与运行时安全策略执行"
++++
+
+<div class="home">
+
+    <div class="hero">
+        <div class="container">
+            <div class="hero__intro">
+                <span class="hero__label">
+                    <span>
+                        <span>Tetragon</span>
+                        <b>的上级项目为</b>
+                    </span>
+                    <span>
+                        <img src="/svgs/logos/cilium.svg" width="20" height="20" loading="eager" alt="" />
+                        <span>
+                            <b>Cilium</b>
+                        </span>
+                        <span>，也是</span>
+                        <img src="/svgs/logos/cncf-logo.svg" width="20" height="20" loading="eager" alt="" />
+                        <b>CNCF 项目</b>
+                    </span>
+                </span>
+                <h1 class="title title--xl">
+                    基于 eBPF 的安全可观测性与运行时安全策略执行
+                </h1>
+                <p>
+                    Tetragon 是一款感知 Kubernetes 上下文的工具，可观测安全事件并在运行时执行安全策略。它直接使用 eBPF 应用策略与过滤条件，降低观测开销，追踪任意进程，并实时执行策略。
+                </p>
+                <div class="hero__links">
+                    <a class="button" href="/docs/getting-started/">试用 Tetragon</a>
+                    <a class="button button--text" href="https://www.youtube.com/watch?v=kTGU-Nc2Db0" target="_blank" rel="noopener noreferrer">
+                        观看视频
+                        <svg width="13" height="13" viewBox="0 0 13 13" fill="none" xmlns="http://www.w3.org/2000/svg"
+                             aria-hidden="true">
+                            <path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor"
+                                  d="M6.5 13C10.0899 13 13 10.0899 13 6.5C13 2.91015 10.0899 0 6.5 0C2.91015 0 0 2.91015 0 6.5C0 10.0899 2.91015 13 6.5 13ZM4.875 4.25558V8.74911C4.875 8.90456 5.04459 9.00059 5.1779 8.9206L8.9225 6.67384C9.05197 6.59616 9.05197 6.40853 8.9225 6.33085L5.1779 4.08408C5.04459 4.0041 4.875 4.10012 4.875 4.25558Z"/>
+                        </svg>
+                    </a>
+                </div>
+            </div>
+
+            <div class="hero__logo">
+                <img src="/images/home/hero-illustration.png" width="592" height="560" loading="eager" alt="Tetragon">
+            </div>
+
+            <div class="hero__users">
+                <h2 class="hero__users-title">
+                    使用 Tetragon 的技术团队
+                </h2>
+                <ul class="hero__users-list">
+                    <li>
+                        <img src="/svgs/logos/palantir-logo.svg" width="104" height="40" loading="eager"
+                             alt="Palantir 标志">
+                    </li>
+                    <li>
+                        <img src="/svgs/logos/frsca-logo.svg" width="81" height="40" loading="eager" alt="FRSCA 标志">
+                    </li>
+                    <li>
+                        <img src="/svgs/logos/github-logo.svg" width="76" height="40" loading="eager" alt="GitHub 标志">
+                    </li>
+                    <li>
+                        <img src="/svgs/logos/bell-logo.svg" width="40" height="40" loading="eager" alt="Bell 标志">
+                    </li>
+                    <li>
+                        <img src="/svgs/logos/g-research-logo.svg" width="29" height="40" loading="eager"
+                             alt="G Research 标志">
+                    </li>
+                    <li>
+                        <img src="/svgs/logos/ripple-logo.svg" width="93" height="40" loading="eager" alt="Ripple 标志">
+                    </li>
+                    <li>
+                        <img src="/svgs/logos/nationwide-logo.svg" width="104" height="40" loading="eager"
+                             alt="Nationwide 标志">
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </div>
+
+    <div class="features">
+        <h2 class="title features__title">
+            为什么选择 Tetragon？
+        </h2>
+        <ul class="features__list">
+            <li>
+                <img src="/svgs/icons/monitor-icon.svg" width="72" height="72" loading="lazy" alt="">
+                <h3>
+                    开销小
+                </h3>
+                <p>
+                    eBPF 以较小的性能开销提供详细的可观测性数据，帮助降低风险，避免用户空间处理带来的延迟。
+                </p>
+            </li>
+            <li>
+                <img src="/svgs/icons/server-icon.svg" width="72" height="72" loading="lazy" alt="">
+                <h3>
+                    感知 Kubernetes 上下文
+                </h3>
+                <p>
+                    Tetragon 延续了 Cilium 的设计，可识别命名空间和 Pod 元数据等工作负载身份信息，让观测数据包含 Kubernetes 上下文。
+                </p>
+            </li>
+            <li>
+                <img src="/svgs/icons/folder-icon.svg" width="72" height="72" loading="lazy" alt="">
+                <h3>
+                    简化运维
+                </h3>
+                <p>
+                    Tetragon 提供预置策略库，可快速部署并了解运行状况，减少大规模环境的配置时间和复杂性。
+                </p>
+            </li>
+            <li>
+                <img src="/svgs/icons/privacy-icon.svg" width="72" height="72" loading="lazy" alt="">
+                <h3>
+                    在内核中执行安全策略
+                </h3>
+                <p>
+                    Tetragon 在内核层阻止恶意活动，消除可被利用的时间窗口，防范检查时与使用时不一致（TOCTOU）的攻击。
+                </p>
+            </li>
+            <li>
+                <img src="/svgs/icons/loop-icon.svg" width="72" height="72" loading="lazy" alt="">
+                <h3>
+                    实时策略引擎
+                </h3>
+                <p>
+                    通过 eBPF 直接在内核中同步完成监控、事件过滤和安全策略执行。
+                </p>
+            </li>
+            <li>
+                <img src="/svgs/icons/table-icon.svg" width="72" height="72" loading="lazy" alt="">
+                <h3>
+                    深入观察应用活动
+                </h3>
+                <p>
+                    Tetragon 捕获进程执行、网络通信和文件访问等事件，提供传统监控难以获得的细节。
+                </p>
+            </li>
+        </ul>
+    </div>
+
+    <div class="cta-banner">
+        <div class="cta-banner__inner">
+            <div class="cta-banner__wrapper">
+                <h2 class="title cta-banner__title">Tetragon 能做什么？</h2>
+                <p class="cta-banner__description">Cilium Tetragon 能够感知 Kubernetes 上下文，灵活观测安全事件并在运行时执行安全策略。</p>
+                <a class="button cta-banner__button" href="/docs/use-cases/">阅读文档</a>
+            </div>
+            <ul class="cta-banner__list">
+                <li>控制二进制文件的执行，例如禁止执行 /tmp 中的二进制文件，或允许执行指定的二进制文件。
+                </li>
+                <li>检测 Linux 命名空间和权限变化</li>
+                <li>检测 Kubernetes 数据外泄</li>
+                <li>监控文件完整性</li>
+                <li>以及更多功能</li>
+            </ul>
+            <a class="button cta-banner__button-mobile" href="/docs/use-cases/" aria-hidden="true">阅读文档</a>
+            <img class="cta-banner__img cta-banner__img--jedi" src="/images/home/jedi-bee.png" width="316" height="245"
+                 alt="绝地武士蜜蜂插图"/>
+        </div>
+    </div>
+
+    <div class="diagram">
+        <h2 class="title diagram__title">
+            Tetragon 如何工作？
+        </h2>
+        <p>
+            Tetragon 在内核中监控进程、系统调用、文件和网络活动，将威胁与网络数据关联以识别相关二进制文件，并通过 JSON 日志和 gRPC 端点提供观测数据。
+        </p>
+        <picture>
+            <source srcset="/svgs/diagram-illustration.svg" media="(min-width: 767px)">
+            <img class="diagram__image" src="/svgs/diagram-illustration-mobile.svg"
+                 alt="Tetragon 架构和接口示意图"/>
+        </picture>
+    </div>
+
+    <div class="cards">
+        <ul class="cards__list">
+            <li class="cards__item">
+                <a class="cards__link" href="/docs/policy-library/">
+                    <img class="cards__img" src="/svgs/policies-illustration.svg" width="190" height="180" loading="lazy" alt="Tetragon 策略插图"/>
+                    <div class="cards__text-wrapper">
+                        <h3 class="cards__title">Tetragon 策略库</h3>
+                        <p class="cards__description">收录适用于不同场景、经过验证的 Tetragon 策略，可用于安全观测和运行时策略执行。</p>
+                        <span class="button button--text">
+                            了解更多
+                            <svg width="13" height="12" viewBox="0 0 13 12" fill="none" xmlns="http://www.w3.org/2000/svg"
+                                 aria-hidden="true">
+                                <path d="M1 5.12939C0.585787 5.12939 0.25 5.46518 0.25 5.87939C0.25 6.29361 0.585787 6.62939 1 6.62939V5.12939ZM12 5.12939L1 5.12939V6.62939L12 6.62939V5.12939Z"
+                                      fill="currentColor"/>
+                                <path d="M7.11108 1L12 5.7735L7.11108 10.7444" stroke="currentColor" stroke-width="1.5"
+                                      stroke-linecap="round" stroke-linejoin="round"/>
+                            </svg>
+                        </span>
+                    </div>
+                </a>
+            </li>
+            <li class="cards__item">
+                <a class="cards__link"
+                   href="https://github.com/cilium/cilium/blob/main/CODE_OF_CONDUCT.md"
+                   target="_blank" rel="noopener noreferrer">
+                    <img class="cards__img" src="/images/home/code-of-conduct-illustration.jpg" style="top:8px" width="196"
+                         height="183" loading="lazy" alt="加入社区"/>
+                    <div class="cards__text-wrapper">
+                        <h3 class="cards__title">行为准则</h3>
+                        <p class="cards__description">为营造对所有人友好、无骚扰的社区环境，Tetragon 遵守 Cilium 行为准则。</p>
+                        <span class="button button--text">
+                            了解更多
+                            <svg width="13" height="12" viewBox="0 0 13 12" fill="none" xmlns="http://www.w3.org/2000/svg"
+                                 aria-hidden="true">
+                                <path d="M1 5.12939C0.585787 5.12939 0.25 5.46518 0.25 5.87939C0.25 6.29361 0.585787 6.62939 1 6.62939V5.12939ZM12 5.12939L1 5.12939V6.62939L12 6.62939V5.12939Z"
+                                      fill="currentColor"/>
+                                <path d="M7.11108 1L12 5.7735L7.11108 10.7444" stroke="currentColor" stroke-width="1.5"
+                                      stroke-linecap="round" stroke-linejoin="round"/>
+                            </svg>
+                        </span>
+                    </div>
+                </a>
+            </li>
+        </ul>
+    </div>
+
+    <div class="tabs">
+        <h2 class="title tabs__title">如何安装 Tetragon？</h2>
+        <ul class="tabs__list">
+            <li class="tabs__button-list">
+                <button class="tabs__button tabs__button--active" type="button">
+                    <span class="tabs__tab-title">在 Kubernetes 上安装 Tetragon</span>
+                    <span class="tabs__tab-text">通过 Helm Chart 安装</span>
+                    <span class="tabs__button-mobile" aria-hidden="true">Kubernetes</span>
+                </button>
+                <button class="tabs__button" type="button">
+                    <span class="tabs__tab-title">在 Linux 系统上安装</span>
+                    <span class="tabs__tab-text">通过已发布的软件包安装和管理 Tetragon</span>
+                    <span class="tabs__button-mobile" aria-hidden="true">Linux</span>
+                </button>
+                <button class="tabs__button" type="button">
+                    <span class="tabs__tab-title">在容器中部署</span>
+                    <span class="tabs__tab-text">运行 Tetragon Quay 仓库中的镜像</span>
+                    <span class="tabs__button-mobile" aria-hidden="true">容器</span>
+                </button>
+            </li>
+            <li class="tabs__content-list">
+                <div class="tabs__content">
+                    <div class="tabs__content-mobile">
+                        <span class="tabs__tab-title">在 Kubernetes 上安装 Tetragon</span>
+                        <span class="tabs__tab-text">通过 Helm Chart 安装</span>
+                    </div>
+                    {{< tab-code header="Kubernetes" lang="shell" >}}
+                    helm repo add cilium https://helm.cilium.io
+                    helm repo update
+                    helm install tetragon cilium/tetragon -n kube-system
+                    kubectl rollout status -n kube-system ds/tetragon -w
+                    {{< /tab-code >}}
+                </div>
+                <div class="tabs__content" style="display: none">
+                    <div class="tabs__content-mobile">
+                        <span class="tabs__tab-title">在 Linux 系统上安装</span>
+                        <span class="tabs__tab-text">通过已发布的软件包安装和管理 Tetragon</span>
+                    </div>
+                    {{< tab-code header="Linux" lang="shell" >}}
+                    curl -LO https://github.com/cilium/tetragon/releases/download/{{< latest-version >}}/tetragon-{{< latest-version >}}-amd64.tar.gz
+                    tar -xvf tetragon-{{< latest-version >}}-amd64.tar.gz
+                    cd tetragon-{{< latest-version >}}-amd64/
+                    sudo ./install.sh
+                    sudo systemctl status tetragon
+                    {{< /tab-code >}}
+                </div>
+                <div class="tabs__content" style="display: none">
+                    <div class="tabs__content-mobile">
+                        <span class="tabs__tab-title">在容器中部署</span>
+                        <span class="tabs__tab-text">运行 Tetragon Quay 仓库中的镜像</span>
+                    </div>
+                    {{< tab-code header="容器" lang="shell" >}}
+                    docker run --name tetragon --rm -d
+                    --pid=host --cgroupns=host --privileged
+                    -v /sys/kernel/btf/vmlinux:/var/lib/tetragon/btf
+                    quay.io/cilium/tetragon:{{< latest-version >}}
+                    {{< /tab-code >}}
+                </div>
+            </li>
+            <li class="tabs__links">
+                <a class="button" href="/docs/getting-started/">阅读文档</a>
+                <a class="button button--text" href="https://www.youtube.com/watch?v=VAk9W4Hc5iE" target="_blank" rel="noopener noreferrer">
+                    观看教程
+                    <svg width="13" height="13" viewBox="0 0 13 13" fill="none" xmlns="http://www.w3.org/2000/svg"
+                         aria-hidden="true">
+                        <path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor"
+                              d="M6.5 13C10.0899 13 13 10.0899 13 6.5C13 2.91015 10.0899 0 6.5 0C2.91015 0 0 2.91015 0 6.5C0 10.0899 2.91015 13 6.5 13ZM4.875 4.25558V8.74911C4.875 8.90456 5.04459 9.00059 5.1779 8.9206L8.9225 6.67384C9.05197 6.59616 9.05197 6.40853 8.9225 6.33085L5.1779 4.08408C5.04459 4.0041 4.875 4.10012 4.875 4.25558Z"/>
+                    </svg>
+                </a>
+            </li>
+        </ul>
+    </div>
+
+    <div class="updates">
+        <h2 class="title updates__title">动态与公告</h2>
+        <div class="updates__list-wrapper">
+            <a class="updates__column" href="https://cilium.io/blog/2025/04/15/tetragon-social-networking-user-story/" target="_blank" rel="noreferrer noopener">
+                <div class="updates__hero-item">
+                    <p class="updates__column-title">现代安全方案中的创新实践</p>
+                    <p class="updates__column-description"></p>
+                </div>
+                <div>
+                    <ul class="updates__inner-list">
+                        <li class="updates__inner-item updates__inner-item--turquoise">用户案例</li>
+                        <!-- <li class="updates__inner-item updates__inner-item--decor">External</li> -->
+                    </ul>
+                    <h3 class="updates__column-title-sm">这家社交网络公司为何在 Kubernetes 集群中默认部署 Tetragon</h3>
+                    <time class="updates__datetime" datetime="2024-05-02">2025 年 4 月 15 日</time>
+                </div>
+            </a>
+            <ul class="updates__list">
+                <li class="updates__item">
+                    <a href="https://www.youtube.com/watch?v=ujZnwkC08Hk" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--green-grass">教程</li>
+                            <li class="updates__inner-item updates__inner-item--decor">社区</li>
+                        </ul>
+                        <h3 class="updates__list-title">Tetragon 检测 io_uring 文件访问</h3>
+                        <time class="updates__datetime" datetime="2024-03-28">2025 年 12 月 25 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://cilium.io/blog/2025/02/21/cilium-at-kubecon-eu-2025/" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--cornflower">会议</li>
+                            <li class="updates__inner-item updates__inner-item--decor">外部资源</li>
+                        </ul>
+                        <h3 class="updates__list-title">KubeCon EU 2025 上与 Tetragon 相关的演讲</h3>
+                        <time class="updates__datetime" datetime="2024-02-02">2025 年 2 月 21 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://cilium.io/blog/2024/12/31/tetragon-2024-year-in-review/" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--turquoise">文章</li>
+                            <li class="updates__inner-item updates__inner-item--decor">外部资源</li>
+                        </ul>
+                        <h3 class="updates__list-title"> Tetragon：2024 年回顾</h3>
+                        <time class="updates__datetime" datetime="2024-05-02">2024 年 12 月 31 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://www.youtube.com/watch?v=VGQT8DVxAGo" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--cornflower">eCHO 节目</li>
+                            <li class="updates__inner-item updates__inner-item--decor">外部资源</li>
+                        </ul>
+                        <h3 class="updates__list-title">eCHO 第 134 期：Tetragon 实战</h3>
+                        <time class="updates__datetime" datetime="2024-05-03">2024 年 5 月 3 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://www.youtube.com/watch?v=SiQm6N3ucyc" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--green-grass">教程</li>
+                            <li class="updates__inner-item updates__inner-item--decor">外部资源</li>
+                        </ul>
+                        <h3 class="updates__list-title">用 Tetragon 限制对敏感文件的访问｜eBPF 运行时安全策略执行</h3>
+                        <time class="updates__datetime" datetime="2024-02-22">2024 年 2 月 22 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://www.youtube.com/watch?v=MObLmvBeu00" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--cornflower">教程</li>
+                            <li class="updates__inner-item updates__inner-item--decor">外部资源</li>
+                        </ul>
+                        <h3 class="updates__list-title">用 eBPF 实现运行时安全策略执行｜Tetragon 简介与概览</h3>
+                        <time class="updates__datetime" datetime="2024-02-21">2024 年 2 月 21 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://docs.google.com/document/d/1BFMJLdtisiCSLfMct0GHof_ioL-5QVNLEaeMSlk_7Eo/edit?usp=sharing" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--cornflower">文章</li>
+                            <li class="updates__inner-item updates__inner-item--decor">社区</li>
+                        </ul>
+                        <h3 class="updates__list-title">Tetragon 社区会议</h3>
+                        <time class="updates__datetime" datetime="2024-02-20">2024 年 2 月 20 日</time>
+                    </a>
+                </li>
+                <li class="updates__item">
+                    <a href="https://www.youtube.com/watch?v=m50WKCPjXuI" target="_blank" rel="noreferrer noopener">
+                        <ul class="updates__inner-list">
+                            <li class="updates__inner-item updates__inner-item--cornflower">会议演讲</li>
+                            <li class="updates__inner-item updates__inner-item--decor">外部资源</li>
+                        </ul>
+                        <h3 class="updates__list-title">使用 Cilium Tetragon 应对零日漏洞</h3>
+                        <time class="updates__datetime" datetime="2023-11-24">2024 年 9 月 17 日</time>
+                    </a>
+                </li>
+            </ul>
+        </div>
+    </div>
+    <div class="videos videos__small">
+        <h2 class="title videos__title">
+            观看 Tetragon 视频
+            <a class="button button--text" href="/docs/resources#conference-talks">
+                查看全部视频
+                <svg width="13" height="12" viewBox="0 0 13 12" fill="none" xmlns="http://www.w3.org/2000/svg"
+                     aria-hidden="true">
+                    <path d="M1 5.12939C0.585787 5.12939 0.25 5.46518 0.25 5.87939C0.25 6.29361 0.585787 6.62939 1 6.62939V5.12939ZM12 5.12939L1 5.12939V6.62939L12 6.62939V5.12939Z"
+                          fill="currentColor"/>
+                    <path d="M7.11108 1L12 5.7735L7.11108 10.7444" stroke="currentColor" stroke-width="1.5"
+                          stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+            </a>
+        </h2>
+        <!-- find a way to generate that -->
+        <div class="videos__container">
+            <ul class="videos__list videos__list--small">
+                <li>
+                    <a href="https://www.youtube.com/watch?v=u8HKg5pENj4" target="_blank" rel="noopener noreferrer">
+                        <img src="/images/video-preview/the-next-log4jshell.jpg" width="640" height="360" loading="lazy" alt="Log4Shell 演讲的 YouTube 视频封面">
+                        <h3>
+                            下一个 Log4Shell？用 eBPF 做好应对 CVE 的准备
+                        </h3>
+                        <p>
+                            John Fastabend 和 Natalia Reka Ivanko •
+                            <time datetime="2022-05-01">2023 年 5 月 1 日</time>
+                        </p>
+                    </a>
+                </li>
+                <li>
+                    <a href="https://www.youtube.com/watch?v=kTGU-Nc2Db0" target="_blank" rel="noopener noreferrer">
+                        <img src="/images/video-preview/getting-familiar-with-security-observability.jpg" width="640" height="360" loading="lazy" alt="Tetragon 工作坊的 YouTube 视频封面">
+                        <h3>
+                            教程：借助 eBPF 和 Cilium Tetragon 了解安全可观测性
+                        </h3>
+                        <p>
+                            Duffie Cooley 和 Raphaël Pinson •
+                            <time datetime="2022-04-30">2023 年 4 月 30 日</time>
+                        </p>
+                    </a>
+                </li>
+                <li>
+                    <a href="https://www.youtube.com/watch?v=UBVTJ0LeXxc" target="_blank" rel="noopener noreferrer">
+                        <img src="/images/video-preview/securing-the-superpowers.jpg" width="384" height="215" loading="lazy" alt="eBPF 演讲的 YouTube 视频封面">
+                        <h3>
+                            保护 eBPF 的强大能力：谁加载了那个程序？
+                        </h3>
+                        <p>
+                            John Fastabend 和 Natalia Reka Ivanko •
+                            <time datetime="2023-02-03">2023 年 2 月 3 日</time>
+                        </p>
+                    </a>
+                </li>
+            </ul>
+        </div>
+        <a class="button button--text videos__button" href="/docs/resources#conference-talks">
+            查看全部视频
+        </a>
+    </div>
+
+    <div class="cta-banner cta-banner__security">
+        <div class="cta-banner__inner">
+            <div class="cta-banner__wrapper">
+                <h2 class="title cta-banner__title">安全漏洞</h2>
+                <p class="cta-banner__description">如发现安全漏洞，请优先报告至我们的私密安全邮件列表： <a href="mailto:security@cilium.io">security@cilium.io</a> 。请在公开披露之前联系该列表。只有 Cilium 安全团队成员订阅该列表，收到的报告会得到优先处理。</p>
+                <a class="button cta-banner__button cta-banner__button--bug" href="mailto:security@cilium.io">报告漏洞</a>
+            </div>
+            <img class="cta-banner__img cta-banner__img--bug" src="/images/home/jedi-bee-sherlock.png" width="289"
+                 height="271" loading="lazy" alt="绝地武士侦探蜜蜂插图"/>
+        </div>
+    </div>
+
+    <div class="share">
+        <img class="share__image" src="/images/home/share.jpg" width="546" height="517" loading="lazy" alt=""/>
+        <div class="share__inner">
+            <h2 class="title">活动资源包</h2>
+            <p class="share__description">想向社区分享你的 Tetragon 使用经验？无论是撰写博客、制作 YouTube 或 Twitch 视频，还是在会议上演讲，我们都可以协助你将 Tetragon 的故事讲给更多人听。</p>
+            <a class="button button--text" href="https://cilium.io/telling-story/" target="_blank"
+               rel="noopener noreferrer">
+                申请活动支持
+                <svg width="13" height="12" viewBox="0 0 13 12" fill="none" xmlns="http://www.w3.org/2000/svg"
+                     aria-hidden="true">
+                    <path d="M1 5.12939C0.585787 5.12939 0.25 5.46518 0.25 5.87939C0.25 6.29361 0.585787 6.62939 1 6.62939V5.12939ZM12 5.12939L1 5.12939V6.62939L12 6.62939V5.12939Z"
+                          fill="currentColor"/>
+                    <path d="M7.11108 1L12 5.7735L7.11108 10.7444" stroke="currentColor" stroke-width="1.5"
+                          stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+            </a>
+        </div>
+    </div>
+
+    {{< social >}}
+
+    <div class="presentation">
+        <ul class="presentation__list">
+            <li class="presentation__item presentation__banner">
+                <div class="presentation__banner-inner">
+                    <h2 class="presentation__title">什么是追踪策略？</h2>
+                    <p class="presentation__banner-description">追踪策略定义了 Tetragon 应当响应的情况……</p>
+                    <ul class="presentation__banner-list">
+                        <li class="presentation__banner-item">
+                            <span class="presentation__banner-number">1</span>
+                            <span class="presentation__banner-decor"></span>
+                        </li>
+                        <li class="presentation__banner-item">
+                            <span class="presentation__banner-number">2</span>
+                            <span class="presentation__banner-decor presentation__banner-decor--wide"></span>
+                        </li>
+                        <li class="presentation__banner-item">
+                            <span class="presentation__banner-number">3</span>
+                            <span class="presentation__banner-decor"></span>
+                        </li>
+                    </ul>
+                    <img class="presentation__banner-img" src="/images/home/jedi-bee-teacher.png" width="242"
+                        height="186" alt="绝地武士蜜蜂教师" />
+                </div>
+            </li>
+
+            <li class="presentation__item">
+                <h2 class="title">介绍 Tetragon：演讲幻灯片</h2>
+                <p class="presentation__description">我们制作了一套用于介绍和演示 Tetragon 的幻灯片，可直接使用，也可按需调整。</p>
+                <a class="button button--text"
+                    href="https://docs.google.com/presentation/d/1jNJ0pPkHjvv4QN_K01FGbNLaWD5gqgbwxCNAehn4PBQ/edit#slide=id.p"
+                    target="_blank">
+                    查看幻灯片
+                    <svg width="13" height="12" viewBox="0 0 13 12" fill="none" xmlns="http://www.w3.org/2000/svg"
+                        aria-hidden="true">
+                        <path
+                            d="M1 5.12939C0.585787 5.12939 0.25 5.46518 0.25 5.87939C0.25 6.29361 0.585787 6.62939 1 6.62939V5.12939ZM12 5.12939L1 5.12939V6.62939L12 6.62939V5.12939Z"
+                            fill="currentColor" />
+                        <path d="M7.11108 1L12 5.7735L7.11108 10.7444" stroke="currentColor" stroke-width="1.5"
+                            stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                </a>
+            </li>
+        </ul>
+    </div>
+
+    <div class="contact">
+        <div class="container">
+            <div class="contact__column">
+                <h2 class="title contact__title">分享你的 Tetragon 故事</h2>
+                <p>撰写摘要、制作演示文稿或写博客都需要准备。如果你想分享自己的 Cilium 使用经历，我们可以提供帮助。</p>
+                <p>如果英语不是你的母语，或你对写作没有把握，也欢迎来分享。我们会协助你把经历讲得生动易懂。</p>
+            </div>
+            <form id="contact-form" class="contact__form" method="post" action="https://formspree.io/f/xbjnwnjb" novalidate>
+                <label>
+                    <span>姓名</span>
+                    <input id="firstName" type="text" name="firstName" autocomplete="given-name" required>
+                </label>
+                <label>
+                    <span>电子邮箱</span>
+                    <input id="email" type="email" name="email" autocomplete="email" required>
+                </label>
+                <label>
+                    <span>Cilium Slack 用户名</span>
+                    <input id="ciliumSlackUsername" type="text" name="ciliumSlackUsername" required>
+                </label>
+                <label>
+                    <span>你如何使用 Tetragon？</span>
+                    <input id="howAreYouUsingTetragon" type="text" name="howAreYouUsingTetragon" required>
+                </label>
+                <label class="contact__full-width">
+                    <span>留言</span>
+                    <textarea id="message" rows="3" cols="50" name="message"></textarea>
+                </label>
+                <p class="contact__full-width">你需要哪方面的帮助？</p>
+                <ul class="contact__form-column">
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="reviewAbstract" type="checkbox" name="reviewAbstract" value="Reviewing an Abstract">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="reviewAbstract">审阅摘要</label>
+                    </li>
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="polishPresentation" type="checkbox" name="polishPresentation" value="Polish a presentation">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="polishPresentation">润色演示文稿</label>
+                    </li>
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="findSpeaker" type="checkbox" name="findSpeaker" value="Finding a speaker for an event or livestream">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="findSpeaker">为活动或直播寻找演讲者</label>
+                    </li>
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="getRetweet" type="checkbox" name="getRetweet" value="Getting a Retweet">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="getRetweet">协助转发推文</label>
+                    </li>
+                </ul>
+                <ul class="contact__form-column">
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="writePost" type="checkbox" name="writePost" value="Writing a blog post">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="writePost">撰写博客文章</label>
+                    </li>
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="writeCaseStudy" type="checkbox" name="writeCaseStudy" value="Writing a case study">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="writeCaseStudy">撰写案例研究</label>
+                    </li>
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="echoNews" type="checkbox" name="echoNews" value="Submitting to eCHO News">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="echoNews">向 eCHO News 投稿</label>
+                    </li>
+                    <li>
+                        <div class="contact__checkbox">
+                            <input id="other" type="checkbox" name="other" value="Other">
+                            <span aria-hidden="true"></span>
+                        </div>
+                        <label for="other">其他</label>
+                    </li>
+                </ul>
+                <span class="contact__full-width contact__separator"></span>
+                <button class="button" type="submit">提交故事</button>
+                <p id="contact-form-status" class="contact__message"></p>
+            </form>
+        </div>
+    </div>
+
+</div>
+
+<script>
+    const form = document.getElementById("contact-form");
+    const fields = Array.from(form.elements);
+
+    fields.forEach(field => {
+        field.setAttribute("aria-invalid", false);
+
+        const errorBox = document.createElement("span");
+        errorBox.classList.add("error");
+        const errorId = field.id + "-error";
+        errorBox.setAttribute("id", errorId);
+        field.setAttribute("aria-describedBy", errorId);
+        field.insertAdjacentElement("afterend", errorBox);
+
+        field.addEventListener("invalid", () => {
+            field.setAttribute("aria-invalid", true);
+            const message = getMessage(field);
+            errorBox.textContent = message || field.validationMessage;
+        })
+
+        field.addEventListener("input", () => {
+            const valid = field.checkValidity();
+            if (valid) {
+                field.setAttribute("aria-invalid", false);
+                errorBox.textContent = "";
+            }
+        });
+    })
+
+    async function handleSubmit(event) {
+        event.preventDefault();
+        const allValid = form.checkValidity();
+
+        if (!allValid) return;
+
+        const status = document.getElementById("contact-form-status");
+        const formData = new FormData(event.target);
+
+        fields.forEach(field => {
+            field.setAttribute("disabled", true);
+        });
+
+        fetch(event.target.action, {
+            method: form.method,
+            body: formData,
+            headers: {
+                'Accept': 'application/json'
+            }
+        }).then(response => {
+            fields.forEach(field => {
+                field.removeAttribute("disabled");
+            });
+            if (response.ok) {
+                status.innerHTML = "Thanks for your submission!";
+                form.reset();
+            } else {
+                response.json().then(data => {
+                    if (Object.hasOwn(data, "errors")) {
+                        status.innerHTML = data["errors"].map(error => error["message"]).join(", ");
+                    } else {
+                        status.innerHTML = "Oops! There was a problem submitting your form";
+                    }
+                })
+            }
+        }).catch(error => {
+            fields.forEach(field => {
+                field.removeAttribute("disabled");
+            });
+            status.innerHTML = "Oops! There was a problem submitting your form";
+        });
+    }
+
+    function getMessage(field) {
+        const validity = field.validity;
+
+        if (validity.valueMissing) return "Please fill this field";
+        if (validity.typeMismatch) return `Please enter a valid ${field.type}`;
+    }
+
+    form.addEventListener("submit", handleSubmit);
+
+    document.addEventListener("DOMContentLoaded", function () {
+        const tabButtons = document.querySelectorAll('.tabs__button');
+        const tabContents = document.querySelectorAll('.tabs__content');
+
+        tabButtons.forEach((button, index) => {
+            button.addEventListener('click', () => {
+                tabContents.forEach(content => {
+                    content.style.display = 'none';
+                });
+                tabButtons.forEach(btn => {
+                    btn.classList.remove('tabs__button--active');
+                    btn.style.borderBottomColor = '#E0E6F0';
+                });
+
+                tabContents[index].style.display = 'block';
+                button.classList.add('tabs__button--active');
+
+                const container = button.closest('.tabs__button-list');
+                const prevButton = button.previousElementSibling;
+                if (prevButton && container.contains(prevButton)) {
+                    prevButton.style.borderBottomColor = 'transparent';
+                }
+            });
+        });
+    });
+</script>
